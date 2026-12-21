@@ -7,6 +7,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
 
 private val Cream = Color(0xFFF2EDE4)
 private val Charcoal = Color(0xFF2B2B2B)
@@ -18,7 +20,7 @@ private val DarkBase = Color(0xFF1E1E1E)
 private val DarkSurface = Color(0xFF2D2D2D)
 private val DarkSurfaceElevated = Color(0xFF353535)
 private val DarkSurfaceSunken = Color(0xFF262626)
-private val WarmGrayDark = Color(0xFF9B9590)
+private val WarmGrayDark = Color(0xFFB5AFA8)
 private val DarkBorder = Color(0xFF3D3D3D)
 private val DarkDivider = Color(0xFF353535)
 
@@ -26,6 +28,19 @@ private val SurfaceElevatedLight = Color(0xFFFAF6EE)
 private val SurfaceSunkenLight = Color(0xFFECE6DB)
 private val TileLight = Color(0xFFEAE3D6)
 private val DividerLight = Color(0xFFE2DBD0)
+private val OnFilledInk = Color(0xFFFAF6EE)
+private val OnWarningInk = Color(0xFF1A140A)
+
+internal val FolderPalette: ImmutableList<Color> = persistentListOf(
+    Color(0xFFC8552B),
+    Color(0xFF6B8E5A),
+    Color(0xFF3A6B8E),
+    Color(0xFFB57A2A),
+    Color(0xFF8C7B6B),
+    Color(0xFF7C5A8E),
+    Color(0xFFC99A3F),
+    Color(0xFF5A8E8E),
+)
 
 private val BronzeLight = Color(0xFF6E5A3C)
 private val BronzeDark = Color(0xFFA8906A)
@@ -62,6 +77,8 @@ data class RageColors(
     val warning: Color,
     val focus: Color,
     val backdrop: Color,
+    val onFilled: Color,
+    val onWarning: Color,
 )
 
 internal val LightRageColors = RageColors(
@@ -85,6 +102,8 @@ internal val LightRageColors = RageColors(
     warning = AmberLight,
     focus = BronzeLight,
     backdrop = Color(0x66140C08),
+    onFilled = OnFilledInk,
+    onWarning = OnWarningInk,
 )
 
 internal val DarkRageColors = RageColors(
@@ -108,6 +127,8 @@ internal val DarkRageColors = RageColors(
     warning = AmberDark,
     focus = BronzeDark,
     backdrop = Color(0x8C000000),
+    onFilled = OnFilledInk,
+    onWarning = OnWarningInk,
 )
 
 internal val LightColorScheme: ColorScheme = lightColorScheme(

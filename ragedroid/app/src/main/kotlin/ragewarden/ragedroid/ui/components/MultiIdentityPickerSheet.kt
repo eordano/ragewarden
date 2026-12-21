@@ -152,7 +152,7 @@ private fun kindLabel(r: Recipient): String = when (r.kind) {
     ragewarden.ragedroid.model.RecipientKind.YubiKey -> "YubiKey"
     ragewarden.ragedroid.model.RecipientKind.Fido2 -> uiString(R.string.fido2_token)
     ragewarden.ragedroid.model.RecipientKind.PasskeyPrf -> uiString(R.string.passkey)
-    ragewarden.ragedroid.model.RecipientKind.StrongBox -> "StrongBox"
+    ragewarden.ragedroid.model.RecipientKind.DevicePq -> uiString(R.string.device_pq_kind)
     ragewarden.ragedroid.model.RecipientKind.Recovery -> uiString(R.string.paper_recovery)
     ragewarden.ragedroid.model.RecipientKind.Software -> uiString(R.string.software_identity)
 }

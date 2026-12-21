@@ -75,7 +75,7 @@ fun TokenExpiredScreen(
                 Icon(
                     imageVector = Icons.Outlined.Schedule,
                     contentDescription = null,
-                    tint = Color(0xFF1A140A),
+                    tint = c.onWarning,
                     modifier = Modifier.size(32.dp),
                 )
             }

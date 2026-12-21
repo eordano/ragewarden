@@ -2,75 +2,159 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Ragewarden -- authorize</title>
+<title>Ragewarden</title>
+<link rel="stylesheet" href="popup/tokens.css">
 <style>
-  :root { color-scheme: dark; }
   body {
-    margin: 0; padding: 18px 20px 16px;
-    background: #121212; color: #faf6ee;
-    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
-    font-size: 13px; line-height: 1.45;
+    margin: 0;
+    padding: 16px;
+    background: var(--color-background);
+    color: var(--color-fg-primary);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.4;
   }
   #mock-banner {
     display: none;
-    background: #b03a2e; color: #fff;
-    border: 2px solid #ff6b5a;
-    border-radius: 6px;
-    padding: 8px 10px;
-    margin: 0 0 14px;
+    background: var(--color-danger-strong);
+    color: #fff;
+    border-radius: 8px;
+    padding: 7px 10px;
+    margin: 0 0 12px;
     font-weight: 700;
-    letter-spacing: 0.02em;
-    text-transform: uppercase;
     font-size: 12px;
+    letter-spacing: 0.03em;
   }
   #mock-banner.on { display: block; }
-  h1 { font-size: 15px; margin: 0 0 6px; font-weight: 600; }
-  /* Muted via color, not opacity: opacity composites the whole subtree, so it
-     would dim the hostname too -- and the hostname is the point of this line. */
-  #target { margin: 0 0 16px; font-size: 12px; color: rgba(250, 246, 238, 0.72); }
-  #destination {
-    display: block;
-    font-family: ui-monospace, "SF Mono", Menlo, monospace;
-    font-size: 22px; line-height: 1.2; font-weight: 600;
-    color: #6a8fff;
-    word-break: break-all;
-    margin-bottom: 2px;
+  .consent-card {
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    border-radius: 12px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
   }
-  dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 14px; }
-  dt { opacity: 0.6; }
-  dd { margin: 0; font-family: ui-monospace, "SF Mono", Menlo, monospace; word-break: break-all; }
-  #protection { font-weight: 600; }
-  #protection.soft { color: #e0a33e; }
-  #protection.hard { color: #6ad48f; }
-  .actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 6px; }
+  .consent-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  #action-icon {
+    color: var(--color-accent);
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+  h1 {
+    font-family: var(--font-serif);
+    font-size: 18px;
+    font-weight: 700;
+    margin: 0;
+    color: var(--color-fg-emphasis);
+  }
+  #destination {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 13.5px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--color-surface-sunken);
+    border: 1px solid var(--color-border);
+    color: var(--color-fg-emphasis);
+    word-break: break-all;
+  }
+  .consent-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 12px;
+    border-top: 1px solid var(--color-border);
+  }
+  #item {
+    font-family: var(--font-serif);
+    font-weight: 700;
+    font-size: 15px;
+    color: var(--color-fg-emphasis);
+    word-break: break-word;
+  }
+  #protection {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  #protection.hard { color: var(--color-success); }
+  #protection.soft { color: var(--color-warning); }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip: rect(0 0 0 0); white-space: nowrap;
+  }
+  .actions {
+    display: flex;
+    gap: 10px;
+    justify-content: flex-end;
+    margin-top: 16px;
+  }
   button {
-    border-radius: 8px; border: 1px solid #2c2c2c; background: #1d1d1d;
-    color: #faf6ee; padding: 8px 14px; font-size: 13px; cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 38px;
+    border-radius: 8px;
+    border: 1px solid var(--color-border);
+    background: var(--color-surface-elevated);
+    color: var(--color-fg-primary);
+    padding: 9px 16px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
     font-family: inherit;
   }
-  #authorize { background: #6a8fff; color: #0e0e16; border-color: #6a8fff; font-weight: 600; }
-  button:disabled { opacity: 0.55; cursor: default; }
-  #status { margin-top: 12px; min-height: 18px; opacity: 0.85; }
-  #status.err { color: #ff8a7a; opacity: 1; }
+  #authorize, #enrol {
+    background: var(--color-accent);
+    color: var(--color-background);
+    border-color: var(--color-accent);
+  }
+  #authorize:hover:not(:disabled), #enrol:hover:not(:disabled) {
+    background: var(--color-accent-hover);
+    border-color: var(--color-accent-hover);
+  }
+  button:disabled { opacity: 0.5; cursor: default; }
+  #status {
+    margin-top: 10px;
+    min-height: 18px;
+    font-size: 12.5px;
+    color: var(--color-fg-secondary);
+  }
+  #status.err { color: var(--color-danger-strong); }
 </style>
 </head>
 <body>
   <div id="mock-banner"></div>
-  <h1 id="headline">Authorize this use</h1>
-  <p id="target">
-    <span id="destination">--</span>
-    asked for this, and is the only page it can be released to.
-  </p>
-  <dl>
-    <dt>Action</dt><dd id="action">--</dd>
-    <dt>Item</dt><dd id="item">--</dd>
-    <dt>Protection</dt><dd id="protection">--</dd>
-  </dl>
+  <main class="consent-card">
+    <div class="consent-head">
+      <span id="action-icon" aria-hidden="true"></span>
+      <h1 id="headline">Authorize</h1>
+      <span id="destination">--</span>
+    </div>
+    <div class="consent-meta">
+      <span id="item">--</span>
+      <span id="protection">--</span>
+    </div>
+    <span id="action" class="sr-only">--</span>
+  </main>
   <div class="actions">
     <button id="cancel" type="button">Cancel</button>
-    <button id="authorize" type="button" disabled>Tap your key</button>
+    <button id="authorize" type="button" disabled>Touch passkey</button>
   </div>
-  <div id="status"></div>
+  <div id="status" role="status" aria-live="polite"></div>
   <script type="module" src="tap.js"></script>
 </body>
 </html>

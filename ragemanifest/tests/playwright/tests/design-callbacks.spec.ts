@@ -316,8 +316,8 @@ test('design surface -- audit + history bindings', async ({ context, popupUrl, v
     const w = window as unknown as AuditHistoryBridge;
     await w.RagewardenVault.history.record(
       cid,
-      '-----BEGIN AGE ENCRYPTED FILE-----\nfake-prior-payload\n-----END AGE ENCRYPTED FILE-----',
-      ['x25519-dummy:test', 'passkey-prf:test'],
+      '-----BEGIN RAGEWARDEN ENCRYPTED FILE-----\nfake-prior-payload\n-----END RAGEWARDEN ENCRYPTED FILE-----',
+      ['mlkem1024x25519-sha512:test', 'passkey-prf:test'],
     );
   }, [cipherId]);
 
@@ -328,7 +328,7 @@ test('design surface -- audit + history bindings', async ({ context, popupUrl, v
   expect(Array.isArray(loaded)).toBe(true);
   expect(loaded.length).toBeGreaterThanOrEqual(1);
   expect(loaded[0].cipherId).toBe(cipherId);
-  expect(loaded[0].recipientsSummary).toContain('x25519-dummy:test');
+  expect(loaded[0].recipientsSummary).toContain('mlkem1024x25519-sha512:test');
   expect(loaded[0].priorPayloadArmored).toContain('fake-prior-payload');
 
   await page.close();

@@ -14,7 +14,7 @@ const byName = (page: Page, name: string) =>
 
 async function create(page: Page, kind: string, name: string, values: Record<string, string>) {
   await page.getByTitle('Add item').click();
-  const labelled = (text: string) => page.locator('label.field', { has: page.locator('.eyebrow', { hasText: new RegExp(`^${text}$`) }) });
+  const labelled = (text: string) => page.locator('label.field', { has: page.locator('.field-label', { hasText: new RegExp(`^${text}$`) }) });
   await labelled('Type').locator('select').selectOption(kind);
   await labelled('Name').locator('input').fill(name);
   for (const [field, value] of Object.entries(values)) {
@@ -53,8 +53,9 @@ test('a card protects its number and CVV, reveals each, and keeps both through r
   expect([...item.protectedFields].sort()).toEqual(['code', 'number']);
 
   await openDetail(page, 'Visa');
-  await expect(page.locator('[data-field="number"] .tag', { hasText: 'protected' })).toBeVisible();
-  await expect(page.locator('[data-field="code"] .tag', { hasText: 'protected' })).toBeVisible();
+  await expect(page.getByText('Password only')).toHaveCount(0);
+  await expect(page.locator('[data-field="number"]').getByRole('button', { name: 'Reveal' })).toBeVisible();
+  await expect(page.locator('[data-field="code"]').getByRole('button', { name: 'Reveal' })).toBeVisible();
   await expect(page.getByText('Ada Lovelace'), 'a descriptive field reads with no tap').toBeVisible();
   expect(await reveal(page, 'number')).toBe('4111111111111111');
   expect(await reveal(page, 'code')).toBe('123');
@@ -88,7 +89,6 @@ test('a card protects its number and CVV, reveals each, and keeps both through r
   await page.close();
 });
 
-// Not a key: three lines stand in for one, since only the bytes have to survive.
 const PRIVATE_KEY = ['test-only private key, line 1', 'line 2 with  spaces ', 'line 3'].join('\n');
 
 test('an SSH key keeps its private key protected, shows the public half, and survives rotation', async ({ context, popupUrl, vaultwardenUrl }) => {
@@ -102,9 +102,10 @@ test('an SSH key keeps its private key protected, shows the public half, and sur
   expect(item.protectedFields).toEqual(['privateKey']);
 
   await openDetail(page, 'deploy key');
+  await expect(page.getByText('Password only')).toHaveCount(0);
   await expect(page.getByText('SHA256:festival')).toBeVisible();
   await expect(page.getByText(/^ssh-ed25519 AAAAC3/)).toBeVisible();
-  await expect(page.locator('[data-field="privateKey"] .tag', { hasText: 'protected' })).toBeVisible();
+  await expect(page.locator('[data-field="privateKey"]').getByRole('button', { name: 'Reveal' })).toBeVisible();
   expect(await reveal(page, 'privateKey')).toBe(PRIVATE_KEY);
 
   await page.evaluate((id) => (window as unknown as Bridge).RagewardenVault.rotateCipher(id), item.id);

@@ -1,4 +1,3 @@
-use age::secrecy::ExposeSecret;
 use keyring::Entry;
 use ragewarden_core::{FileKey, Identity, IdentityError, Stanza};
 use thiserror::Error;
@@ -22,13 +21,12 @@ impl From<keyring::Error> for KeyringIdentityError {
 }
 
 pub fn enroll(service: &str, user: &str) -> Result<EnrolledKeyring, KeyringIdentityError> {
-    let id = age::x25519::Identity::generate();
-    let armored_secret = Zeroizing::new(id.to_string().expose_secret().to_string());
-    let armored_pubkey =
-        ragewarden_core::ArmoredAgeRecipient::from_trusted(id.to_public().to_string());
+    let id = ragewarden_core::SoftwareIdentity::generate();
+    let armored_secret = id.to_armored_secret();
+    let armored_pubkey = id.armored_pubkey();
 
     let entry = Entry::new(service, user)?;
-    entry.set_password(armored_secret.as_str())?;
+    entry.set_password(armored_secret.expose_secret())?;
     drop(armored_secret);
 
     Ok(EnrolledKeyring {
@@ -50,13 +48,13 @@ pub struct EnrolledKeyring {
 pub fn read_identity(
     service: &str,
     user: &str,
-) -> Result<age::x25519::Identity, KeyringIdentityError> {
+) -> Result<ragewarden_core::SoftwareIdentity, KeyringIdentityError> {
     let entry = Entry::new(service, user)?;
-    let secret = entry.get_password()?;
-    let id: age::x25519::Identity = secret
-        .parse()
-        .map_err(|e: &str| KeyringIdentityError::Parse(e.to_string()))?;
-    Ok(id)
+    let secret = Zeroizing::new(entry.get_password()?);
+    let armored = ragewarden_core::ArmoredAgeSecret::try_new(secret.trim().to_string())
+        .map_err(|e| KeyringIdentityError::Parse(e.to_string()))?;
+    ragewarden_core::software_passphrase_identity(&armored)
+        .map_err(|e| KeyringIdentityError::Parse(e.to_string()))
 }
 
 pub fn delete(service: &str, user: &str) -> Result<(), KeyringIdentityError> {
@@ -66,7 +64,7 @@ pub fn delete(service: &str, user: &str) -> Result<(), KeyringIdentityError> {
 }
 
 pub struct KeyringIdentity {
-    inner: age::x25519::Identity,
+    inner: ragewarden_core::SoftwareIdentity,
     label: String,
 }
 
@@ -85,16 +83,12 @@ impl KeyringIdentity {
 }
 
 impl Identity for KeyringIdentity {
-    fn try_unwrap_stanza(&self, _stanza: &Stanza) -> Result<Option<FileKey>, IdentityError> {
-        Ok(None)
+    fn try_unwrap_stanza(&self, stanza: &Stanza) -> Result<Option<FileKey>, IdentityError> {
+        self.inner.try_unwrap_stanza(stanza)
     }
 
     fn display(&self) -> &str {
         &self.label
-    }
-
-    fn as_software_age_identity(&self) -> Option<&age::x25519::Identity> {
-        Some(&self.inner)
     }
 }
 
@@ -116,7 +110,7 @@ mod tests {
         };
 
         let id = read_identity(KEYRING_SERVICE, &user).expect("read");
-        assert_eq!(id.to_public().to_string(), enrolled.armored_pubkey.as_str());
+        assert_eq!(id.armored_pubkey().as_str(), enrolled.armored_pubkey.as_str());
         delete(KEYRING_SERVICE, &user).expect("delete");
     }
 

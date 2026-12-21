@@ -86,6 +86,8 @@ data class TapPresentation(
     val isMock: Boolean,
     /** Non-null when the ceremony cannot even be attempted from here. */
     val blockedReason: String?,
+    /** True when OS BiometricPrompt itself is the 1-tap confirmation surface. */
+    val isBiometricDirect: Boolean = false,
 ) {
     companion object {
         fun from(set: IdentitySet): TapPresentation {
@@ -103,6 +105,7 @@ data class TapPresentation(
                 requiresPhysicalTap = set.hardwareTapRequired,
                 isMock = set.containsMock,
                 blockedReason = blocked,
+                isBiometricDirect = set.isBiometricDirect,
             )
         }
 
@@ -142,8 +145,17 @@ fun InlineTapReveal(
     pinRequest: PinRequest? = null,
     modifier: Modifier = Modifier,
     copiesForAutofill: Boolean = false,
+    autoStart: Boolean = false,
 ) {
-    var phase by remember { mutableStateOf(if (initialAction != null) Phase.Waiting else Phase.Choose) }
+    var phase by remember {
+        mutableStateOf(
+            when {
+                initialAction != null && autoStart && presentation.blockedReason == null -> Phase.Contacting
+                initialAction != null -> Phase.Waiting
+                else -> Phase.Choose
+            },
+        )
+    }
     var chosenAction by remember { mutableStateOf(initialAction) }
     var failure by remember { mutableStateOf<Failure?>(null) }
 

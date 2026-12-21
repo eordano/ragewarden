@@ -14,11 +14,24 @@ const SHARED_SUFFIXES = new Set([
     'com.tr', 'gov.tr', 'com.pl', 'com.ua', 'com.ru', 'com.es', 'com.pt', 'co.at', 'or.at',
     'github.io', 'gitlab.io', 'pages.dev', 'workers.dev', 'vercel.app', 'netlify.app',
     'herokuapp.com', 'web.app', 'firebaseapp.com', 'appspot.com', 'blogspot.com',
-    'azurewebsites.net', 'cloudfront.net', 'amazonaws.com', 'fly.dev', 'onrender.com',
+    'azurewebsites.net', 'cloudfront.net', 'amazonaws.com', 's3.amazonaws.com',
+    'storage.googleapis.com', 'blob.core.windows.net', 'supabase.co', 'firebaseio.com',
+    'r2.dev', 'ondigitalocean.app', 'railway.app', 'fly.dev', 'onrender.com',
     'glitch.me', 'repl.co', 'ngrok.io', 'ngrok.app', 'duckdns.org', 'ts.net',
 ]);
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+const IPV4_RE = /^\d{1,3}(\.\d{1,3}){3}$/;
+
+function isIpLiteral(host) {
+    return host.includes(':') || IPV4_RE.test(host);
+}
+
+function normalizeHost(hostname) {
+    const h = String(hostname || '').toLowerCase();
+    if (!h || h.includes('..')) return '';
+    return h.endsWith('.') ? h.slice(0, -1) : h;
+}
 
 function parseUrl(value) {
     const s = String(value || '').trim();
@@ -32,11 +45,11 @@ function parseUrl(value) {
 
 export function originHost(originOrUrl) {
     const u = parseUrl(originOrUrl);
-    return u ? u.hostname.toLowerCase().replace(/\.$/, '') : '';
+    return u ? normalizeHost(u.hostname) : '';
 }
 
 function isSharedSuffix(host) {
-    if (!host.includes('.')) return true;
+    if (!host.includes('.') || isIpLiteral(host)) return true;
     return SHARED_SUFFIXES.has(host);
 }
 
@@ -44,8 +57,9 @@ export function siteMatchesOrigin(site, origin) {
     const stored = parseUrl(site);
     const page = parseUrl(origin);
     if (!stored || !page) return false;
-    const storedHost = stored.hostname.toLowerCase().replace(/\.$/, '');
-    const pageHost = page.hostname.toLowerCase().replace(/\.$/, '');
+    if (page.protocol !== 'https:' && page.protocol !== 'http:') return false;
+    const storedHost = normalizeHost(stored.hostname);
+    const pageHost = normalizeHost(page.hostname);
     if (!storedHost || !pageHost) return false;
     if (page.protocol !== 'https:' && !LOCAL_HOSTS.has(pageHost)
         && !(stored.protocol === 'http:' && /^http:\/\//i.test(String(site).trim()))) {
@@ -53,6 +67,9 @@ export function siteMatchesOrigin(site, origin) {
     }
     if (stored.protocol === 'https:' && /^https:\/\//i.test(String(site).trim())
         && page.protocol !== 'https:') {
+        return false;
+    }
+    if (LOCAL_HOSTS.has(storedHost) && stored.port && stored.port !== page.port) {
         return false;
     }
     if (pageHost === storedHost) return true;

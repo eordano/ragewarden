@@ -39,7 +39,7 @@ class UnboundKeyConsentTest {
         authBindable = { bindable }
         keystoreEnroll = { name, strongBox, biometric ->
             calls += Triple(name, strongBox, biometric)
-            StoredRecipient(id = "k", kind = RecipientKind.StrongBox, displayName = name, createdAt = 0L, lastUsedAt = 0L)
+            StoredRecipient(id = "k", kind = RecipientKind.DevicePq, displayName = name, createdAt = 0L, lastUsedAt = 0L)
         }
     }
 
@@ -50,7 +50,7 @@ class UnboundKeyConsentTest {
     @Test
     fun without_a_screen_lock_nothing_is_generated_until_the_user_agrees() {
         val vm = vm(bindable = false)
-        vm.onAction(AddRecipientAction.PickKind(EnrollKind.StrongBox, activity))
+        vm.onAction(AddRecipientAction.PickKind(EnrollKind.DevicePq, activity))
         idle()
         assertTrue(vm.state.value.unboundKeyConsentOpen)
         assertEquals(emptyList<Triple<String, Boolean, Boolean>>(), calls)
@@ -66,7 +66,7 @@ class UnboundKeyConsentTest {
     @Test
     fun choosing_to_set_a_screen_lock_generates_nothing() {
         val vm = vm(bindable = false)
-        vm.onAction(AddRecipientAction.PickKind(EnrollKind.StrongBox, activity))
+        vm.onAction(AddRecipientAction.PickKind(EnrollKind.DevicePq, activity))
         vm.onAction(AddRecipientAction.DeclineUnboundKey)
         idle()
         assertFalse(vm.state.value.unboundKeyConsentOpen)
@@ -76,7 +76,7 @@ class UnboundKeyConsentTest {
     @Test
     fun with_a_screen_lock_the_key_is_bound_and_no_question_is_asked() {
         val vm = vm(bindable = true)
-        vm.onAction(AddRecipientAction.PickKind(EnrollKind.StrongBox, activity))
+        vm.onAction(AddRecipientAction.PickKind(EnrollKind.DevicePq, activity))
         idle()
         assertFalse(vm.state.value.unboundKeyConsentOpen)
         assertTrue(calls.single().third)

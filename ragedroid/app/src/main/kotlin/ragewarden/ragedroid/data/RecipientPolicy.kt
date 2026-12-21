@@ -87,13 +87,10 @@ object RecipientPolicy {
             pivPubkey = pivPubkey?.let(::encodeHexLower),
             pivSerial = pivSerial,
             pivSlot = pivSlot?.toInt()?.and(0xFF),
-            keystorePubkey = keystorePubkey?.let(::encodeHexLower),
-            keystoreHandle = keystoreHandle,
             fido2CredentialId = (fido2CredentialId ?: passkeyCredentialId)?.let(::encodeHexLower),
             fido2RpId = fido2RpId ?: passkeyRpId,
             fido2Salt = (fido2Salt ?: passkeySalt)?.let(::encodeHexLower),
             recoveryArmoredPubkey = recoveryArmoredPubkey,
-            stanzaVersion = if (kind == RecipientKind.StrongBox) 2 else null,
             attestationPublicKey = attestationKey()?.let { java.util.Base64.getEncoder().encodeToString(it) },
         )
 

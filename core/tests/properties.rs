@@ -1,7 +1,6 @@
 //! Property tests: round trips over arbitrary plaintexts and recipient sets,
 //! and every parser fed arbitrary input without panicking.
 
-use age::secrecy::ExposeSecret;
 use proptest::prelude::*;
 #[cfg(feature = "bitwarden")]
 use ragewarden_core::Type2EncString;
@@ -10,17 +9,18 @@ use ragewarden_core::bitwarden::decrypt_type2;
 use ragewarden_core::stanza_format as sf;
 use ragewarden_core::totp::TotpConfig;
 use ragewarden_core::{
-    AgeBlob, ArmoredAgeSecret, Identity, Recipient, Stanza, decrypt, encrypt, parse_header_stanzas,
+    AgeBlob, HybridPqIdentity, Identity, Recipient, Stanza, decrypt, encrypt, parse_header_stanzas,
     software_passphrase_identity,
 };
 
 fn software_pair() -> (Recipient, Box<dyn Identity>) {
-    let id = age::x25519::Identity::generate();
-    let public_key =
-        ragewarden_core::bech32::decode_age_x25519(&id.to_public().to_string()).unwrap();
-    let armored = ArmoredAgeSecret::from_trusted(id.to_string().expose_secret().to_string());
+    let id = HybridPqIdentity::generate();
+    let pubkey = id.armored_pubkey();
+    let armored = id.to_armored_secret();
     (
-        Recipient::X25519 { public_key },
+        Recipient::SoftwarePassphrase {
+            armored_pubkey: pubkey,
+        },
         Box::new(software_passphrase_identity(&armored).unwrap()),
     )
 }
@@ -69,14 +69,10 @@ proptest! {
         let _ = sf::piv_stanza_kind(&s);
         let _ = sf::piv_x25519_ephemeral_pub(&s);
         let _ = sf::piv_x25519_recipient_tag(&s);
-        let _ = sf::decrypt_piv_x25519_with_ecdh_share(&s, &share, Some(&share));
-        let _ = sf::decrypt_piv_x25519_with_ecdh_share(&s, &share, None);
+        let _ = sf::decrypt_piv_x25519_with_ecdh_share(&s, &share, &share);
         let _ = sf::piv_ec_p256_ephemeral_pub(&s);
         let _ = sf::piv_ec_p256_recipient_tag(&s);
         let _ = sf::decrypt_piv_ec_p256_with_ecdh_share(&s, &share, &key33);
-        let _ = sf::ragedroid_keystore_key_handle(&s);
-        let _ = sf::ragedroid_keystore_ephemeral_pub(&s);
-        let _ = sf::decrypt_ragedroid_keystore_with_ecdh_share(&s, &share, Some(&key33));
         let _ = sf::fido2_hmac_credential_id(&s);
         let _ = sf::fido2_hmac_salt(&s);
         let _ = sf::fido2_hmac_wrap_salt(&s);
@@ -85,15 +81,15 @@ proptest! {
         let _ = sf::webauthn_prf_salt(&s);
         let _ = sf::webauthn_prf_wrap_salt(&s);
         let _ = sf::decrypt_webauthn_prf_with_prf(&s, &share);
-        let _ = sf::is_legacy_prf_wrap(&s);
+        let _ = sf::is_malformed_prf_stanza(&s);
+        let _ = sf::is_legacy_piv_x25519_v1(&s);
         let _ = sf::is_valid_p256_sec1_compressed(&key33);
     }
 
     #[test]
-    fn arbitrary_bytes_are_never_a_panic_as_an_age_header(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+    fn arbitrary_bytes_are_never_a_panic_as_a_container_header(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
         let blob = AgeBlob::from_bytes(bytes);
         let _ = parse_header_stanzas(&blob);
-        let _ = ragewarden_core::legacy_prf_wraps(&blob);
         prop_assert!(decrypt(&blob, &[software_pair().1]).is_err());
     }
 

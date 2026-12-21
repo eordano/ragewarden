@@ -2,27 +2,30 @@ use super::http::JsHttpClient;
 use super::session::{jsvalue_to_session, session_to_jsvalue, update_handle};
 use super::{js_err, js_err_with_code, js_object};
 
+use crate::batch_rewrap::{
+    BatchRewrapFailure, BatchRewrapItem, BatchRewrapOpts, BatchRewrapResult, prepare_batch_plan,
+};
 use crate::decide::{self, PrfPair};
 use crate::prf_identity::{
-    SoftwareFirst, SpecificPasskeyPrfIdentity, decrypt_software_first, summarize_stanzas,
+    SoftwareFirst, SpecificPasskeyPrfIdentity, decrypt_software_first, summarize_header_bytes,
 };
 use crate::reveal::{
-    decrypt_non_rage_field, protected_field, rage_protects_field, single_secret_overwrite_refusal,
+    decrypt_non_rage_field, protected_field, single_secret_overwrite_refusal,
 };
 use crate::snapshot::{
-    DisplayCipher, LocalIdentityInventory, VaultSnapshot, assess_rage_header,
-    build_snapshot_with_identities, is_internal_cipher_name,
+    DisplayCipher, LocalIdentityInventory, PreparedInventory, VaultSnapshot, build_display_cipher,
+    build_snapshot_with_identities,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use ragewarden_core::kdf::KdfParams;
+use ragewarden_core::pairing::{PairingAck, PairingSession, decode_pairing_nonce};
 use ragewarden_core::registry::{
-    self as core_registry, MARKER_NAME as REGISTRY_MARKER_NAME, WireDocument as RegistryDocument,
-    WireEntry as RegistryEntry, kinds as registry_kinds,
+    self as core_registry, WireDocument as RegistryDocument, WireEntry as RegistryEntry,
 };
 use ragewarden_core::sync::{
-    self, Cipher, LoginOptions, Server, Session, SyncError, build_meta_cipher, cipher_name,
+    self, Cipher, ItemKeys, LoginOptions, Server, Session, SyncError,
     create_cipher as core_create_cipher, extract_rage_blob, fetch_vault, login_with_options,
-    refresh_session, register, update_cipher as core_update_cipher, upgrade_kdf,
+    refresh_session, register, upgrade_kdf,
 };
 use ragewarden_core::{
     AgeBlob, FileKey, Identity, IdentityError, Recipient, Stanza, decrypt as core_decrypt,
@@ -160,21 +163,37 @@ fn login_err(e: SyncError) -> JsValue {
 
 #[wasm_bindgen(js_name = wasm_fetch_vault)]
 pub async fn wasm_fetch_vault(session_value: JsValue) -> Result<JsValue, JsValue> {
-    fetch_vault_snapshot(session_value, LocalIdentityInventory::default()).await
+    fetch_snapshot_inner(
+        session_value,
+        InventorySource::Fixed(LocalIdentityInventory::default()),
+    )
+    .await
 }
 
-#[wasm_bindgen(js_name = wasm_fetch_vault_with_identities)]
-pub async fn wasm_fetch_vault_with_identities(
+/// One `/sync` for both the registry and the snapshot.
+///
+/// The registry lives inside the vault, and the inventory the snapshot is built
+/// against depends on the registry, so the popup used to download the whole
+/// vault once for the registry and again for the snapshot. Here the vault is
+/// fetched once, the registry (or `null`) is handed to `build_inventory`, whose
+/// (possibly async) result becomes the inventory, and the returned snapshot
+/// carries the registry as `registry`.
+#[wasm_bindgen(js_name = wasm_fetch_vault_and_registry)]
+pub async fn wasm_fetch_vault_and_registry(
     session_value: JsValue,
-    local_identities_value: JsValue,
+    build_inventory: js_sys::Function,
 ) -> Result<JsValue, JsValue> {
-    let inventory = parse_local_identities(&local_identities_value)?;
-    fetch_vault_snapshot(session_value, inventory).await
+    fetch_snapshot_inner(session_value, InventorySource::Callback(build_inventory)).await
 }
 
-async fn fetch_vault_snapshot(
+enum InventorySource {
+    Fixed(LocalIdentityInventory),
+    Callback(js_sys::Function),
+}
+
+async fn fetch_snapshot_inner(
     session_value: JsValue,
-    inventory: LocalIdentityInventory,
+    source: InventorySource,
 ) -> Result<JsValue, JsValue> {
     let (server, mut session) = jsvalue_to_session(&session_value)?;
     let client = JsHttpClient::new();
@@ -194,8 +213,32 @@ async fn fetch_vault_snapshot(
         Err(e) => return Err(js_err(format!("fetch_vault: {e}"))),
     };
 
+    let (inventory, registry) = match source {
+        InventorySource::Fixed(inv) => (inv, None),
+        InventorySource::Callback(cb) => {
+            let registry = match core_registry::extract_document(&session, &vault) {
+                Ok(Some(d)) => {
+                    let s = serde_json::to_string(&d)
+                        .map_err(|e| js_err(format!("serialize doc: {e}")))?;
+                    js_sys::JSON::parse(&s)
+                        .map_err(|e| js_err(format!("re-parse to JsValue: {e:?}")))?
+                }
+                _ => JsValue::NULL,
+            };
+            let out = cb
+                .call1(&JsValue::NULL, &registry)
+                .map_err(|e| js_err(format!("inventory callback threw: {e:?}")))?;
+            let resolved = JsFuture::from(js_sys::Promise::resolve(&out))
+                .await
+                .map_err(|e| js_err(format!("inventory callback rejected: {e:?}")))?;
+            (parse_local_identities(&resolved)?, Some(registry))
+        }
+    };
     let snap = build_snapshot_with_identities(&session, &vault, &inventory);
     let value = snapshot_to_jsvalue(&snap)?;
+    if let Some(registry) = registry {
+        let _ = js_sys::Reflect::set(&value, &JsValue::from_str("registry"), &registry);
+    }
     if refreshed {
         if update_handle(&session_value, &server, &session) {
             let _ = js_sys::Reflect::set(&value, &JsValue::from_str("refreshed"), &JsValue::TRUE);
@@ -250,17 +293,20 @@ pub async fn wasm_decrypt_cipher_field_with_secrets(
     } else {
         let arr = js_sys::Array::from(&armored_secrets);
         arr.iter()
-            .filter_map(|v| v.as_string())
+            .filter_map(|v| {
+                v.as_string().or_else(|| {
+                    v.dyn_ref::<js_sys::Uint8Array>()
+                        .and_then(|b| String::from_utf8(b.to_vec()).ok())
+                })
+            })
             .filter(|s| !s.is_empty())
             .collect()
     };
+    let secrets = zeroize::Zeroizing::new(secrets);
 
-    let protected = rage_protects_field(&session, &cipher, &field_name)
-        .map_err(|e| js_err_with_code(e.code(), format!("{e}")))?;
+    let (protected, blob) = rage_blob_for_field(&session, &cipher, &field_name)?;
     if protected {
-        if let Some(blob) = extract_rage_blob(&session, &cipher)
-            .map_err(|e| js_err(format!("extract rage blob: {e}")))?
-        {
+        if let Some(blob) = blob {
             let payload = zeroize::Zeroizing::new(
                 decrypt_rage_blob(blob.into_bytes(), prf_callback.as_ref(), &secrets).await?,
             );
@@ -284,8 +330,7 @@ pub async fn wasm_decrypt_cipher_field_with_native(
 ) -> Result<JsValue, JsValue> {
     let (_server, session) = jsvalue_to_session(&session_value)?;
     let cipher = jsvalue_to_cipher(&cipher_value)?;
-    let protected = rage_protects_field(&session, &cipher, &field_name)
-        .map_err(|e| js_err_with_code(e.code(), format!("{e}")))?;
+    let (protected, blob) = rage_blob_for_field(&session, &cipher, &field_name)?;
     if !protected {
         return Err(js_err_with_code(
             "missing_field",
@@ -296,15 +341,13 @@ pub async fn wasm_decrypt_cipher_field_with_native(
         ));
     }
 
-    let blob = extract_rage_blob(&session, &cipher)
-        .map_err(|e| js_err(format!("extract rage blob: {e}")))?
-        .ok_or_else(|| {
-            js_err(
-                "this item is not rage-protected, so it holds no stanza a native host could \
-                 unwrap. Refusing: a caller that reached for the hardware path must not be \
-                 handed a plaintext that never needed one. Use wasm_decrypt_cipher_field.",
-            )
-        })?;
+    let blob = blob.ok_or_else(|| {
+        js_err(
+            "this item is not rage-protected, so it holds no stanza a native host could \
+             unwrap. Refusing: a caller that reached for the hardware path must not be \
+             handed a plaintext that never needed one. Use wasm_decrypt_cipher_field.",
+        )
+    })?;
     let blob = AgeBlob::from_bytes(blob.into_bytes());
 
     let offered = native_unwrappable_stanzas(blob.as_bytes())?;
@@ -348,18 +391,12 @@ pub fn wasm_rage_stanza_summary(
 ) -> Result<JsValue, JsValue> {
     let (_server, session) = jsvalue_to_session(&session_value)?;
     let cipher = jsvalue_to_cipher(&cipher_value)?;
-    let protected = rage_protects_field(&session, &cipher, &field_name)
-        .map_err(|e| js_err_with_code(e.code(), format!("{e}")))?;
-    let blob = if protected {
-        extract_rage_blob(&session, &cipher)
-            .map_err(|e| js_err(format!("extract rage blob: {e}")))?
-    } else {
-        None
-    };
+    let (_protected, blob) = rage_blob_for_field(&session, &cipher, &field_name)?;
     let (rage, summary) = match blob {
         Some(armored) => (
             true,
-            summarize_stanzas(&collect_stanzas(armored.as_bytes())?),
+            summarize_header_bytes(armored.as_bytes())
+                .map_err(|e| js_err_with_code(e.code(), format!("parse header: {e}")))?,
         ),
         None => (false, Default::default()),
     };
@@ -371,6 +408,22 @@ pub fn wasm_rage_stanza_summary(
     map.insert("rage".into(), serde_json::Value::Bool(rage));
     js_sys::JSON::parse(&serde_json::Value::Object(map).to_string())
         .map_err(|e| js_err(format!("JSON.parse: {e:?}")))
+}
+
+fn rage_blob_for_field(
+    session: &Session,
+    cipher: &Cipher,
+    field_name: &str,
+) -> Result<(bool, Option<String>), JsValue> {
+    let rf = sync::extract_rage_fields(session, cipher)
+        .map_err(|e| js_err_with_code("decrypt_failed", format!("{e}")))?;
+    let protected = if field_name == ragewarden_core::protected::WHOLE_PAYLOAD {
+        !rf.protected_fields.is_empty()
+    } else {
+        let canonical = ragewarden_core::protected::canonical_field(cipher.cipher_type, field_name);
+        rf.protected_fields.contains(&canonical)
+    };
+    Ok((protected, if protected { rf.blob } else { None }))
 }
 
 #[wasm_bindgen(js_name = wasm_create_cipher)]
@@ -501,6 +554,7 @@ pub async fn wasm_update_cipher(
     cipher_id: String,
     plaintext_field_map: JsValue,
     recipients_value: JsValue,
+    opts: JsValue,
 ) -> Result<JsValue, JsValue> {
     update_cipher_inner(
         session_value,
@@ -508,6 +562,7 @@ pub async fn wasm_update_cipher(
         plaintext_field_map,
         recipients_value,
         JsValue::NULL,
+        opts,
     )
     .await
 }
@@ -519,6 +574,7 @@ pub async fn wasm_update_cipher_with_prf(
     plaintext_field_map: JsValue,
     recipients_value: JsValue,
     prf_table_value: JsValue,
+    opts: JsValue,
 ) -> Result<JsValue, JsValue> {
     update_cipher_inner(
         session_value,
@@ -526,6 +582,7 @@ pub async fn wasm_update_cipher_with_prf(
         plaintext_field_map,
         recipients_value,
         prf_table_value,
+        opts,
     )
     .await
 }
@@ -536,6 +593,7 @@ async fn update_cipher_inner(
     plaintext_field_map: JsValue,
     recipients_value: JsValue,
     prf_table_value: JsValue,
+    opts_value: JsValue,
 ) -> Result<JsValue, JsValue> {
     let (server, session) = jsvalue_to_session(&session_value)?;
     if cipher_id.is_empty() {
@@ -544,33 +602,388 @@ async fn update_cipher_inner(
     let fields = parse_field_map(&plaintext_field_map)?;
     let recipients = parse_recipients(&recipients_value)?;
     let prf_entries = parse_prf_table(&prf_table_value)?;
+    let opts = RewriteOpts::parse(&opts_value)?;
 
     let client = JsHttpClient::new();
-    let existing = sync::get_cipher(&client, &server, &session, &cipher_id)
-        .await
-        .map_err(|e| js_err(format!("get_cipher: {e}")))?;
-    let protected = sync::protected_field_names(&session, &existing)
-        .map_err(|e| js_err(format!("protected fields: {e}")))?;
-    let replacement = field(&fields, "rage").unwrap_or_default().as_bytes();
-    if let Some(why) =
-        single_secret_overwrite_refusal(existing.cipher_type, &protected, replacement)
-    {
-        return Err(js_err_with_code("multi_field", why));
-    }
-    record_prior(&client, &server, &session, &cipher_id, false).await?;
-    let armored = seal_secret(&fields, &recipients, &prf_entries)?;
-    let cipher_in = sync::edit_preserving(
-        &session,
-        &existing,
-        Some(&armored),
-        &edit_from_fields(&fields),
-    )
-    .map_err(|e| js_err(format!("edit: {e}")))?;
-    let saved = core_update_cipher(&client, &server, &session, &cipher_id, &cipher_in)
-        .await
-        .map_err(|e| js_err(format!("update_cipher: {e}")))?;
-
+    let saved = guarded_rewrite(&client, &server, &session, &cipher_id, &opts, |existing| {
+        let protected = sync::protected_field_names(&session, existing)
+            .map_err(|e| js_err(format!("protected fields: {e}")))?;
+        let replacement = field(&fields, "rage").unwrap_or_default().as_bytes();
+        if let Some(why) =
+            single_secret_overwrite_refusal(existing.cipher_type, &protected, replacement)
+        {
+            return Err(js_err_with_code("multi_field", why));
+        }
+        let armored = seal_secret(&fields, &recipients, &prf_entries)?;
+        let cipher_in = sync::edit_preserving(
+            &session,
+            existing,
+            Some(&armored),
+            &edit_from_fields(&fields),
+        )
+        .map_err(|e| js_err(format!("edit: {e}")))?;
+        Ok((Some(armored), cipher_in))
+    })
+    .await?;
     cipher_to_jsvalue(&session, &saved)
+}
+
+/// Options for a write that replaces an item's protected payload.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RewriteOpts {
+    /// The revision of the copy the caller decrypted or edited; the write is
+    /// refused (code `conflict`) when the server's copy is newer.
+    expected_revision: Option<String>,
+    /// Write even if the new blob lacks recipients the old one had (code
+    /// `would_drop` otherwise). Only after the user agreed.
+    allow_lost: bool,
+    /// Descriptors whose loss is covered otherwise: this browser's own
+    /// passkey, on a write that does not tap it, while the software key that
+    /// passkey wraps is a recipient.
+    ignore_lost: Vec<String>,
+}
+
+impl RewriteOpts {
+    fn parse(value: &JsValue) -> Result<Self, JsValue> {
+        if value.is_null() || value.is_undefined() {
+            return Ok(Self::default());
+        }
+        parse_json(value, "rewrite options")
+    }
+}
+
+fn conflict_err(cipher_id: &str) -> JsValue {
+    js_err_with_code(
+        "conflict",
+        format!("{cipher_id} changed on another device since this copy was read; refresh and try again"),
+    )
+}
+
+/// Replaces an item's payload safely: one fresh copy of the vault for the
+/// item, the registry and the history; refused when the item is newer than
+/// the copy the caller worked from; refused when the new blob would drop a
+/// recipient the old one had (unless the account revoked it, or the caller
+/// passed `allowLost`); the old payload kept in history; and a write the
+/// server refuses if the item changed in between.
+async fn guarded_rewrite<F>(
+    client: &JsHttpClient,
+    server: &Server,
+    session: &Session,
+    cipher_id: &str,
+    opts: &RewriteOpts,
+    build: F,
+) -> Result<Cipher, JsValue>
+where
+    F: FnOnce(&Cipher) -> Result<(Option<String>, sync::CipherIn), JsValue>,
+{
+    let vault = fetch_vault(client, server, session)
+        .await
+        .map_err(|e| js_err(format!("fetch_vault: {e}")))?;
+    let existing = vault
+        .ciphers
+        .iter()
+        .find(|c| c.id.as_deref() == Some(cipher_id))
+        .cloned()
+        .ok_or_else(|| conflict_err(cipher_id))?;
+    if let (Some(want), Some(have)) = (opts.expected_revision.as_deref(), existing.revision_date.as_deref()) {
+        if want != have {
+            return Err(conflict_err(cipher_id));
+        }
+    }
+    let (new_blob, cipher_in) = build(&existing)?;
+    let prior = extract_rage_blob(session, &existing).map_err(|e| js_err(format!("history: {e}")))?;
+    if let (Some(old), Some(new)) = (prior.as_deref(), new_blob.as_deref()) {
+        if !opts.allow_lost {
+            let doc = core_registry::extract_document(session, &vault)
+                .map_err(|e| js_err(format!("read registry: {e}")))?
+                .unwrap_or_default();
+            let mut lost = ragewarden_core::trust::lost_recipients(old, new, &doc);
+            for covered in &opts.ignore_lost {
+                if let Some(i) = lost.iter().position(|d| d == covered) {
+                    lost.remove(i);
+                }
+            }
+            if !lost.is_empty() {
+                let names: Vec<String> = lost
+                    .iter()
+                    .map(|d| ragewarden_core::trust::describe_lost(d, &doc))
+                    .collect();
+                let e = js_err_with_code(
+                    "would_drop",
+                    format!(
+                        "re-wrapping here would remove access for {}: this browser cannot \
+                         encrypt to {}",
+                        names.join(", "),
+                        if names.len() == 1 { "it" } else { "them" }
+                    ),
+                );
+                let arr = js_sys::Array::new();
+                for n in &names {
+                    arr.push(&JsValue::from_str(n));
+                }
+                let _ = js_sys::Reflect::set(&e, &JsValue::from_str("lost"), &arr);
+                return Err(e);
+            }
+        }
+    }
+    if new_blob.is_some() {
+        if let Some(prior) = prior {
+            let now = (js_sys::Date::now() as i64).max(0);
+            let entry =
+                ragewarden_core::history::HistoryEntry::revision(cipher_id, prior, Vec::new(), now);
+            ragewarden_core::history::record_revision(client, server, session, &vault, None, entry)
+                .await
+                .map_err(|e| js_err(format!("record history: {e}")))?;
+        }
+    }
+    match sync::update_cipher_if(
+        client,
+        server,
+        session,
+        cipher_id,
+        &cipher_in,
+        existing.revision_date.as_deref(),
+    )
+    .await
+    {
+        Ok(saved) => Ok(saved),
+        Err(e) if sync::is_conflict(&e) => Err(conflict_err(cipher_id)),
+        Err(e) => Err(js_err(format!("update_cipher: {e}"))),
+    }
+}
+
+/// Re-wraps an item's whole payload, as bytes (a v1 payload need not be
+/// text), to `recipients`: rotation and phrase import. `opts` as for
+/// [`guarded_rewrite`].
+#[wasm_bindgen(js_name = wasm_rewrap_payload)]
+pub async fn wasm_rewrap_payload(
+    session_value: JsValue,
+    cipher_id: String,
+    payload: Vec<u8>,
+    recipients_value: JsValue,
+    prf_table_value: JsValue,
+    opts_value: JsValue,
+) -> Result<JsValue, JsValue> {
+    let payload = zeroize::Zeroizing::new(payload);
+    let (server, session) = jsvalue_to_session(&session_value)?;
+    if cipher_id.is_empty() {
+        return Err(js_err("cipher_id required"));
+    }
+    let recipients = parse_recipients(&recipients_value)?;
+    let prf_entries = parse_prf_table(&prf_table_value)?;
+    let opts = RewriteOpts::parse(&opts_value)?;
+    let client = JsHttpClient::new();
+    let saved = guarded_rewrite(&client, &server, &session, &cipher_id, &opts, |existing| {
+        let armored = encrypt_payload(&payload, &recipients, &prf_entries)?;
+        let cipher_in = sync::edit_preserving(&session, existing, Some(&armored), &sync::CipherEdit::default())
+            .map_err(|e| js_err(format!("edit: {e}")))?;
+        Ok((Some(armored), cipher_in))
+    })
+    .await?;
+    cipher_to_jsvalue(&session, &saved)
+}
+
+const BATCH_PUT_CONCURRENCY: usize = 6;
+
+/// Batched re-wrap / bulk-protect for a list of items using one software
+/// identity: 1 `GET /sync`, 1 identity/recipient parse, 1 registry extraction,
+/// concurrent 6-wide `PUT /ciphers/{id}` pipelining, and 1 batched history
+/// write (`record_revisions_batch`).
+#[wasm_bindgen(js_name = wasm_batch_rewrap)]
+pub async fn wasm_batch_rewrap(
+    session_value: JsValue,
+    items_value: JsValue,
+    software_secret_armored: String,
+    recipients_value: JsValue,
+    opts_value: JsValue,
+) -> Result<JsValue, JsValue> {
+    let mut secret_guard = zeroize::Zeroizing::new(software_secret_armored);
+    let software_secret =
+        ragewarden_core::ArmoredAgeSecret::try_new(std::mem::take(&mut *secret_guard))
+            .map_err(|e| js_err(format!("software secret: {e}")))?;
+
+    let (server, session) = jsvalue_to_session(&session_value)?;
+    let items: Vec<BatchRewrapItem> = parse_json(&items_value, "batch rewrap items")?;
+    let recipients = parse_recipients(&recipients_value)?;
+    let opts: BatchRewrapOpts = if opts_value.is_null() || opts_value.is_undefined() {
+        BatchRewrapOpts::default()
+    } else {
+        parse_json(&opts_value, "batch rewrap options")?
+    };
+
+    let client = JsHttpClient::new();
+    let plan = prepare_batch_plan(
+        &client,
+        &server,
+        &session,
+        &items,
+        software_secret,
+        &recipients,
+        &opts,
+    )
+    .await
+    .map_err(|e| match e.code() {
+        Some(code) => js_err_with_code(code, e),
+        None => js_err(e),
+    })?;
+
+    let server_rc = std::rc::Rc::new(server);
+    let session_rc = std::rc::Rc::new(session);
+    let now_ms = (js_sys::Date::now() as i64).max(0);
+
+    let mut updated = Vec::with_capacity(plan.writes.len());
+    let mut failed = plan.failed;
+    let mut history_entries = Vec::new();
+
+    type PutOutcome = Result<(), (String, Option<String>)>;
+
+    let mut pending = plan.writes.into_iter();
+    loop {
+        let chunk: Vec<_> = pending.by_ref().take(BATCH_PUT_CONCURRENCY).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        let outcomes: std::rc::Rc<std::cell::RefCell<Vec<Option<PutOutcome>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(vec![None; chunk.len()]));
+        let promises = js_sys::Array::new();
+        let mut meta: Vec<(String, Option<String>)> = Vec::with_capacity(chunk.len());
+
+        for (slot, w) in chunk.into_iter().enumerate() {
+            meta.push((w.id.clone(), w.prior_blob));
+            let server_c = std::rc::Rc::clone(&server_rc);
+            let session_c = std::rc::Rc::clone(&session_rc);
+            let outcomes_c = std::rc::Rc::clone(&outcomes);
+            let id = w.id;
+            let cipher_in = w.cipher_in;
+            let rev = w.last_known_revision;
+            let promise = wasm_bindgen_futures::future_to_promise(async move {
+                let put_client = JsHttpClient::new();
+                let outcome = match sync::update_cipher_if(
+                    &put_client,
+                    &server_c,
+                    &session_c,
+                    &id,
+                    &cipher_in,
+                    rev.as_deref(),
+                )
+                .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(e) if sync::is_conflict(&e) => Err((
+                        format!(
+                            "{id} changed on another device since this copy was read; refresh and try again"
+                        ),
+                        Some("conflict".to_string()),
+                    )),
+                    Err(e) => Err((format!("update_cipher: {e}"), None)),
+                };
+                outcomes_c.borrow_mut()[slot] = Some(outcome);
+                Ok(JsValue::UNDEFINED)
+            });
+            promises.push(&promise);
+        }
+
+        JsFuture::from(js_sys::Promise::all(&promises))
+            .await
+            .map_err(|e| js_err(format!("batch put: {e:?}")))?;
+
+        let mut outcomes_vec = outcomes.borrow_mut();
+        for ((id, prior_blob), outcome) in meta.into_iter().zip(outcomes_vec.drain(..)) {
+            match outcome {
+                Some(Ok(())) => {
+                    updated.push(id.clone());
+                    if let Some(prior) = prior_blob {
+                        history_entries.push(ragewarden_core::history::HistoryEntry::revision(
+                            id,
+                            prior,
+                            Vec::new(),
+                            now_ms,
+                        ));
+                    }
+                }
+                Some(Err((error, code))) => {
+                    failed.push(BatchRewrapFailure { id, error, code });
+                }
+                None => {
+                    failed.push(BatchRewrapFailure {
+                        id,
+                        error: "update_cipher did not complete".into(),
+                        code: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if !history_entries.is_empty() {
+        ragewarden_core::history::record_revisions_batch(
+            &client,
+            &server_rc,
+            &session_rc,
+            &plan.vault,
+            None,
+            history_entries,
+        )
+        .await
+        .map_err(|e| js_err(format!("record history: {e}")))?;
+    }
+
+    let result = BatchRewrapResult {
+        updated,
+        skipped_not_software: plan.skipped_not_software,
+        failed,
+    };
+    let s =
+        serde_json::to_string(&result).map_err(|e| js_err(format!("serialize batch result: {e}")))?;
+    js_sys::JSON::parse(&s).map_err(|e| js_err(format!("JSON.parse batch result: {e:?}")))
+}
+
+/// Offline replay: records the item's current (server) payload in history,
+/// right before a queued change to it is sent.
+#[wasm_bindgen(js_name = wasm_record_prior_now)]
+pub async fn wasm_record_prior_now(
+    session_value: JsValue,
+    cipher_id: String,
+    deleted: bool,
+) -> Result<(), JsValue> {
+    let (server, session) = jsvalue_to_session(&session_value)?;
+    let client = JsHttpClient::new();
+    record_prior(&client, &server, &session, &cipher_id, deleted).await
+}
+
+/// Offline replay: a queued change that was set aside because the item
+/// changed elsewhere keeps its protected payload in the item's history, so it
+/// can be brought back. `request_body` is the queued PUT body. Returns whether
+/// there was a payload to keep.
+#[wasm_bindgen(js_name = wasm_keep_set_aside_change)]
+pub async fn wasm_keep_set_aside_change(
+    session_value: JsValue,
+    cipher_id: String,
+    request_body: String,
+) -> Result<bool, JsValue> {
+    let (server, session) = jsvalue_to_session(&session_value)?;
+    let cipher: Cipher = serde_json::from_str(&request_body)
+        .map_err(|e| js_err(format!("queued change: {e}")))?;
+    let Some(blob) =
+        extract_rage_blob(&session, &cipher).map_err(|e| js_err(format!("queued change: {e}")))?
+    else {
+        return Ok(false);
+    };
+    let client = JsHttpClient::new();
+    let vault = fetch_vault(&client, &server, &session)
+        .await
+        .map_err(|e| js_err(format!("fetch_vault: {e}")))?;
+    let entry = ragewarden_core::history::HistoryEntry::revision(
+        cipher_id,
+        blob,
+        vec!["offline change set aside".to_string()],
+        (js_sys::Date::now() as i64).max(0),
+    );
+    ragewarden_core::history::record_revision(&client, &server, &session, &vault, None, entry)
+        .await
+        .map_err(|e| js_err(format!("record history: {e}")))?;
+    Ok(true)
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(value: &JsValue, what: &str) -> Result<T, JsValue> {
@@ -598,8 +1011,10 @@ pub async fn wasm_save_item(
     protected_fields: JsValue,
     recipients_value: JsValue,
     prf_table_value: JsValue,
+    opts_value: JsValue,
 ) -> Result<JsValue, JsValue> {
     let (server, session) = jsvalue_to_session(&session_value)?;
+    let opts = RewriteOpts::parse(&opts_value)?;
     let secrets: Option<std::collections::BTreeMap<String, String>> =
         if protected_fields.is_null() || protected_fields.is_undefined() {
             None
@@ -639,27 +1054,20 @@ pub async fn wasm_save_item(
         }
         Some(id) => {
             let mut edit: sync::CipherEdit = parse_json(&item, "item")?;
-            let existing = sync::get_cipher(&client, &server, &session, &id)
-                .await
-                .map_err(|e| js_err(format!("get_cipher: {e}")))?;
-            let cipher_type = sync::edit_preserving(&session, &existing, None, &edit)
-                .map_err(|e| js_err(format!("edit: {e}")))?
-                .cipher_type;
-            let sealed = seal(cipher_type)?;
-            if let Some((_, names)) = &sealed {
-                edit.protected_fields = Some(names.clone());
-                record_prior(&client, &server, &session, &id, false).await?;
-            }
-            let cipher_in = sync::edit_preserving(
-                &session,
-                &existing,
-                sealed.as_ref().map(|(a, _)| a.as_str()),
-                &edit,
-            )
-            .map_err(|e| js_err(format!("edit: {e}")))?;
-            core_update_cipher(&client, &server, &session, &id, &cipher_in)
-                .await
-                .map_err(|e| js_err(format!("update_cipher: {e}")))?
+            guarded_rewrite(&client, &server, &session, &id, &opts, |existing| {
+                let cipher_type = sync::edit_preserving(&session, existing, None, &edit)
+                    .map_err(|e| js_err(format!("edit: {e}")))?
+                    .cipher_type;
+                let sealed = seal(cipher_type)?;
+                if let Some((_, names)) = &sealed {
+                    edit.protected_fields = Some(names.clone());
+                }
+                let armored = sealed.map(|(a, _)| a);
+                let cipher_in = sync::edit_preserving(&session, existing, armored.as_deref(), &edit)
+                    .map_err(|e| js_err(format!("edit: {e}")))?;
+                Ok((armored, cipher_in))
+            })
+            .await?
         }
     };
     cipher_to_jsvalue(&session, &saved)
@@ -746,7 +1154,7 @@ pub async fn wasm_edit_cipher(
     }
     let fields = parse_field_map(&changed_fields)?;
     let client = JsHttpClient::new();
-    let saved = sync::update_preserving(
+    let saved = match sync::update_preserving(
         &client,
         &server,
         &session,
@@ -755,7 +1163,11 @@ pub async fn wasm_edit_cipher(
         &edit_from_fields(&fields),
     )
     .await
-    .map_err(|e| js_err(format!("update_preserving: {e}")))?;
+    {
+        Ok(c) => c,
+        Err(e) if sync::is_conflict(&e) => return Err(conflict_err(&cipher_id)),
+        Err(e) => return Err(js_err(format!("update_preserving: {e}"))),
+    };
     cipher_to_jsvalue(&session, &saved)
 }
 
@@ -917,41 +1329,10 @@ fn jsvalue_to_cipher(v: &JsValue) -> Result<Cipher, JsValue> {
 }
 
 fn cipher_to_jsvalue(session: &Session, cipher: &Cipher) -> Result<JsValue, JsValue> {
-    let id = cipher.id.clone().unwrap_or_default();
-    let name = cipher_name(session, cipher).unwrap_or_else(|_| "(undecryptable)".into());
-    let rage_blob = extract_rage_blob(session, cipher).ok().flatten();
-    let rage = rage_blob.is_some();
-    let (decryptable, recipient_count, legacy_wrap) = match &rage_blob {
-        Some(armored) => {
-            let a = assess_rage_header(armored, &LocalIdentityInventory::default());
-            (a.decryptable, a.recipient_count, a.legacy_prf_wraps > 0)
-        }
-        None => (true, 0, false),
-    };
-    let kind = match cipher.cipher_type {
-        1 => "login",
-        2 => "note",
-        3 => "card",
-        4 => "identity",
-        5 => "ssh_key",
-        _ => "other",
-    };
-    let internal = is_internal_cipher_name(&name);
-    let display = DisplayCipher {
-        id,
-        name,
-        username: None,
-        site: None,
-        kind: kind.into(),
-        rage,
-        decryptable,
-        recipient_count,
-        legacy_wrap,
-        internal,
-        favorite: cipher.favorite,
-        folder_id: cipher.folder_id.clone(),
-        raw: cipher.clone(),
-    };
+    let empty_inv = LocalIdentityInventory::default();
+    let prepared = PreparedInventory::from_inventory(&empty_inv);
+    let user_keys = ItemKeys::user(session).ok();
+    let display = build_display_cipher(user_keys.as_ref(), cipher, &prepared);
     let s = serde_json::to_string(&display).map_err(|e| js_err(format!("serialize: {e}")))?;
     js_sys::JSON::parse(&s).map_err(|e| js_err(format!("JSON.parse: {e:?}")))
 }
@@ -1147,9 +1528,9 @@ async fn invoke_native_callback(
         B64.decode(key_b64.trim())
             .map_err(|e| js_err(format!("fileKeyB64 is not valid base64: {e}")))?,
     );
-    let file_key: [u8; 16] = raw.as_slice().try_into().map_err(|_| {
+    let file_key: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
         js_err(format!(
-            "fileKeyB64 must decode to a 16-byte age file key, got {} bytes",
+            "fileKeyB64 must decode to a 32-byte file key, got {} bytes",
             raw.len()
         ))
     })?;
@@ -1236,7 +1617,7 @@ impl Identity for SuppliedFileKeyIdentity {
 }
 
 fn collect_stanzas(blob: &[u8]) -> Result<Vec<Stanza>, JsValue> {
-    ragewarden_core::parse_header_stanzas(&AgeBlob::from_bytes(blob.to_vec()))
+    ragewarden_core::parse_header_stanzas_bytes(blob)
         .map_err(|e| js_err_with_code(e.code(), format!("parse header: {e}")))
 }
 
@@ -1266,9 +1647,27 @@ pub async fn wasm_publish_recipient_to_registry(
     session_value: JsValue,
     entry_value: JsValue,
 ) -> Result<JsValue, JsValue> {
-    let (server, session) = jsvalue_to_session(&session_value)?;
+    let entry = parse_registry_entry(&entry_value)?;
+    publish_entries(session_value, vec![entry]).await
+}
 
-    let entry_json: String = js_sys::JSON::stringify(&entry_value)
+/// Several entries in one registry write: one /sync and one PUT instead of a
+/// pair per entry. Enrolment publishes the passkey and its software key
+/// together, which used to download the whole vault twice.
+#[wasm_bindgen(js_name = wasm_publish_recipients_to_registry)]
+pub async fn wasm_publish_recipients_to_registry(
+    session_value: JsValue,
+    entries_value: JsValue,
+) -> Result<JsValue, JsValue> {
+    let entries = js_sys::Array::from(&entries_value)
+        .iter()
+        .map(|v| parse_registry_entry(&v))
+        .collect::<Result<Vec<_>, _>>()?;
+    publish_entries(session_value, entries).await
+}
+
+fn parse_registry_entry(value: &JsValue) -> Result<RegistryEntry, JsValue> {
+    let entry_json: String = js_sys::JSON::stringify(value)
         .map_err(|e| js_err(format!("stringify registry entry: {e:?}")))?
         .into();
     let entry: RegistryEntry = serde_json::from_str(&entry_json)
@@ -1276,41 +1675,40 @@ pub async fn wasm_publish_recipient_to_registry(
     if entry.id.is_empty() {
         return Err(js_err("registry entry id is required"));
     }
-
-    let client = JsHttpClient::new();
-    let vault = fetch_vault(&client, &server, &session)
-        .await
-        .map_err(|e| js_err(format!("fetch_vault: {e}")))?;
-
-    let mut doc = core_registry::extract_document(&session, &vault)
-        .map_err(|e| js_err(format!("read registry: {e}")))?
-        .unwrap_or_default();
-
-    if let Some(existing) = doc.entries.iter().find(|e| e.id == entry.id) {
-        if *existing == entry {
-            return Ok(JsValue::NULL);
-        }
-    }
-    doc.entries.retain(|e| e.id != entry.id);
-    doc.entries.push(entry);
-
-    let payload =
-        serde_json::to_string(&doc).map_err(|e| js_err(format!("serialize registry: {e}")))?;
-    let cipher_in = build_meta_cipher(&session, REGISTRY_MARKER_NAME, &payload)
-        .map_err(|e| js_err(format!("build_meta_cipher: {e}")))?;
-
-    let saved = match core_registry::marker_cipher_id(&session, &vault) {
-        Some(id) => core_update_cipher(&client, &server, &session, id, &cipher_in)
-            .await
-            .map_err(|e| js_err(format!("update_cipher: {e}")))?,
-        None => core_create_cipher(&client, &server, &session, &cipher_in)
-            .await
-            .map_err(|e| js_err(format!("create_cipher: {e}")))?,
-    };
-
-    Ok(JsValue::from_str(saved.id.as_deref().unwrap_or("")))
+    Ok(entry)
 }
 
+/// Publishes `entries` (this browser's own keys) through a revision-checked
+/// read-modify-write. Returns `{ refused, fingerprints }`: ids refused because
+/// the account revoked that key (the caller forgets them instead of
+/// republishing), and the fingerprints of the entries now published, which
+/// this browser trusts.
+async fn publish_entries(
+    session_value: JsValue,
+    entries: Vec<RegistryEntry>,
+) -> Result<JsValue, JsValue> {
+    let (server, session) = jsvalue_to_session(&session_value)?;
+    let client = JsHttpClient::new();
+    let mut refused: Vec<String> = Vec::new();
+    core_registry::update_document(&client, &server, &session, None, |doc| {
+        let (changed, r) = doc.publish(&entries);
+        refused = r;
+        changed
+    })
+    .await
+    .map_err(|e| js_err(format!("publish to registry: {e}")))?;
+    let fingerprints: Vec<String> = entries
+        .iter()
+        .filter(|e| !refused.contains(&e.id))
+        .map(|e| e.fingerprint())
+        .collect();
+    let s = serde_json::json!({ "refused": refused, "fingerprints": fingerprints }).to_string();
+    js_sys::JSON::parse(&s).map_err(|e| js_err(format!("re-parse publish result: {e:?}")))
+}
+
+/// Removes a key from the account: the entry goes and a revocation is
+/// recorded, so no client publishes or wraps to that key again. Returns the
+/// revoked key's fingerprint, or null when no entry has that id.
 #[wasm_bindgen(js_name = wasm_unpublish_from_registry)]
 pub async fn wasm_unpublish_from_registry(
     session_value: JsValue,
@@ -1320,42 +1718,60 @@ pub async fn wasm_unpublish_from_registry(
     if entry_id.is_empty() {
         return Err(js_err("entry_id required"));
     }
-
     let client = JsHttpClient::new();
-    let vault = fetch_vault(&client, &server, &session)
-        .await
-        .map_err(|e| js_err(format!("fetch_vault: {e}")))?;
-
-    let Some(mut doc) = core_registry::extract_document(&session, &vault)
-        .map_err(|e| js_err(format!("read registry: {e}")))?
-    else {
-        return Ok(JsValue::NULL);
-    };
-
-    let before = doc.entries.len();
-    doc.entries.retain(|e| e.id != entry_id);
-    if doc.entries.len() == before {
-        return Ok(JsValue::NULL);
-    }
-
-    let payload =
-        serde_json::to_string(&doc).map_err(|e| js_err(format!("serialize registry: {e}")))?;
-    let cipher_in = build_meta_cipher(&session, REGISTRY_MARKER_NAME, &payload)
-        .map_err(|e| js_err(format!("build_meta_cipher: {e}")))?;
-
-    let Some(marker_id) = core_registry::marker_cipher_id(&session, &vault) else {
-        return Ok(JsValue::NULL);
-    };
-    let saved = core_update_cipher(&client, &server, &session, marker_id, &cipher_in)
-        .await
-        .map_err(|e| js_err(format!("update_cipher: {e}")))?;
-    Ok(JsValue::from_str(saved.id.as_deref().unwrap_or("")))
+    let now = (js_sys::Date::now() as i64).max(0);
+    let mut revoked: Option<String> = None;
+    core_registry::update_document(&client, &server, &session, None, |doc| {
+        revoked = doc
+            .entries
+            .iter()
+            .find(|e| e.id == entry_id)
+            .map(|e| e.fingerprint());
+        doc.revoke(&entry_id, now)
+    })
+    .await
+    .map_err(|e| js_err(format!("revoke in registry: {e}")))?;
+    Ok(revoked.map(|f| JsValue::from_str(&f)).unwrap_or(JsValue::NULL))
 }
 
-#[wasm_bindgen(js_name = wasm_fetch_registry)]
-pub async fn wasm_fetch_registry(session_value: JsValue) -> Result<JsValue, JsValue> {
+/// The fingerprint a registry entry is trusted by (`core::trust`).
+#[wasm_bindgen(js_name = wasm_registry_fingerprint)]
+pub fn wasm_registry_fingerprint(entry_value: JsValue) -> Result<String, JsValue> {
+    Ok(parse_registry_entry(&entry_value)?.fingerprint())
+}
+
+/// Sorts a registry document's keys into trusted and pending for this
+/// browser (`core::trust::review`) without fetching anything: the vault fetch
+/// already carries the registry. Returns `{ pending, trustState }`.
+#[wasm_bindgen(js_name = wasm_trust_review)]
+pub fn wasm_trust_review(registry_doc: JsValue, trust_state: JsValue) -> Result<JsValue, JsValue> {
+    let doc: RegistryDocument = if registry_doc.is_null() || registry_doc.is_undefined() {
+        RegistryDocument::default()
+    } else {
+        parse_json(&registry_doc, "registry")?
+    };
+    let state: ragewarden_core::trust::TrustedKeys =
+        if trust_state.is_null() || trust_state.is_undefined() {
+            Default::default()
+        } else {
+            parse_json(&trust_state, "trust state")?
+        };
+    let review = ragewarden_core::trust::review(&doc, &[], &state);
+    let s = serde_json::json!({ "pending": review.pending, "trustState": review.state }).to_string();
+    js_sys::JSON::parse(&s).map_err(|e| js_err(format!("re-parse review: {e:?}")))
+}
+
+/// A fingerprint as people compare it.
+#[wasm_bindgen(js_name = wasm_short_fingerprint)]
+pub fn wasm_short_fingerprint(fingerprint: String) -> String {
+    ragewarden_core::trust::short_fingerprint(&fingerprint)
+}
+
+async fn fetch_registry_with_client(
+    session_value: JsValue,
+    client: JsHttpClient,
+) -> Result<JsValue, JsValue> {
     let (server, session) = jsvalue_to_session(&session_value)?;
-    let client = JsHttpClient::new();
     let vault = fetch_vault(&client, &server, &session)
         .await
         .map_err(|e| js_err(format!("fetch_vault: {e}")))?;
@@ -1368,6 +1784,145 @@ pub async fn wasm_fetch_registry(session_value: JsValue) -> Result<JsValue, JsVa
         }
         None => Ok(JsValue::NULL),
     }
+}
+
+#[wasm_bindgen(js_name = wasm_fetch_registry)]
+pub async fn wasm_fetch_registry(session_value: JsValue) -> Result<JsValue, JsValue> {
+    fetch_registry_with_client(session_value, JsHttpClient::reusing_sync()).await
+}
+
+#[wasm_bindgen(js_name = wasm_fetch_registry_fresh)]
+pub async fn wasm_fetch_registry_fresh(session_value: JsValue) -> Result<JsValue, JsValue> {
+    fetch_registry_with_client(session_value, JsHttpClient::new()).await
+}
+
+/// Publish an HMAC-SHA512 reverse-pairing acknowledgment for 1-scan
+/// bidirectional QR pairing, re-verifying uniqueness and revocation preconditions
+/// on every CAS retry.
+#[wasm_bindgen(js_name = wasm_publish_pair_ack)]
+pub async fn wasm_publish_pair_ack(
+    session_value: JsValue,
+    target_id: String,
+    target_fp: String,
+    scanner_id: String,
+    scanner_fp: String,
+    nonce_b64: String,
+    local_revoked_value: JsValue,
+) -> Result<bool, JsValue> {
+    let (server, session) = jsvalue_to_session(&session_value)?;
+    let nonce =
+        decode_pairing_nonce(&nonce_b64).map_err(|e| js_err(format!("pairing nonce: {e}")))?;
+    let local_revoked = parse_string_array(&local_revoked_value)?;
+    let now_ms = js_sys::Date::now().max(0.0) as u64;
+    let tfp = target_fp.trim().to_ascii_lowercase();
+    let sfp = scanner_fp.trim().to_ascii_lowercase();
+    let is_local_revoked = |fp: &str| {
+        local_revoked
+            .iter()
+            .any(|r| r.trim().eq_ignore_ascii_case(fp))
+    };
+
+    let client = JsHttpClient::new();
+    let mut published = false;
+    core_registry::update_document(&client, &server, &session, None, |doc| {
+        published = false;
+        if doc.has_duplicate_ids() {
+            return false;
+        }
+        if target_id == scanner_id || tfp == sfp {
+            return false;
+        }
+        if doc.is_revoked_fp(&tfp)
+            || doc.is_revoked_fp(&sfp)
+            || doc
+                .revoked
+                .iter()
+                .any(|r| r.id == target_id || r.id == scanner_id)
+            || is_local_revoked(&tfp)
+            || is_local_revoked(&sfp)
+        {
+            return false;
+        }
+        let target_live = doc
+            .entries
+            .iter()
+            .filter(|e| e.id == target_id && e.fingerprint() == tfp && !doc.is_revoked(e))
+            .count()
+            == 1;
+        let scanner_live = doc
+            .entries
+            .iter()
+            .filter(|e| e.id == scanner_id && e.fingerprint() == sfp && !doc.is_revoked(e))
+            .count()
+            == 1;
+        if !target_live || !scanner_live {
+            return false;
+        }
+        let Ok(ack) = PairingAck::sign(&target_id, &tfp, &scanner_id, &sfp, now_ms, &nonce)
+        else {
+            return false;
+        };
+        published = doc.add_pair_ack(ack, now_ms);
+        published
+    })
+    .await
+    .map_err(|e| js_err(format!("publish pair ack: {e}")))?;
+    drop(nonce);
+    Ok(published)
+}
+
+/// Poll the fresh vault registry for a valid `PairingAck` bound to
+/// `(target_id, target_fp, nonce_b64)`. Returns `null` or the matched `WireEntry`.
+#[wasm_bindgen(js_name = wasm_poll_pair_ack)]
+pub async fn wasm_poll_pair_ack(
+    session_value: JsValue,
+    target_id: String,
+    target_fp: String,
+    nonce_b64: String,
+    local_revoked_value: JsValue,
+) -> Result<JsValue, JsValue> {
+    let (server, session) = jsvalue_to_session(&session_value)?;
+    let nonce =
+        decode_pairing_nonce(&nonce_b64).map_err(|e| js_err(format!("pairing nonce: {e}")))?;
+    let local_revoked = parse_string_array(&local_revoked_value)?;
+    let client = JsHttpClient::new();
+    let vault = fetch_vault(&client, &server, &session)
+        .await
+        .map_err(|e| js_err(format!("fetch_vault: {e}")))?;
+    let Some(doc) = core_registry::extract_document(&session, &vault)
+        .map_err(|e| js_err(format!("read registry: {e}")))?
+    else {
+        return Ok(JsValue::NULL);
+    };
+    let mut pair_session = PairingSession::from_nonce(target_id, target_fp, nonce, 0);
+    let matched = pair_session.try_accept_from_document(&doc, &local_revoked, 0);
+    match matched {
+        Some(entry) => {
+            let s = serde_json::to_string(&entry)
+                .map_err(|e| js_err(format!("serialize matched entry: {e}")))?;
+            js_sys::JSON::parse(&s).map_err(|e| js_err(format!("re-parse matched entry: {e:?}")))
+        }
+        None => Ok(JsValue::NULL),
+    }
+}
+
+/// Best-effort CAS removal of consumed `pairAcks` addressed to `(target_id, target_fp)`.
+#[wasm_bindgen(js_name = wasm_consume_pair_acks)]
+pub async fn wasm_consume_pair_acks(
+    session_value: JsValue,
+    target_id: String,
+    target_fp: String,
+) -> Result<bool, JsValue> {
+    let (server, session) = jsvalue_to_session(&session_value)?;
+    let client = JsHttpClient::new();
+    let mut consumed = false;
+    core_registry::update_document(&client, &server, &session, None, |doc| {
+        consumed = doc.consume_pair_acks_for(&target_id, &target_fp);
+        consumed
+    })
+    .await
+    .map_err(|e| js_err(format!("consume pair acks: {e}")))?;
+    Ok(consumed)
 }
 
 /// The canonical recipient-selection policy, reached from JavaScript.
@@ -1392,9 +1947,16 @@ pub async fn wasm_fetch_registry(session_value: JsValue) -> Result<JsValue, JsVa
 pub async fn wasm_select_encrypt_recipients(
     session_value: JsValue,
     local_prf_entry_ids: JsValue,
+    preview_only: Option<bool>,
+    trust_state: JsValue,
 ) -> Result<JsValue, JsValue> {
     let (server, session) = jsvalue_to_session(&session_value)?;
-    let client = JsHttpClient::new();
+    // A preview may show a slightly old registry; a write never wraps to one.
+    let client = if preview_only.unwrap_or(false) {
+        JsHttpClient::reusing_sync()
+    } else {
+        JsHttpClient::new()
+    };
     let vault = fetch_vault(&client, &server, &session)
         .await
         .map_err(|e| js_err(format!("fetch_vault: {e}")))?;
@@ -1403,17 +1965,18 @@ pub async fn wasm_select_encrypt_recipients(
     } else {
         Some(parse_string_array(&local_prf_entry_ids)?)
     };
-    let selection = crate::recipient_select::select_encrypt_recipients(&session, &vault, local)
-        .map_err(|e| js_err(format!("read registry: {e}")))?;
+    let trusted: ragewarden_core::trust::TrustedKeys =
+        if trust_state.is_null() || trust_state.is_undefined() {
+            Default::default()
+        } else {
+            parse_json(&trust_state, "trust state")?
+        };
+    let selection =
+        crate::recipient_select::select_encrypt_recipients(&session, &vault, local, &trusted)
+            .map_err(|e| js_err(format!("read registry: {e}")))?;
     let s = serde_json::to_string(&selection)
         .map_err(|e| js_err(format!("serialize selection: {e}")))?;
     js_sys::JSON::parse(&s).map_err(|e| js_err(format!("re-parse selection: {e:?}")))
-}
-
-#[allow(dead_code)]
-fn _registry_re_exports() {
-    let _: Option<&str> = Some(registry_kinds::FIDO2);
-    let _: RegistryDocument = RegistryDocument::default();
 }
 
 /// Records the revision an update is about to replace in the account's one

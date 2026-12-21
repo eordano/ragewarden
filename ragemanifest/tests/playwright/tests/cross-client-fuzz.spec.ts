@@ -17,22 +17,6 @@ interface ServerCipher {
 
 interface SyncResponse { Ciphers?: ServerCipher[] }
 
-/**
- * Read a key that the server may spell in either case.
- *
- * Bitwarden's own API returns PascalCase; Vaultwarden returns camelCase, and
- * the harness runs Vaultwarden 1.37.0. core/src/sync.rs:900 already knows this
- * -- every field there is `#[serde(rename = "Ciphers", alias = "ciphers")]` --
- * but the interfaces above were written PascalCase-only and, because the block
- * that reads them was dead code until now, nothing ever caught it. Reading
- * `sync.Ciphers` off a camelCase body yields undefined, so the two count
- * assertions below saw an empty vault and failed on a server that was in fact
- * holding exactly the ciphertext they meant to inspect.
- *
- * Accept both rather than pinning to Vaultwarden's spelling: this suite is the
- * one that claims cross-client compatibility, so it should not start failing
- * against a real Bitwarden server.
- */
 function pick<T>(obj: unknown, ...names: string[]): T | undefined {
   if (!obj || typeof obj !== 'object') return undefined;
   for (const n of names) {
@@ -72,6 +56,18 @@ async function fetchSync(server: string, accessToken: string): Promise<SyncRespo
   return res.json();
 }
 
+async function approvePendingKeys(page: Page): Promise<number> {
+  return page.evaluate(async () => {
+    const v = (window as unknown as { RagewardenVault: {
+      pendingKeys: () => Promise<{ fingerprint: string }[]>;
+      approveKey: (fp: string) => Promise<unknown>;
+    } }).RagewardenVault;
+    const pending = await v.pendingKeys();
+    for (const k of pending) await v.approveKey(k.fingerprint);
+    return pending.length;
+  });
+}
+
 async function popupResync(page: Page): Promise<{ ciphers: { id: string; name: string; rage: boolean }[] }> {
   return page.evaluate(async () => {
     const w = window as unknown as {
@@ -97,18 +93,6 @@ async function popupReboot(page: Page, popupUrl: string): Promise<void> {
   await waitForBootstrap(page);
 }
 
-/**
- * The popup's Bitwarden access token, read the way the extension itself reads
- * it: the envelope in `chrome.storage.local`, decrypted with the AES-GCM key
- * that lives in `chrome.storage.session` (see `ext/glue/storage.js`).
- *
- * This used to be an inline block that resolved to `''` on every path -- it
- * called `chrome.storage.local.get` and then threw the result away -- so the
- * `if (accessToken)` guard downstream was always false and the "server stays
- * opaque" assertions never ran once. Hence: no fallback to `''`. If the token
- * cannot be read the caller gets an exception and the test fails, because a
- * fuzz run that never checks the server is not a fuzz run worth being green.
- */
 async function readAccessToken(page: Page): Promise<string> {
   const got = await page.evaluate(async () => {
     // No `: Uint8Array` return annotation -- that widens to
@@ -152,9 +136,6 @@ async function readAccessToken(page: Page): Promise<string> {
         why = `envelope decrypt failed: ${(e as Error).message}`;
       }
     }
-    // Test-hook mirror of the same blob, published by vault.js when the build
-    // has testHooks on. Covers the window between login and the first flush of
-    // the envelope to storage.
     const mirror = (window as unknown as { __ragewardenSession?: { access_token?: string } })
       .__ragewardenSession;
     if (mirror?.access_token) return { token: mirror.access_token, why: '' };
@@ -176,7 +157,6 @@ async function popupReveal(page: Page, cipherId: string): Promise<string> {
   }, cipherId);
 }
 
-/** A cross-device registry entry as `core/src/registry.rs::WireEntry` puts it on the wire. */
 interface RegistryEntry {
   id: string;
   kind: string;
@@ -199,13 +179,6 @@ async function readRegistry(page: Page): Promise<RegistryEntry[]> {
   });
 }
 
-/**
- * Publish an entry the way another client would: straight through
- * `wasm_publish_recipient_to_registry`, bypassing `vault.js`'s own builders.
- * That is the only way to put a `Fido2` entry in the registry now that the
- * browser never writes one, and it is also how a legacy (mistagged) entry is
- * reproduced without checking out an older build.
- */
 async function publishRegistryEntry(page: Page, entry: RegistryEntry): Promise<void> {
   await page.evaluate(async (e) => {
     const w = window as unknown as {
@@ -219,7 +192,6 @@ async function publishRegistryEntry(page: Page, entry: RegistryEntry): Promise<v
   }, entry);
 }
 
-/** The inverse of `publishRegistryEntry`, same route: straight through wasm. */
 async function unpublishRegistryEntry(page: Page, id: string): Promise<void> {
   await page.evaluate(async (i) => {
     const w = window as unknown as {
@@ -283,7 +255,7 @@ test.describe('cross-client fuzz', () => {
       dismissProtectionWizard: false,
     });
     await popup.waitForSelector('.ragewarden-onb-card h1', { state: 'visible' });
-    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Set up Ragewarden protection');
+    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Enroll passkey');
     await popup.click('.ragewarden-onb-primary');
     await finishWizardWithPaper(popup);
     await waitForBootstrap(popup);
@@ -349,10 +321,6 @@ test.describe('cross-client fuzz', () => {
           const wasm = await w.RagewardenVault.crypto.init();
           const sessionBlob = (window as unknown as { __ragewardenSession?: unknown }).__ragewardenSession;
           if (!sessionBlob) return { failed: 'no session on window (build without testHooks?)' };
-          // Must go through the canonical policy, exactly as the extension
-          // does. This block used to keep only Software/Recovery entries -- the
-          // same filter the production code had -- so the cross-client fuzz
-          // test agreed with the bug instead of catching it.
           const selection = await wasm.wasm_select_encrypt_recipients(sessionBlob, null) as
             { recipients?: unknown[]; skipped?: unknown[] } | null;
           const recipients = selection?.recipients ?? [];
@@ -369,11 +337,6 @@ test.describe('cross-client fuzz', () => {
           );
           return { ok: true };
         }, [name, plaintext]);
-        // An empty selection is precisely the DEFECT-A regression this suite
-        // exists to catch: the popup would write a cipher that nobody -- not
-        // even the popup itself -- can ever open. This used to `test.skip`,
-        // which turned "the regression fired" into a green run and threw away
-        // every assertion the earlier rounds had already made. Fail instead.
         expect(
           (ok as { failed?: string }).failed,
           `[round ${round}] popup write`,
@@ -431,9 +394,6 @@ test.describe('cross-client fuzz', () => {
         expect(leaked, `[round ${round}] §0c: plaintext leaked into ${leaked}`).toBeNull();
       }
 
-      // §0d -- the server holds ciphertext and nothing else. This runs
-      // unconditionally: `readAccessToken` throws rather than handing back a
-      // falsy token, so there is no path where the block below is skipped.
       const accessToken = await readAccessToken(popup);
       const sync = await fetchSync(vaultwardenUrl, accessToken);
       const serverCiphers = syncCiphers(sync);
@@ -442,10 +402,6 @@ test.describe('cross-client fuzz', () => {
         `[round ${round}] /api/sync returned no ciphers, so the opacity checks would inspect nothing`,
       ).toBeGreaterThan(0);
 
-      // Whole-response scan first. The per-field walk below only sees the
-      // custom-field Values we model; a plaintext that escaped into Name,
-      // Notes, or a field shape this test does not know about would sail past
-      // it. Serialising the entire body catches all of them.
       const body = JSON.stringify(sync);
       for (const [n, plaintext] of written) {
         expect(
@@ -466,9 +422,6 @@ test.describe('cross-client fuzz', () => {
           ).toBe(true);
         }
       }
-      // Every rage cipher carries the age blob in a custom field named
-      // `rage:v1` (core/src/sync.rs), so zero inspected fields means the shape
-      // changed under us and the Type-2 assertion above became a no-op.
       expect(
         inspectedFields,
         `[round ${round}] no custom field Values on the server -- expected at least the rage:v1 payload`,
@@ -502,7 +455,7 @@ test.describe('cross-client fuzz', () => {
     });
     await popup.waitForSelector('.ragewarden-onb-card h1', { state: 'visible', timeout: 30_000 });
     await expect(popup.locator('.ragewarden-onb-card h1'))
-      .toHaveText('Set up Ragewarden protection', { timeout: 15_000 });
+      .toHaveText('Enroll passkey', { timeout: 15_000 });
     await popup.click('.ragewarden-onb-primary');
     await finishWizardWithPaper(popup);
     await waitForBootstrap(popup);
@@ -552,12 +505,6 @@ test.describe('cross-client fuzz', () => {
       const w = window as unknown as { RagewardenVault: { listRecipients: () => Promise<{ id: string; kind: string }[]> } };
       return w.RagewardenVault.listRecipients();
     });
-    // `PasskeyPrf`, not `Fido2`. This assertion used to read `=== 'Fido2'` and
-    // so pinned the defect: the browser holds a WebAuthn-PRF passkey, which
-    // wraps into the `webauthn-prf-v1` stanza, and `Fido2` decodes to
-    // `Recipient::Fido2HmacSecret` -- a stanza this extension has no code to
-    // open (`src/wasm/sync.rs` filters to `TAG_WEBAUTHN_PRF_V1`). Every item
-    // wrapped to that entry was unopenable in the browser that enrolled it.
     const beforePasskey = beforeRegistry.filter(e => e.kind === 'PasskeyPrf').length;
     const beforeSoftware = beforeRegistry.filter(e => e.kind === 'Software').length;
     const beforeFido2 = beforeRegistry.filter(e => e.kind === 'Fido2').length;
@@ -572,17 +519,24 @@ test.describe('cross-client fuzz', () => {
     expect(enrolled.registryEntryIds.software, 'software entry id returned').toBeTruthy();
 
     const afterRegistry = await popup.evaluate(async () => {
-      const w = window as unknown as { RagewardenVault: { listRecipients: () => Promise<{ id: string; kind: string }[]> } };
+      const w = window as unknown as {
+        RagewardenVault: { listRecipients: () => Promise<{ id: string; kind: string; recoveryArmoredPubkey?: string }[]> };
+      };
       return w.RagewardenVault.listRecipients();
     });
     expect(
       afterRegistry.filter(e => e.kind === 'PasskeyPrf').length,
-      'enrollPasskey published a PasskeyPrf entry',
+      'enrollPasskey published a unified PasskeyPrf entry',
     ).toBe(beforePasskey + 1);
+    const publishedPasskey = afterRegistry.find(e => e.id === enrolled.registryEntryIds.passkey);
+    expect(
+      publishedPasskey?.recoveryArmoredPubkey ?? '',
+      'PasskeyPrf carries the PRF-sealed ML-KEM-1024 public key for remote wrapping',
+    ).toMatch(/^age1mlkem1024x255191/);
     expect(
       afterRegistry.filter(e => e.kind === 'Software').length,
-      'enrollPasskey published a Software entry',
-    ).toBe(beforeSoftware + 1);
+      'enrollPasskey does not publish a redundant separate Software entry',
+    ).toBe(beforeSoftware);
     expect(
       afterRegistry.filter(e => e.kind === 'Fido2').length,
       'the browser must publish no Fido2 entry at all; Fido2 is ragedroid\'s kind',
@@ -592,6 +546,7 @@ test.describe('cross-client fuzz', () => {
     expect((await rage.login(email, password)).code).toBe(0);
     expect((await rage.enrollSoftwareIdentity()).code).toBe(0);
     expect((await rage.sync()).code).toBe(0);
+    expect(await approvePendingKeys(popup), 'rageterm\'s key waits for approval in the browser').toBe(1);
 
     const loginName = `surface-login-${suffix}`;
     const noteName = `surface-note-${suffix}`;
@@ -645,18 +600,6 @@ test.describe('cross-client fuzz', () => {
     }
   });
 
-  /**
-   * Publishing the right kind from now on repairs nobody: `enrollPasskey` runs
-   * once, at first sign-in, and the wrong kind is durable server-side state. So
-   * this drives the migration against the state a real already-enrolled account
-   * is in, and against the entry the migration must NOT touch.
-   *
-   * The two registries cannot be told apart by id scheme alone across clients --
-   * rageterm derives `rageterm-fido2-<sha256(domain||rp||cred)>` for the same
-   * credential this browser calls `passkey-<sha256(cred)>` -- so ownership is
-   * proved from the local passkey store, and anything unprovable is left as it
-   * is. All three cases are exercised here.
-   */
   test('the browser repairs its own mistagged Fido2 passkey entry and leaves other Fido2 entries alone', async ({
     context, popupUrl, vaultwardenUrl,
   }) => {
@@ -680,7 +623,7 @@ test.describe('cross-client fuzz', () => {
       dismissProtectionWizard: false,
     });
     await popup.waitForSelector('.ragewarden-onb-card h1', { state: 'visible' });
-    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Set up Ragewarden protection');
+    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Enroll passkey');
     await popup.click('.ragewarden-onb-primary');
     await finishWizardWithPaper(popup);
     await waitForBootstrap(popup);
@@ -689,9 +632,6 @@ test.describe('cross-client fuzz', () => {
     const ownPasskey = enrolled.find(e => e.kind === 'PasskeyPrf' && e.id.startsWith('passkey-'));
     expect(ownPasskey, 'bootstrap published this browser\'s passkey as PasskeyPrf').toBeTruthy();
 
-    // ragedroid's entry. `Fido2` is CORRECT here -- Android passkeys really are
-    // wrapped as fido2-hmac (RecipientPolicy.kt) -- so retagging it would orphan
-    // every item the phone has already written.
     const androidEntry: RegistryEntry = {
       id: `android-passkey-${suffix}`,
       kind: 'Fido2',
@@ -705,8 +645,6 @@ test.describe('cross-client fuzz', () => {
     };
     await publishRegistryEntry(popup, androidEntry);
 
-    // Rewind this browser's own entry into the state every account enrolled by
-    // an older build is permanently in.
     await publishRegistryEntry(popup, { ...ownPasskey!, kind: 'Fido2' });
     expect(
       (await readRegistry(popup)).find(e => e.id === ownPasskey!.id)!.kind,
@@ -735,10 +673,6 @@ test.describe('cross-client fuzz', () => {
       'a rename in place must not leave a second copy behind',
     ).toBe(enrolled.length + 1);
 
-    // Fail closed. The id carries only the first 32 hex chars of the digest and
-    // a registry is editable by anyone holding the account, so "the id looks
-    // like one of mine" is not proof. Same id, different credential id: the
-    // browser cannot show the entry is its own, so it does not touch it.
     await publishRegistryEntry(popup, {
       ...ownPasskey!, kind: 'Fido2', fido2CredentialId: '00'.repeat(16),
     });
@@ -749,35 +683,6 @@ test.describe('cross-client fuzz', () => {
     ).toBe('Fido2');
   });
 
-  /**
-   * The kind made load-bearing -- the one thing the migration test above cannot
-   * show.
-   *
-   * Every other assertion about `kind` in this suite compares a string in the
-   * registry to a string in the test. Collapse `Recipient::PasskeyPrf` and
-   * `Recipient::Fido2HmacSecret` onto the same stanza tag in core, or teach
-   * `registry.rs` to decode the two kinds identically, and all of them stay
-   * green while the hazard `rageterm/src/recipients.rs` names comes straight
-   * back. This test is the one that goes red for that, because it never reads
-   * the kind: it wraps a real secret twice and asks the browser to open both.
-   *
-   *   kind PasskeyPrf -> Recipient::PasskeyPrf      -> webauthn-prf-v1 stanza
-   *   kind Fido2      -> Recipient::Fido2HmacSecret -> fido2-hmac stanza
-   *
-   * and `src/wasm/sync.rs` unwraps only `TAG_WEBAUTHN_PRF_V1`. Same credential,
-   * same salt, same PRF output, same authenticator, same wasm: the ONLY
-   * difference between the two writes is the string in the registry.
-   *
-   * SCOPE, stated plainly so the comment does not overclaim the way the commit
-   * message did: no shipped browser path wraps to a PRF recipient today.
-   * `vault.js`'s `setCipher` passes `null` for `local_prf_entry_ids`, so
-   * passkey entries come back `skipped: no_local_authenticator` and the write
-   * lands on the paired `Software` twin. The wrong kind is therefore LATENT for
-   * wrapping and ACTIVE as published cross-client metadata. This test reaches
-   * past the glue -- `wasm_select_encrypt_recipients(session, [ownEntryId])` --
-   * to make the latent half bite, which is what a regression guard on core's
-   * decode has to do.
-   */
   test('the published kind is load-bearing: the same passkey wrapped as Fido2 is unopenable in the browser that owns it', async ({
     context, popupUrl, vaultwardenUrl,
   }) => {
@@ -802,7 +707,7 @@ test.describe('cross-client fuzz', () => {
       dismissProtectionWizard: false,
     });
     await popup.waitForSelector('.ragewarden-onb-card h1', { state: 'visible' });
-    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Set up Ragewarden protection');
+    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Enroll passkey');
     await popup.click('.ragewarden-onb-primary');
     await finishWizardWithPaper(popup);
     await waitForBootstrap(popup);
@@ -811,27 +716,15 @@ test.describe('cross-client fuzz', () => {
     const enrolled = await readRegistry(popup);
     const own = enrolled.find(e => e.kind === 'PasskeyPrf' && e.id.startsWith('passkey-'));
     expect(own, 'bootstrap published this browser\'s passkey as PasskeyPrf').toBeTruthy();
-    const twin = enrolled.find(e => e.kind === 'Software' && e.id.startsWith('browser-sw-'));
-    expect(twin, 'bootstrap published the paired Software twin').toBeTruthy();
 
     /*
-     * DO NOT DELETE THE NEXT LINE. `enrollPasskey` publishes a Software entry
-     * whose age secret is sealed under this same passkey's PRF, and policy
-     * wraps to every entry it can reach. Leave it published and BOTH writes
-     * below open -- through the twin's age stanza, not the passkey's -- the
-     * selections come back ['passkey_prf','software_passphrase'] and
-     * ['fido2_hmac_secret','software_passphrase'], and the negative half of
-     * this test passes for entirely the wrong reason. That is exactly how it
-     * behaved on the first run of this reproduction.
+     * Strip `recoveryArmoredPubkey` so this test exercises the bare PRF-only
+     * PasskeyPrf vs Fido2 stanza separation (`webauthn-prf-v1` vs `fido2-hmac`).
      */
-    await unpublishRegistryEntry(popup, twin!.id);
-    expect(
-      (await readRegistry(popup)).some(e => e.id === twin!.id),
-      'the Software twin is gone, so the passkey entry is the only wrap target left',
-    ).toBe(false);
+    const bareOwn = { ...own! };
+    delete (bareOwn as Record<string, unknown>).recoveryArmoredPubkey;
+    await publishRegistryEntry(popup, bareOwn);
 
-    // ONE real assertion on the virtual authenticator, reused for both writes,
-    // so the authenticator cannot be what differs between them.
     const prfTable = await popup.evaluate(async () => {
       const stored: { credential_id_b64: string; salt_b64: string; rp_id: string } =
         await new Promise(res => {
@@ -861,7 +754,7 @@ test.describe('cross-client fuzz', () => {
       if (!buf) throw new Error('the virtual authenticator returned no PRF output');
       const bytes = new Uint8Array(buf as ArrayBuffer);
       let s = ''; for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-      return [{ rp_id: stored.rp_id, salt_b64: stored.salt_b64, prf_output_b64: btoa(s) }];
+      return [{ rp_id: stored.rp_id, credential_id_b64: stored.credential_id_b64, salt_b64: stored.salt_b64, prf_output_b64: btoa(s) }];
     });
     expect(prfTable.length, 'one PRF output captured from the authenticator').toBe(1);
 
@@ -888,16 +781,12 @@ test.describe('cross-client fuzz', () => {
 
     const GOOD = `kindwrap-prf-secret-${suffix}`;
     const goodTypes = await writeWithPrf('kindwrap-good', GOOD);
-    // toEqual, not toContain. toContain is what let the Software twin hide in
-    // the set and made the negative half meaningless.
     expect(
       goodTypes,
       'kind=PasskeyPrf decodes this credential to a passkey_prf wrap target, and nothing else',
     ).toEqual(['passkey_prf']);
 
-    // Rewind ONLY the kind. No reboot: a reboot runs the migration, which would
-    // repair the entry before the write below lands.
-    await publishRegistryEntry(popup, { ...own!, kind: 'Fido2' });
+    await publishRegistryEntry(popup, { ...bareOwn, kind: 'Fido2' });
 
     const BAD = `kindwrap-hmac-secret-${suffix}`;
     const badTypes = await writeWithPrf('kindwrap-bad', BAD);
@@ -918,8 +807,6 @@ test.describe('cross-client fuzz', () => {
     expect(good, 'the popup lists the item wrapped under kind=PasskeyPrf').toBeTruthy();
     expect(bad, 'the popup lists the item wrapped under kind=Fido2').toBeTruthy();
 
-    // Both on the SAME boot. The positive is what rules out "the authenticator
-    // broke" as the explanation for the negative.
     expect(
       await popupReveal(popup, good!.id),
       'POSITIVE -- an item wrapped under kind=PasskeyPrf reopens in the browser that owns the key',
@@ -965,7 +852,7 @@ test.describe('cross-client fuzz', () => {
       dismissProtectionWizard: false,
     });
     await popup.waitForSelector('.ragewarden-onb-card h1', { state: 'visible' });
-    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Set up Ragewarden protection');
+    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Enroll passkey');
     await popup.click('.ragewarden-onb-primary');
     await finishWizardWithPaper(popup);
     await waitForBootstrap(popup);
@@ -1027,7 +914,7 @@ test.describe('cross-client fuzz', () => {
       dismissProtectionWizard: false,
     });
     await popup.waitForSelector('.ragewarden-onb-card h1', { state: 'visible' });
-    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Set up Ragewarden protection');
+    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Enroll passkey');
     await popup.click('.ragewarden-onb-primary');
     await finishWizardWithPaper(popup);
     await waitForBootstrap(popup);
@@ -1058,7 +945,10 @@ test.describe('cross-client fuzz', () => {
       };
       const wasm = await w.RagewardenVault.crypto.init();
       const reg = await wasm.wasm_fetch_registry(w.__ragewardenSession);
-      const sw = (reg?.entries ?? []).find(e => e.kind === 'Software' && e.id.startsWith('browser-sw-'));
+      const sw = (reg?.entries ?? []).find(
+        e => (e.kind === 'PasskeyPrf' && e.id.startsWith('passkey-'))
+          || (e.kind === 'Software' && e.id.startsWith('browser-sw-')),
+      );
       if (!sw) return null;
       await wasm.wasm_unpublish_from_registry(w.__ragewardenSession, sw.id);
       return sw.id;
@@ -1192,7 +1082,7 @@ test.describe('cross-client fuzz', () => {
       dismissProtectionWizard: false,
     });
     await popup.waitForSelector('.ragewarden-onb-card h1', { state: 'visible' });
-    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Set up Ragewarden protection');
+    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Enroll passkey');
     await popup.click('.ragewarden-onb-primary');
     await finishWizardWithPaper(popup);
     await waitForBootstrap(popup);
@@ -1201,6 +1091,7 @@ test.describe('cross-client fuzz', () => {
     expect((await rage.login(email, password)).code).toBe(0);
     expect((await rage.enrollSoftwareIdentity()).code).toBe(0);
     expect((await rage.sync()).code).toBe(0);
+    expect(await approvePendingKeys(popup), 'rageterm\'s key waits for approval in the browser').toBe(1);
 
     const folder = await popup.evaluate(async (n) => {
       const w = window as unknown as { RagewardenVault: { createFolder: (n: string) => Promise<{ Id?: string; id?: string; Name?: { EncryptedString: string }; name?: { EncryptedString: string } }> } };
@@ -1296,13 +1187,6 @@ test.describe('cross-client fuzz', () => {
     expect((await rage.run(['folders', 'list'])).code).toBe(0);
     expect((await rage.setSecureNote('rage-doomed', 'temporary'))).toBeTruthy();
 
-    // `delete` is irreversible -- no trash, no soft delete, no history revision --
-    // so its confirmation is typed at the terminal and `--yes`, which exists for
-    // the read gate on a software-only vault, does not answer it
-    // (rageterm/src/commands.rs::cmd_delete). Three legs, in the order a gate
-    // has to be proved: refused without a terminal, refused when the answer is
-    // no, honoured when the answer is yes. The first two must also leave the
-    // cipher on the server.
     {
       const refused = await rage.run(['delete', 'rage-doomed', '--yes']);
       expect(refused.code, 'delete with no controlling terminal must refuse').not.toBe(0);
@@ -1348,7 +1232,7 @@ test.describe('cross-client fuzz', () => {
       dismissProtectionWizard: false,
     });
     await popup.waitForSelector('.ragewarden-onb-card h1', { state: 'visible' });
-    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Set up Ragewarden protection');
+    await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Enroll passkey');
     await popup.click('.ragewarden-onb-primary');
     await finishWizardWithPaper(popup);
     await waitForBootstrap(popup);
@@ -1422,7 +1306,7 @@ test.describe('cross-client fuzz', () => {
         },
       ];
       const prfTable = [
-        { rp_id: pk.rp_id, salt_b64: pk.salt_b64, prf_output_b64: bytesToB64(prfOutput) },
+        { rp_id: pk.rp_id, credential_id_b64: pk.credential_id_b64, salt_b64: pk.salt_b64, prf_output_b64: bytesToB64(prfOutput) },
       ];
       const saved = await wasm.wasm_create_cipher_with_prf(
         session, { name: n, rage: pt }, recipients, prfTable,

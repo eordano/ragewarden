@@ -22,12 +22,11 @@ data class IdentitySet(
     val hardwareTapRequired: Boolean get() = identities.any { it.requiresPhysicalPresence }
 
     /**
-     * A biometric/device-credential prompt must succeed before decrypt, because
-     * an auth-bound Keystore key is in the list and its 30-second window has to
-     * be fresh.
+     * `DevicePqIdentity` uses per-use `BiometricPrompt.CryptoObject(cipher)`
+     * directly inside `tryUnwrap` (validity = 0) after matching the 4-byte tag,
+     * so no pre-decrypt 30-second window prompt is needed.
      */
-    val biometricRequired: Boolean get() =
-        identities.any { it is AndroidKeystoreIdentity && it.authBound && !it.perUse }
+    val biometricRequired: Boolean get() = false
 
     val containsMock: Boolean get() = identities.any { it.isMock }
 
@@ -39,6 +38,14 @@ data class IdentitySet(
 
     val transportHint: String? get() =
         identities.firstOrNull { it.requiresPhysicalPresence }?.transportHint
+
+    /**
+     * True when every usable local identity is an auth-bound on-device PQ key
+     * (`DevicePqIdentity`) whose own OS `BiometricPrompt` carries the explicit
+     * user confirmation, so no redundant in-app "Authorize" card is needed.
+     */
+    val isBiometricDirect: Boolean get() =
+        identities.isNotEmpty() && identities.all { it is DevicePqIdentity && it.authBound && !it.isMock }
 
     val isEmpty: Boolean get() = identities.isEmpty()
 }
@@ -74,6 +81,7 @@ object IdentityResolver {
         activity: FragmentActivity?,
         pinProvider: (suspend () -> CharArray)? = null,
         onlyRecipientIds: Set<String>? = null,
+        purpose: String? = null,
     ): IdentitySet {
         if (accountId.isBlank()) {
             return IdentitySet(emptyList(), emptyList())
@@ -84,69 +92,89 @@ object IdentityResolver {
         for (stored in recipientStore.forAccount(accountId)) {
             if (onlyRecipientIds != null && stored.id !in onlyRecipientIds) continue
             when (stored.kind) {
-                RecipientKind.StrongBox -> addKeystore(stored, activity, identities, skipped)
+                RecipientKind.DevicePq -> addDevicePq(stored, activity, purpose, identities, skipped)
                 RecipientKind.YubiKey -> addYubiKey(stored, activity, pinProvider, identities, skipped)
-                // Both passkey kinds land in the same builder. It already emits
-                // whichever identity families the stored material supports, and
-                // each one only claims stanzas whose credential id matches -- so
-                // a PasskeyPrf recipient yields the `webauthn-prf-v1` identity
-                // and nothing else. Routing it to a Fido2-only path instead
-                // would reintroduce the mistag this kind was added to fix.
                 RecipientKind.Fido2,
                 RecipientKind.PasskeyPrf,
                 -> addFido2(stored, activity, identities, skipped)
                 RecipientKind.Recovery -> skipped += SkippedRecipient(
                     recipientId = stored.id,
                     label = stored.displayName,
-                    // Deliberate: the paper identity is the software fallback of
-                    // last resort. It must never be silently available during a
-                    // routine reveal, or every "hardware tap" becomes optional.
-                    reason = "Paper recovery is only usable through Settings -> Recover from phrase.",
+                    reason = "Paper backup is only usable through Settings → Recover.",
                 )
                 RecipientKind.Software -> skipped += SkippedRecipient(
                     recipientId = stored.id,
                     label = stored.displayName,
-                    reason = "Software-only recipient; not usable as a hardware factor.",
+                    reason = "Software-only key; not usable for daily tap.",
                 )
             }
         }
         return IdentitySet(identities, skipped)
     }
 
-    private fun addKeystore(
+    /** Returns the primary local [DevicePqIdentity] for pairing/sync batches, or null. */
+    fun resolveDevicePq(
+        recipientStore: RecipientStore,
+        accountId: String,
+        activity: FragmentActivity?,
+    ): DevicePqIdentity? {
+        val stored = recipientStore.forAccount(accountId)
+            .firstOrNull { it.kind == RecipientKind.DevicePq && !it.keystoreAlias.isNullOrBlank() }
+            ?: return null
+        val pub = stored.recoveryArmoredPubkey ?: return null
+        val alias = stored.keystoreAlias ?: return null
+        val iv = stored.sealedSeedIvB64 ?: return null
+        val ct = stored.sealedSeedCtB64 ?: return null
+        if (!HybridPqUtil.isValidPubkey(pub)) return null
+        val authBound = stored.keystoreAuthBound
+            ?: (activity != null && BiometricGate.isEnrolled(activity))
+        return DevicePqIdentity(
+            mockSeed = null,
+            armoredPubkey = pub,
+            keystoreAlias = alias,
+            sealedSeedIvB64 = iv,
+            sealedSeedCtB64 = ct,
+            label = stored.displayName,
+            authBound = authBound,
+            strongBox = stored.keystoreStrongBox,
+            activity = activity,
+        )
+    }
+
+    private fun addDevicePq(
         stored: StoredRecipient,
         activity: FragmentActivity?,
+        purpose: String?,
         out: MutableList<KotlinIdentity>,
         skipped: MutableList<SkippedRecipient>,
     ) {
-        val pub = stored.keystorePubkey
-        val handle = stored.keystoreHandle
-        if (pub == null || pub.size != KEYSTORE_PUBKEY_LEN || handle.isNullOrBlank()) {
+        val pub = stored.recoveryArmoredPubkey
+        val alias = stored.keystoreAlias
+        val iv = stored.sealedSeedIvB64
+        val ct = stored.sealedSeedCtB64
+        if (pub.isNullOrBlank() || !HybridPqUtil.isValidPubkey(pub) ||
+            alias.isNullOrBlank() || iv.isNullOrBlank() || ct.isNullOrBlank()
+        ) {
             skipped += SkippedRecipient(
                 stored.id,
                 stored.displayName,
-                "Legacy Keystore entry (${pub?.size ?: 0}-byte pubkey); re-enrol this device.",
+                "Device PQ key material incomplete; re-enrol this device.",
             )
             return
         }
-        // `keystoreAuthBound` is null for recipients enrolled before the flag
-        // existed. Guessing "not auth-bound" would drop the biometric prompt that
-        // the previous `anyBiometricRequired` (any StrongBox recipient => prompt)
-        // always raised -- a silent weakening on upgrade. Guessing "auth-bound"
-        // unconditionally would instead block decrypt on a phone with no screen
-        // lock, where the key is almost certainly *not* auth-bound because
-        // `enrollKeystoreIdentity` falls back to a non-auth-bound key there.
-        // So: unknown => auth-bound iff this device can actually prompt.
         val authBound = stored.keystoreAuthBound
             ?: (activity != null && BiometricGate.isEnrolled(activity))
-        out += AndroidKeystoreIdentity(
-            mockKey = null,
-            expectedPublicKey = pub,
-            keyHandle = handle,
+        out += DevicePqIdentity(
+            mockSeed = null,
+            armoredPubkey = pub,
+            keystoreAlias = alias,
+            sealedSeedIvB64 = iv,
+            sealedSeedCtB64 = ct,
             label = stored.displayName,
             authBound = authBound,
-            perUse = stored.keystorePerUse && android.os.Build.VERSION.SDK_INT >= 35,
+            strongBox = stored.keystoreStrongBox,
             activity = activity,
+            promptSubtitle = purpose?.takeIf { it.isNotBlank() } ?: "Confirm to unlock this item",
         )
     }
 
@@ -266,6 +294,5 @@ object IdentityResolver {
         }
     }
 
-    private const val KEYSTORE_PUBKEY_LEN = 33
     private const val PIV_X25519_LEN = 32
 }

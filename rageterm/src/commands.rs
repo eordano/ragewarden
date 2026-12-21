@@ -1,13 +1,18 @@
+use std::collections::HashMap;
 use std::io::{self, IsTerminal, Read};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use age::secrecy::ExposeSecret;
 use chrono::Utc;
+use secrecy::ExposeSecret;
+use ragewarden_core::history::{HistoryEntry, record_revisions_batch};
 use ragewarden_core::sync::{
     self, Cipher, CipherDraft, CipherEdit, Server, Session, Vault, build_cipher, build_rage_cipher,
     fetch_vault, name_index,
 };
 use ragewarden_core::{
-    AgeBlob, Identity, Plaintext, PrfEntry, Recipient, decrypt, encrypt_with_prf,
+    AgeBlob, Identity, Plaintext, PrfEntry, Recipient, decrypt, encrypt_prepared, encrypt_with_prf,
+    prepare_recipients,
 };
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -74,6 +79,10 @@ pub enum CmdError {
 
     #[error("{0}")]
     InvalidArg(String),
+
+    /// A re-wrap would lose recipients the item has; nothing was written.
+    #[error("{0}")]
+    WouldDrop(String),
 
     #[error("hardware: {0}")]
     Hardware(String),
@@ -179,7 +188,7 @@ impl From<PassImportError> for CmdError {
 }
 
 /// A new passphrase, typed twice at the terminal.
-fn new_identity_passphrase() -> Result<age::secrecy::SecretString, CmdError> {
+fn new_identity_passphrase() -> Result<secrecy::SecretString, CmdError> {
     let first = Zeroizing::new(rpassword::prompt_password("New identity passphrase: ")?);
     if first.is_empty() {
         return Err(CmdError::InvalidArg("the passphrase is empty".into()));
@@ -188,7 +197,7 @@ fn new_identity_passphrase() -> Result<age::secrecy::SecretString, CmdError> {
     if *first != *again {
         return Err(CmdError::InvalidArg("the passphrases did not match".into()));
     }
-    Ok(age::secrecy::SecretString::from(first.to_string()))
+    Ok(secrecy::SecretString::from(first.to_string()))
 }
 
 pub fn cmd_protect_identity() -> Result<(), CmdError> {
@@ -206,7 +215,7 @@ pub fn cmd_protect_identity() -> Result<(), CmdError> {
     let pass = new_identity_passphrase()?;
     idfile::write_identity(&path, &id, idfile::AtRest::Passphrase(pass))?;
     let reread = idfile::read(&path)?;
-    if reread.to_public().to_string() != id.to_public().to_string() {
+    if reread.armored_pubkey() != id.armored_pubkey() {
         return Err(CmdError::InvalidArg(
             "the protected identity did not read back as the same key".into(),
         ));
@@ -256,6 +265,20 @@ pub fn cmd_enroll_software_identity(plaintext: bool) -> Result<(), CmdError> {
          to add a 24-word paper recovery recipient, then `rageterm reencrypt --all` to fold \
          a new recipient into items stored before it."
     );
+    Ok(())
+}
+
+pub async fn cmd_enroll_software_identity_async(plaintext: bool) -> Result<(), CmdError> {
+    cmd_enroll_software_identity(plaintext)?;
+    if session::load()?.is_some() {
+        match recipients::publish_local_identity_to_registry().await {
+            Ok(()) => println!("Published software identity to cross-device registry."),
+            Err(e) => eprintln!(
+                "(warning: enrolled locally but couldn't publish to the cross-device registry: {e}; \
+                 run `rageterm sync` when online)"
+            ),
+        }
+    }
     Ok(())
 }
 
@@ -518,6 +541,7 @@ pub struct SetArgs<'a> {
     pub field: Option<&'a str>,
     pub protect: Vec<String>,
     pub with: Vec<(String, String)>,
+    pub allow_drop: bool,
     pub yes: bool,
     pub no_wait: bool,
 }
@@ -717,6 +741,7 @@ pub async fn cmd_set(args: SetArgs<'_>) -> Result<(), CmdError> {
         field,
         protect,
         with,
+        allow_drop,
         yes,
         no_wait,
     } = args;
@@ -764,7 +789,7 @@ pub async fn cmd_set(args: SetArgs<'_>) -> Result<(), CmdError> {
         let primary = ["notes".to_string()];
         let mut values = read_set_values(name, &primary, false, from_stdin, generate)?;
         let plaintext = values.remove("notes").unwrap_or_default();
-        let armored = encrypt_for_current_recipients(&plaintext).await?.0;
+        let armored = encrypt_for_current_recipients(&plaintext).await?.armored;
         drop(plaintext);
         let store_path = config::store_path()?;
         config::ensure_config_dir()?;
@@ -858,8 +883,16 @@ pub async fn cmd_set(args: SetArgs<'_>) -> Result<(), CmdError> {
             values,
         )?;
         drop(current);
-        let (armored, recipients_vec) = encrypt_for_current_recipients(&payload).await?;
+        let Encrypted {
+            armored,
+            recipients: recipients_vec,
+            doc,
+        } = encrypt_for_current_recipients(&payload).await?;
         drop(payload);
+        let server = server_copy_matching(&client, &open, existing, name).await?;
+        if let Some(old) = sync::extract_rage_blob(&open.session, &server)? {
+            refuse_lost(name, &old, &armored, &doc, &[], allow_drop, "--allow-drop")?;
+        }
 
         let block = (!with.is_empty() || new_type != old_type).then(|| block_of(&with));
         let mut edit = CipherEdit {
@@ -884,14 +917,17 @@ pub async fn cmd_set(args: SetArgs<'_>) -> Result<(), CmdError> {
             _ => {}
         }
         audit_helper::record_target(ragewarden_core::audit::AuditKind::Update, name.to_string());
-        history_helper::record_prior_revision(existing, &recipients_vec).await;
-        sync::update_preserving(
+        history_helper::record_prior_revision(&server, &recipients_vec)
+            .await
+            .map_err(CmdError::InvalidArg)?;
+        sync::update_preserving_at(
             &client,
             &open.server,
             &open.session,
             &id,
             Some(&armored),
             &edit,
+            server.revision_date.as_deref(),
         )
         .await?
     } else {
@@ -920,7 +956,7 @@ pub async fn cmd_set(args: SetArgs<'_>) -> Result<(), CmdError> {
         let labelled = !protect.is_empty();
         let values = read_set_values(name, &fields, labelled, from_stdin, generate)?;
         let (payload, fields) = payload_with(None, new_type, values)?;
-        let (armored, _) = encrypt_for_current_recipients(&payload).await?;
+        let armored = encrypt_for_current_recipients(&payload).await?.armored;
         drop(payload);
 
         audit_helper::record_target(ragewarden_core::audit::AuditKind::Set, name.to_string());
@@ -965,13 +1001,85 @@ pub fn new_item_draft(
     draft
 }
 
-/// `payload` encrypted to this machine's current recipient set (skips
-/// reported), with one fresh PRF evaluation per FIDO2 recipient.
-async fn encrypt_for_current_recipients(
-    payload: &[u8],
-) -> Result<(String, Vec<Recipient>), CmdError> {
+/// A payload sealed for the current recipient set.
+struct Encrypted {
+    armored: String,
+    recipients: Vec<Recipient>,
+    /// The keys considered, for naming what a re-wrap would lose.
+    doc: ragewarden_core::registry::WireDocument,
+}
+
+/// The server's copy of `cached` (read from this machine's cache), refused as
+/// a conflict when it is not the copy this machine read: writing from a stale
+/// copy would replace another device's newer value.
+async fn server_copy_matching(
+    client: &ReqwestClient,
+    open: &OpenSession,
+    cached: &sync::Cipher,
+    name: &str,
+) -> Result<sync::Cipher, CmdError> {
+    let id = cached
+        .id
+        .as_deref()
+        .ok_or_else(|| CmdError::InvalidArg(format!("cached `{name}` has no server id; run `rageterm sync`")))?;
+    let current = sync::get_cipher(client, &open.server, &open.session, id).await?;
+    let same = match (&cached.revision_date, &current.revision_date) {
+        (Some(a), Some(b)) => a == b,
+        // A cache written before revisions were kept: the protected payload
+        // is what a stale copy would overwrite, so compare that.
+        _ => {
+            sync::extract_rage_blob(&open.session, cached)?
+                == sync::extract_rage_blob(&open.session, &current)?
+        }
+    };
+    if !same {
+        return Err(CmdError::Sync(sync::SyncError::Conflict(format!(
+            "`{name}` changed on another device since this machine last synced; run \
+             `rageterm sync` and try again"
+        ))));
+    }
+    Ok(current)
+}
+
+/// Refuses a re-wrap of `name` from `old` to `new` that loses a recipient the
+/// item has, other than revoked ones and `excused` (descriptors this command
+/// drops on purpose), unless `allow` -- naming the flag that allows it.
+fn refuse_lost(
+    name: &str,
+    old: &str,
+    new: &str,
+    doc: &ragewarden_core::registry::WireDocument,
+    excused: &[String],
+    allow: bool,
+    flag: &str,
+) -> Result<(), CmdError> {
+    let mut lost = ragewarden_core::trust::lost_recipients(old, new, doc);
+    for e in excused {
+        if let Some(i) = lost.iter().position(|d| d == e) {
+            lost.remove(i);
+        }
+    }
+    if lost.is_empty() {
+        return Ok(());
+    }
+    let who = recipients::describe_lost(&lost, doc);
+    if allow {
+        eprintln!("rageterm: `{name}` no longer opens for: {who}");
+        return Ok(());
+    }
+    Err(CmdError::WouldDrop(format!(
+        "re-wrapping `{name}` from this machine would take it away from {who} (not approved \
+         here, or reachable only from another device); nothing was written. Approve a pending \
+         key with `rageterm recipients approve`, write it from a device that holds that key, \
+         or pass {flag} to drop them"
+    )))
+}
+
+/// `payload` encrypted to this machine's current recipient set (skips and
+/// pending keys reported), with one fresh PRF evaluation per FIDO2 recipient.
+async fn encrypt_for_current_recipients(payload: &[u8]) -> Result<Encrypted, CmdError> {
     let plan = recipients::load_encrypt_plan().await?;
-    recipients::warn_about_skips(&plan.skips);
+    recipients::warn_about_plan(&plan);
     let recipients_vec: Vec<Recipient> = plan.selection.recipients;
     let prf_outputs = build_prf_outputs_for(&recipients_vec)?;
     let prf_table: Vec<PrfEntry<'_>> = prf_table_from(&prf_outputs);
@@ -979,7 +1087,11 @@ async fn encrypt_for_current_recipients(
         .map_err(|e| CmdError::Encrypt(e.to_string()))?;
     let armored = String::from_utf8(blob.0)
         .map_err(|e| CmdError::Encrypt(format!("blob is not valid UTF-8: {e}")))?;
-    Ok((armored, recipients_vec))
+    Ok(Encrypted {
+        armored,
+        recipients: recipients_vec,
+        doc: plan.doc,
+    })
 }
 
 fn resolve_folder_name(session: &Session, vault: &Vault, name: &str) -> Result<String, CmdError> {
@@ -1034,7 +1146,7 @@ pub async fn cmd_list(filter: Option<&str>, json: bool) -> Result<(), CmdError> 
             })
             .collect();
 
-        let mut entries: Vec<(String, bool, bool, Option<String>)> =
+        let mut entries: Vec<(String, bool, Option<String>)> =
             Vec::with_capacity(vault.ciphers.len());
         for c in &vault.ciphers {
             let Ok(name) = sync::cipher_name(&open.session, c) else {
@@ -1044,25 +1156,23 @@ pub async fn cmd_list(filter: Option<&str>, json: bool) -> Result<(), CmdError> 
                 continue;
             }
             let blob = sync::extract_rage_blob(&open.session, c).ok().flatten();
-            let legacy = blob.as_deref().map(wrap_is_legacy).unwrap_or(false);
             let folder = c
                 .folder_id
                 .as_ref()
                 .and_then(|id| folder_names.get(id).cloned());
-            entries.push((name, blob.is_some(), legacy, folder));
+            entries.push((name, blob.is_some(), folder));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
         if json {
             let json_entries: Vec<serde_json::Value> = entries
                 .into_iter()
-                .map(|(name, is_rage, legacy, folder)| {
+                .map(|(name, is_rage, folder)| {
                     serde_json::json!({
                         "name": name,
                         "kind": if is_rage { "rage" } else { "plain" },
                         "source": "vault",
                         "folder": folder,
-                        "legacy_wrap": legacy,
                     })
                 })
                 .collect();
@@ -1075,21 +1185,9 @@ pub async fn cmd_list(filter: Option<&str>, json: bool) -> Result<(), CmdError> 
         }
 
         let max = entries.iter().map(|(n, ..)| n.len()).max().unwrap_or(0);
-        let mut any_legacy = false;
-        for (name, is_rage, legacy, _folder) in entries {
-            let marker = match (is_rage, legacy) {
-                (true, true) => "protected [legacy-wrap]",
-                (true, false) => "protected",
-                (false, _) => "unprotected",
-            };
-            any_legacy |= legacy;
+        for (name, is_rage, _folder) in entries {
+            let marker = if is_rage { "protected" } else { "unprotected" };
             println!("{:<width$}  {marker}", name, width = max);
-        }
-        if any_legacy {
-            eprintln!(
-                "([legacy-wrap] items share a FIDO2/passkey body key with every other item \
-                 wrapped the old way; `rageterm reencrypt --legacy` rewrites them)"
-            );
         }
         if let Some(synced) = vault_cache::last_synced_at() {
             eprintln!("(last synced {})", synced.format("%Y-%m-%d %H:%M:%S UTC"));
@@ -1164,7 +1262,7 @@ pub async fn cmd_get(
     }
     let consent_guard = consent::require("Print", name, "stdout", yes)?;
     lock::set_wait(!no_wait);
-    let r = decrypt_named_field(name, field.unwrap_or(""), &consent_guard);
+    let r = decrypt_named_field_auto_refresh(name, field.unwrap_or(""), &consent_guard).await;
     audit_helper::record_result(AuditKind::Reveal, name, Some("stdout"), &r);
     output::deliver_stdout(r?, append_newline)?;
     Ok(())
@@ -1314,7 +1412,47 @@ async fn decrypt_named_locked(
     consent: &consent::ConsentGuard,
 ) -> Result<Plaintext, CmdError> {
     lock::set_wait(!no_wait);
-    decrypt_named(name, consent)
+    decrypt_named_field_auto_refresh(name, "", consent).await
+}
+
+fn should_retry_with_fresh_vault(err: &CmdError) -> bool {
+    match err {
+        CmdError::NotFound(_) => true,
+        CmdError::InvalidArg(m) => m.contains("no cached vault"),
+        CmdError::Decrypt(m) => m.contains("no supplied identity matched"),
+        _ => false,
+    }
+}
+
+async fn refresh_vault_cache_if_logged_in() -> bool {
+    let Ok(Some(open)) = session::load() else {
+        return false;
+    };
+    let Ok(client) = new_client() else {
+        return false;
+    };
+    match fetch_vault(&client, &open.server, &open.session).await {
+        Ok(vault) => vault_cache::save(&vault).is_ok(),
+        Err(_) => false,
+    }
+}
+
+async fn decrypt_named_field_auto_refresh(
+    name: &str,
+    field: &str,
+    consent: &consent::ConsentGuard,
+) -> Result<Plaintext, CmdError> {
+    match decrypt_named_field(name, field, consent) {
+        Ok(pt) => Ok(pt),
+        Err(first_err) if should_retry_with_fresh_vault(&first_err) => {
+            if refresh_vault_cache_if_logged_in().await {
+                decrypt_named_field(name, field, consent)
+            } else {
+                Err(first_err)
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The cipher type of `name` in the synced vault; an offline item has no
@@ -1495,6 +1633,54 @@ pub fn decrypt_payload(name: &str, consent: &consent::ConsentGuard) -> Result<Pl
     Ok(plaintext)
 }
 
+/// Cached-identity counterpart to [`decrypt_payload`] for batch re-wrapping.
+///
+/// Preserves every consent invariant: checks `consent.item() == name`, tries
+/// `hw_identities` first and fails closed on any hardware error other than
+/// `NoMatchingIdentity`, and only lazily loads/offers `sw_identities` after
+/// `consent.authorize_software()?` succeeds.
+fn decrypt_blob_with_cached_identities(
+    name: &str,
+    blob: &AgeBlob,
+    consent: &consent::ConsentGuard,
+    hw_identities: &[Box<dyn Identity>],
+    sw_identities: &mut Option<Vec<Box<dyn Identity>>>,
+) -> Result<Plaintext, CmdError> {
+    if consent.item() != name {
+        return Err(CmdError::Decrypt(format!(
+            "refusing to decrypt `{name}` with consent taken for `{}`",
+            consent.item()
+        )));
+    }
+
+    if consent.hardware() == consent::HardwareState::Real && !hw_identities.is_empty() {
+        match decrypt(blob, hw_identities) {
+            Ok(plaintext) => return Ok(plaintext),
+            Err(ragewarden_core::DecryptError::NoMatchingIdentity) => {}
+            Err(e) => {
+                return Err(CmdError::Decrypt(format!(
+                    "`{name}` is protected by an enrolled device and the device \
+                     did not authorize it: {e}. Refusing to fall back to the \
+                     software key -- that fallback is what would make an \
+                     enrolled YubiKey worse than none."
+                )));
+            }
+        }
+    }
+
+    consent.authorize_software()?;
+
+    let identities = match sw_identities {
+        Some(ids) => ids.as_slice(),
+        None => {
+            let loaded = build_identity_list_for(consent::IdentityPolicy::SoftwareAllowed)?;
+            sw_identities.insert(loaded).as_slice()
+        }
+    };
+    let plaintext = decrypt(blob, identities).map_err(|e| CmdError::Decrypt(e.to_string()))?;
+    Ok(plaintext)
+}
+
 /// Every enrolled identity, software keys included. For callers that are not
 /// producing user-visible plaintext (`native-host` with its own opt-in, the
 /// revision history writer).
@@ -1515,15 +1701,11 @@ pub fn build_identity_list_for(
     let id_path = config::identity_path()?;
     if !hardware_only && id_path.exists() {
         let id = idfile::read(&id_path)?;
-        let armored_secret = ragewarden_core::ArmoredAgeSecret::from_trusted(
-            id.to_string().expose_secret().to_string(),
-        );
-        let sw = ragewarden_core::software_passphrase_identity(&armored_secret)
-            .map_err(|e| CmdError::Decrypt(e.to_string()))?;
-        out.push(Box::new(sw));
+        out.push(Box::new(id));
     }
 
     let registry = Identities::load()?;
+    let mut loaded_recovery = false;
     for entry in registry.iter_chronological() {
         match &entry.kind {
             IdentityKind::YubiKeyPiv {
@@ -1589,10 +1771,22 @@ pub fn build_identity_list_for(
                 if hardware_only {
                     continue;
                 }
-                if let Ok(Some(rec)) = RecoveryIdentity::load_if_enrolled() {
-                    out.push(Box::new(rec));
+                if !loaded_recovery {
+                    if let Ok(Some(rec)) = RecoveryIdentity::load_if_enrolled() {
+                        out.push(Box::new(rec));
+                        loaded_recovery = true;
+                    }
                 }
             }
+        }
+    }
+
+    // Cold recovery (`rageterm recover --save` on a fresh machine) writes
+    // `recovery.age` without any prior local `enroll-recovery` entry in
+    // `identities.json`; load it whenever software identities are allowed.
+    if !hardware_only && !loaded_recovery {
+        if let Ok(Some(rec)) = RecoveryIdentity::load_if_enrolled() {
+            out.push(Box::new(rec));
         }
     }
 
@@ -1621,7 +1815,7 @@ pub fn list_item_names() -> Result<Vec<String>, CmdError> {
 fn require_session() -> Result<OpenSession, CmdError> {
     session::load()?.ok_or_else(|| {
         CmdError::InvalidArg(
-            "not logged in -- run `rageterm login --server <URL> --email <addr>` first".into(),
+            "not logged in -- run `rageterm login --email <addr>` first".into(),
         )
     })
 }
@@ -1705,14 +1899,12 @@ fn read_public_key_arg(arg: &str) -> Result<String, CmdError> {
     Ok(arg.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn cmd_enroll_yubikey(
     slot: u8,
     label: Option<&str>,
     public_key: Option<&str>,
     no_wait: bool,
     allow_untouched_slot: bool,
-    stanza_v2: bool,
     x25519: bool,
 ) -> Result<(), CmdError> {
     audit_helper::record_detail(
@@ -1730,7 +1922,6 @@ pub async fn cmd_enroll_yubikey(
         label,
         public_key,
         allow_untouched_slot,
-        stanza_v2,
         x25519,
     )
     .await?;
@@ -1761,7 +1952,6 @@ async fn enroll_piv_slot(
     label: Option<&str>,
     public_key: Option<&str>,
     allow_untouched_slot: bool,
-    stanza_v2: bool,
     x25519: bool,
 ) -> Result<EnrolledSlot, CmdError> {
     let enrolled = if hw::mock_enabled() {
@@ -1820,7 +2010,6 @@ async fn enroll_piv_slot(
             public_key: *pk,
             serial: enrolled.serial,
             slot: enrolled.slot,
-            stanza_version: if stanza_v2 { 2 } else { 1 },
         },
         piv::PivPublicKey::P256(pk) => Recipient::YubiKeyPivP256 {
             public_key: pk.to_vec(),
@@ -1836,19 +2025,13 @@ async fn enroll_piv_slot(
              a software stand-in, and other devices would encrypt to it believing a \
              YubiKey guards it. The recipient exists only in this installation."
         );
-    } else if let Err(e) =
-        recipients::publish_wire_entry_to_registry(ragewarden_core::registry::WireEntry {
-            stanza_version: (stanza_v2
-                && matches!(enrolled.public_key, piv::PivPublicKey::X25519(_)))
-            .then_some(2),
-            ..recipients::piv_wire_entry(
-                enrolled.public_key.bytes(),
-                enrolled.serial,
-                enrolled.slot,
-                &label,
-            )
-        })
-        .await
+    } else if let Err(e) = recipients::publish_wire_entry_to_registry(recipients::piv_wire_entry(
+        enrolled.public_key.bytes(),
+        enrolled.serial,
+        enrolled.slot,
+        &label,
+    ))
+    .await
     {
         eprintln!(
             "(warning: enrolled locally but couldn't publish YubiKey to the cross-device registry: {e}. Other devices won't see this recipient until next `rageterm sync`.)"
@@ -1997,7 +2180,10 @@ pub async fn cmd_enroll_keyring(user: Option<&str>, label: Option<&str>) -> Resu
         .unwrap_or_else(|| format!("OS keyring ({user})"));
     let entry_id = identities::fresh_id();
 
-    let pub_bytes = age_pubkey_to_bytes(enrolled.armored_pubkey.as_str())?;
+    let pub_bytes: [u8; 32] = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(enrolled.armored_pubkey.as_str().as_bytes()).into()
+    };
 
     let mut ids = Identities::load()?;
     ids.insert(EnrolledIdentity {
@@ -2093,17 +2279,15 @@ pub async fn cmd_enroll_recovery(label: &str, no_confirm: bool) -> Result<(), Cm
 }
 
 pub fn cmd_recover(save: bool) -> Result<(), CmdError> {
-    use age::secrecy::ExposeSecret;
-
     let identity = recovery_mod::recover_from_typed_phrase()?;
-    let armored_pub = identity.to_public().to_string();
+    let armored_pub = identity.armored_pubkey().into_inner();
 
     if save {
         let path = config::recovery_path()?;
         if path.exists() {
             let existing = recovery_mod::read_if_enrolled()?;
             if let Some(existing) = existing {
-                if existing.to_public().to_string() == armored_pub {
+                if existing.armored_pubkey().as_str() == armored_pub {
                     println!("Recovery identity at {} already matches.", path.display());
                     return Ok(());
                 }
@@ -2111,17 +2295,47 @@ pub fn cmd_recover(save: bool) -> Result<(), CmdError> {
                     "{} holds a different recovery key (pubkey={}); refusing to overwrite. \
                      Remove the file first if you really want to replace it.",
                     path.display(),
-                    existing.to_public(),
+                    existing.armored_pubkey(),
                 )));
             }
         }
         config::ensure_config_dir()?;
-        let secret = identity.to_string();
+        let secret = identity.to_armored_secret();
         config::write_private(&path, secret.expose_secret().as_bytes())?;
+        let mut ids = Identities::load()?;
+        let already_recorded = ids.iter_chronological().any(|e| {
+            matches!(
+                &e.kind,
+                IdentityKind::PaperRecovery { armored_pubkey }
+                    if armored_pubkey.as_str() == armored_pub
+            )
+        });
+        if !already_recorded {
+            ids.insert(EnrolledIdentity {
+                id: identities::fresh_id(),
+                label: "Paper recovery".into(),
+                kind: IdentityKind::PaperRecovery {
+                    armored_pubkey: identity.armored_pubkey(),
+                },
+                created: Utc::now(),
+                last_used: None,
+            });
+            let _ = ids.save();
+        }
         println!("Wrote recovery identity to {}.", path.display());
     } else {
         println!("Recovered public key (recipient): {armored_pub}");
         println!("Re-run with `--save` to write it to recovery.age.");
+    }
+    Ok(())
+}
+
+pub async fn cmd_recover_async(save: bool) -> Result<(), CmdError> {
+    cmd_recover(save)?;
+    if save && session::load()?.is_some() {
+        if refresh_vault_cache_if_logged_in().await {
+            println!("Synced vault cache; items wrapped to this recovery key are ready to read.");
+        }
     }
     Ok(())
 }
@@ -2145,6 +2359,7 @@ pub async fn cmd_delete(name: &str) -> Result<(), CmdError> {
         .ok_or_else(|| CmdError::InvalidArg("cached cipher has no id".into()))?;
 
     confirm_action(&format!("Delete cipher `{name}` (id={cipher_id})"))?;
+    let existing = &server_copy_matching(&client, &open, existing, name).await?;
     history_helper::record_deletion(existing)
         .await
         .map_err(|e| {
@@ -2333,13 +2548,19 @@ pub async fn cmd_recipients_list() -> Result<(), CmdError> {
     }
 
     match recipients::load_encrypt_plan().await {
-        Ok(plan) if !plan.skips.is_empty() => {
-            println!("\nNot wrapped to by writes from this machine:");
-            for s in &plan.skips {
-                println!("  {}", s.describe());
+        Ok(plan) => {
+            if !plan.skips.is_empty() {
+                println!("\nNot wrapped to by writes from this machine:");
+                for s in &plan.skips {
+                    println!("  {}", s.describe());
+                }
+            }
+            if !plan.pending.is_empty() {
+                println!("\nWaiting for approval on this machine (not wrapped to):");
+                print_pending(&plan.pending);
+                println!("Approve one you added with `rageterm recipients approve <id>`.");
             }
         }
-        Ok(_) => {}
         Err(e) => eprintln!(
             "\nrageterm: could not determine which recipients this machine can wrap to: {e}"
         ),
@@ -2399,6 +2620,82 @@ fn recipient_is_mock(enrolled: &Identities, recipient: &Recipient) -> bool {
     }
 }
 
+fn print_pending(pending: &[ragewarden_core::trust::PendingKey]) {
+    for p in pending {
+        let when = chrono::DateTime::from_timestamp_millis(p.created_at)
+            .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "?".into());
+        println!(
+            "  {}  {} [{}] on {}, added {}  fingerprint {}",
+            p.id,
+            p.display_name,
+            p.kind,
+            p.device_label,
+            when,
+            ragewarden_core::trust::short_fingerprint(&p.fingerprint),
+        );
+    }
+}
+
+/// The keys added to the account since this machine last approved its key list.
+pub async fn cmd_recipients_pending() -> Result<(), CmdError> {
+    let plan = recipients::select_plan(true).await?;
+    if plan.pending.is_empty() {
+        println!("No keys are waiting for approval on this machine.");
+        return Ok(());
+    }
+    println!(
+        "{} key(s) were added to this account and are not encrypted to from this machine:",
+        plan.pending.len()
+    );
+    print_pending(&plan.pending);
+    println!(
+        "If you added it (a new phone, browser or security key), compare its fingerprint on \
+         that device and run `rageterm recipients approve <id>`. If you did not, someone with \
+         your master password added it: run `rageterm recipients reject <id>` and change the \
+         master password."
+    );
+    Ok(())
+}
+
+pub async fn cmd_recipients_approve(key: &str) -> Result<(), CmdError> {
+    let k = recipients::approve(key).await?;
+    println!(
+        "Approved `{}` ({}, {}). Writes from this machine now wrap to it; `rageterm reencrypt \
+         --all` folds it into existing items.",
+        k.display_name,
+        k.device_label,
+        ragewarden_core::trust::short_fingerprint(&k.fingerprint)
+    );
+    Ok(())
+}
+
+pub async fn cmd_recipients_reject(key: &str, yes: bool) -> Result<(), CmdError> {
+    let plan = recipients::select_plan(true).await?;
+    let k = recipients::find_pending(&plan.pending, key)?;
+    if !yes {
+        confirm_action(&format!(
+            "Revoke `{}` ({} on {}, fingerprint {}) from this account for every device",
+            k.display_name,
+            k.kind,
+            k.device_label,
+            ragewarden_core::trust::short_fingerprint(&k.fingerprint)
+        ))?;
+    }
+    audit_helper::record_with(
+        ragewarden_core::audit::AuditKind::RemoveRecipient,
+        k.id.clone(),
+        format!("rejected pending {} ({})", k.display_name, k.kind),
+    );
+    recipients::reject(&k.id).await?;
+    println!(
+        "Revoked `{}`. If you did not add it, change your master password: whoever added it \
+         has it.",
+        k.display_name
+    );
+    Ok(())
+}
+
 /// No `--yes` bypass -- see [`cmd_delete`]. Removing a recipient also drops the
 /// keyring entry behind it, and nothing already wrapped to it can be re-wrapped
 /// afterwards.
@@ -2435,17 +2732,28 @@ async fn retire_recipient(id: &str) -> Result<(), CmdError> {
         format!("{} ({})", entry.label, recipient_kind_str(&entry.recipient)),
     );
 
+    let list_wire_id = recipients::local_entry_as_wire(entry).id;
     recipients::remove(id).await?;
 
+    let mut registry_ids = vec![list_wire_id];
     let mut ids = Identities::load()?;
-    if let Some(removed) = ids.remove(id) {
-        if let Some(registry_id) = recipients::registry_id_for_enrolled_identity(&removed.kind) {
-            if let Err(e) = recipients::unpublish_from_registry(&registry_id).await {
-                eprintln!(
-                    "(warning: removed locally but couldn't unpublish from the cross-device registry: {e})"
-                );
-            }
+    let removed = ids.remove(id);
+    if let Some(rid) = removed
+        .as_ref()
+        .and_then(|r| recipients::registry_id_for_enrolled_identity(&r.kind))
+    {
+        if !registry_ids.contains(&rid) {
+            registry_ids.push(rid);
         }
+    }
+    for registry_id in &registry_ids {
+        if let Err(e) = recipients::unpublish_from_registry(registry_id).await {
+            eprintln!(
+                "(warning: removed locally but couldn't revoke it in the cross-device registry: {e})"
+            );
+        }
+    }
+    if let Some(removed) = removed {
         if let IdentityKind::OsKeyring {
             keyring_service,
             keyring_user,
@@ -2593,6 +2901,7 @@ pub async fn cmd_migrate_piv(
     label: Option<&str>,
     from: Option<&str>,
     allow_untouched_slot: bool,
+    allow_drop: bool,
     yes: bool,
     no_wait: bool,
 ) -> Result<(), CmdError> {
@@ -2700,12 +3009,12 @@ pub async fn cmd_migrate_piv(
                 "a P-256 YubiKey PIV slot",
                 "this vault's recipient set",
             ));
-            enroll_piv_slot(slot, label, public_key, allow_untouched_slot, false, false).await?
+            enroll_piv_slot(slot, label, public_key, allow_untouched_slot, false).await?
         }
     };
 
     let plan = recipients::load_encrypt_plan().await?;
-    recipients::warn_about_skips(&plan.skips);
+    recipients::warn_about_plan(&plan);
     let legacy_bytes = legacy_key.bytes().to_vec();
     let target: Vec<Recipient> = plan
         .selection
@@ -2728,6 +3037,18 @@ pub async fn cmd_migrate_piv(
         )));
     }
 
+    // The legacy X25519 slot is dropped on purpose; nothing else may be.
+    let excused: Vec<String> = ragewarden_core::registry::WireEntry {
+        piv_pubkey: Some(hex::encode(&legacy_bytes)),
+        ..recipients::piv_wire_entry(&legacy_bytes, 0, 0, "legacy")
+    }
+    .descriptors();
+    let drops = DropPolicy {
+        doc: &plan.doc,
+        excused: &excused,
+        allow: allow_drop,
+        flag: "--allow-drop",
+    };
     let mut failed = Vec::new();
     for n in &names {
         audit_helper::record_with(
@@ -2740,6 +3061,7 @@ pub async fn cmd_migrate_piv(
             "the P-256 slot",
             &target,
             &target,
+            &drops,
             "Migrate",
             true,
             no_wait,
@@ -2779,27 +3101,50 @@ pub async fn cmd_migrate_piv(
 /// narrows; `history_recipients` names them on the entry. `action` is the
 /// consent/ceremony label. Decrypting is a
 /// use of the credential, so it takes the same gate as `get`.
+/// How a re-wrap treats recipients the new copy would lose.
+struct DropPolicy<'a> {
+    /// The keys considered, for naming and excusing revoked ones.
+    doc: &'a ragewarden_core::registry::WireDocument,
+    /// Descriptors this command drops on purpose.
+    excused: &'a [String],
+    /// Drop the rest too (an explicit flag, or a command whose point is it).
+    allow: bool,
+    /// The flag that sets `allow`, for the refusal message.
+    flag: &'a str,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn rewrap_one(
     name: &str,
     destination: &str,
     history_recipients: &[Recipient],
     target_recipients: &[Recipient],
+    drops: &DropPolicy<'_>,
     action: &str,
     yes: bool,
     no_wait: bool,
 ) -> Result<Vec<String>, CmdError> {
     let consent_guard = consent::require(action, name, destination, yes)?;
 
+    // The server's copy, which must be the one this machine is about to
+    // decrypt from its cache: re-wrapping an older value over a newer one
+    // would lose it.
+    let server = match session::load()? {
+        Some(open) => match vault_cache::load()?
+            .as_ref()
+            .and_then(|v| find_cipher_by_name(&open.session, v, name))
+        {
+            Some(cached) => {
+                let client = new_client()?;
+                Some(server_copy_matching(&client, &open, cached, name).await?)
+            }
+            None => None,
+        },
+        None => None,
+    };
+
     let prf_outputs = build_prf_outputs_for(target_recipients)?;
     let prf_table: Vec<PrfEntry<'_>> = prf_table_from(&prf_outputs);
-
-    if let Some(open) = session::load()? {
-        if let Some(cached) = vault_cache::load()? {
-            if let Some(existing) = find_cipher_by_name(&open.session, &cached, name) {
-                history_helper::record_prior_revision(existing, history_recipients).await;
-            }
-        }
-    }
 
     lock::set_wait(!no_wait);
     let plaintext = decrypt_payload(name, &consent_guard)?;
@@ -2810,7 +3155,21 @@ async fn rewrap_one(
 
     let armored = String::from_utf8(blob.0)
         .map_err(|e| CmdError::Encrypt(format!("blob is not valid UTF-8: {e}")))?;
-    save_rage_blob_under_name(name, &armored).await?;
+    let old = load_item_blob(name)?;
+    let old = String::from_utf8_lossy(old.as_bytes()).into_owned();
+    refuse_lost(name, &old, &armored, drops.doc, drops.excused, drops.allow, drops.flag)?;
+
+    if let Some(server) = &server {
+        history_helper::record_prior_revision(server, history_recipients)
+            .await
+            .map_err(CmdError::InvalidArg)?;
+    }
+    save_rage_blob_under_name(
+        name,
+        &armored,
+        server.as_ref().and_then(|c| c.revision_date.as_deref()),
+    )
+    .await?;
 
     let session = session::load()?;
     Ok(history_helper::recipient_summary_labels(
@@ -2820,22 +3179,386 @@ async fn rewrap_one(
     .await)
 }
 
+/// Bounded HTTP PUT concurrency for batch re-wrap writes against Vaultwarden.
+const BATCH_PUT_CONCURRENCY: usize = 8;
+
+/// True when any target recipient requires a per-item PRF evaluation (which
+/// draws a fresh CSPRNG salt and hardware tap per secret).
+fn has_prf_recipients(recipients: &[Recipient]) -> bool {
+    recipients.iter().any(|r| {
+        matches!(
+            r,
+            Recipient::Fido2HmacSecret { .. } | Recipient::PasskeyPrf { .. }
+        )
+    })
+}
+
+/// Maps each decrypted cipher name to its first matching index in
+/// `vault.ciphers`, matching [`find_cipher_by_name`] in O(N) total work.
+fn build_cipher_name_index(session: &Session, vault: &Vault) -> HashMap<String, usize> {
+    let mut by_name = HashMap::with_capacity(vault.ciphers.len());
+    for (idx, c) in vault.ciphers.iter().enumerate() {
+        if let Ok(name) = sync::cipher_name(session, c) {
+            by_name.entry(name).or_insert(idx);
+        }
+    }
+    by_name
+}
+
+#[derive(Default)]
+struct BatchRewrapOutcome {
+    done: usize,
+    skipped: usize,
+    kept: usize,
+    conflicted: usize,
+    failed: usize,
+    cancelled_at: Option<String>,
+    first_failure: Option<CmdError>,
+}
+
+impl BatchRewrapOutcome {
+    fn skip(&mut self, name: &str, reason: &str, err: impl std::fmt::Display) {
+        eprintln!("  skipped `{name}` ({reason}): {err}");
+        self.skipped += 1;
+    }
+
+    fn fail(&mut self, name: &str, err: CmdError) {
+        eprintln!("  FAILED `{name}` (network/write): {err}");
+        self.failed += 1;
+        if self.first_failure.is_none() {
+            self.first_failure = Some(err);
+        }
+    }
+}
+
+struct DispatchedBatchItem {
+    name: String,
+    cipher_id: String,
+    old_armored: String,
+}
+
+/// Batched re-wrap over a freshly fetched `vault` for asymmetric recipient sets
+/// (no per-item PRF tap):
+/// - Reuses ONE `ReqwestClient`, ONE `OpenSession`, ONE `Vault`, ONE loaded set
+///   of local identities, and ONE `PreparedRecipients` (`prepare_recipients`).
+/// - Preserves per-item audit logging, `ConsentGuard` gating, fail-closed
+///   hardware decryption, immediate plaintext zeroization, `refuse_lost`
+///   drop-guarding, `lastKnownRevisionDate` conflict checking, and cancellation.
+/// - Streams each prepared `PUT /api/ciphers/{id}` immediately onto a bounded
+///   `JoinSet` (concurrency 8) so CPU crypto overlaps with Vaultwarden network
+///   I/O, persists all succeeded prior revisions in ONE `record_revisions_batch`
+///   call, updates `vault` in memory, and saves `vault_cache` ONCE.
+#[allow(clippy::too_many_arguments)]
+async fn rewrap_batch(
+    client: &ReqwestClient,
+    open: &OpenSession,
+    vault: &mut Vault,
+    names: &[String],
+    destination: &str,
+    history_recipients: &[Recipient],
+    target_recipients: &[Recipient],
+    drops: &DropPolicy<'_>,
+    action: &str,
+    effective_yes: bool,
+    no_wait: bool,
+    verb_past: &str,
+    skip_reason: &str,
+) -> Result<BatchRewrapOutcome, CmdError> {
+    let prepared =
+        prepare_recipients(target_recipients).map_err(|e| CmdError::Encrypt(e.to_string()))?;
+    let target_label_count = target_recipients.len();
+    let history_labels = if history_recipients.is_empty() {
+        Vec::new()
+    } else {
+        history_helper::recipient_summary_labels_from_vault(&open.session, vault, history_recipients)
+    };
+
+    let by_name = build_cipher_name_index(&open.session, vault);
+    let hw_identities = if consent::hardware_state()? == consent::HardwareState::Real {
+        build_identity_list_for(consent::IdentityPolicy::HardwareOnly)?
+    } else {
+        Vec::new()
+    };
+    let mut sw_identities: Option<Vec<Box<dyn Identity>>> = None;
+
+    lock::set_wait(!no_wait);
+
+    let mut outcome = BatchRewrapOutcome::default();
+
+    let server = Arc::new(open.server.clone());
+    let session = Arc::new(open.session.clone());
+    let mut dispatched: Vec<DispatchedBatchItem> = Vec::with_capacity(names.len());
+    let mut results: Vec<Option<Result<Cipher, CmdError>>> = Vec::with_capacity(names.len());
+    let mut join_set: tokio::task::JoinSet<(usize, Result<Cipher, CmdError>)> =
+        tokio::task::JoinSet::new();
+
+    for n in names {
+        audit_helper::record_target(AuditKind::Rotate, n.clone());
+
+        let Some(&idx) = by_name.get(n) else {
+            outcome.skip(n, skip_reason, CmdError::NotFound(n.clone()));
+            continue;
+        };
+        let existing = &vault.ciphers[idx];
+
+        let Some(cipher_id) = existing
+            .id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+        else {
+            outcome.fail(
+                n,
+                CmdError::InvalidArg(format!(
+                    "cached `{n}` has no server id; run `rageterm sync`"
+                )),
+            );
+            continue;
+        };
+
+        let old_armored = match sync::extract_rage_blob(&open.session, existing) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                outcome.skip(
+                    n,
+                    skip_reason,
+                    CmdError::Decrypt(format!(
+                        "cipher `{n}` has no `rage:v1` field -- was it created outside ragewarden?"
+                    )),
+                );
+                continue;
+            }
+            Err(se) => {
+                outcome.fail(n, CmdError::Sync(se));
+                continue;
+            }
+        };
+
+        let consent_guard = match consent::require(action, n, destination, effective_yes) {
+            Ok(g) => g,
+            Err(consent::ConsentError::Cancelled) => {
+                outcome.cancelled_at = Some(n.clone());
+                break;
+            }
+            Err(e) => {
+                outcome.fail(n, CmdError::from(e));
+                continue;
+            }
+        };
+
+        let old_blob = AgeBlob::from_bytes(old_armored.as_bytes().to_vec());
+        let plaintext = match decrypt_blob_with_cached_identities(
+            n,
+            &old_blob,
+            &consent_guard,
+            &hw_identities,
+            &mut sw_identities,
+        ) {
+            Ok(pt) => pt,
+            Err(CmdError::Cancelled) => {
+                outcome.cancelled_at = Some(n.clone());
+                break;
+            }
+            Err(e) if is_decrypt_skippable(&e) => {
+                outcome.skip(n, skip_reason, e);
+                continue;
+            }
+            Err(e) => {
+                outcome.fail(n, e);
+                continue;
+            }
+        };
+
+        let new_blob = match encrypt_prepared(&plaintext, &prepared, &[]) {
+            Ok(b) => b,
+            Err(e) => {
+                drop(plaintext);
+                outcome.fail(n, CmdError::Encrypt(e.to_string()));
+                continue;
+            }
+        };
+        drop(plaintext);
+
+        let new_armored = match String::from_utf8(new_blob.0) {
+            Ok(s) => s,
+            Err(e) => {
+                outcome.fail(n, CmdError::Encrypt(format!("blob is not valid UTF-8: {e}")));
+                continue;
+            }
+        };
+
+        match refuse_lost(
+            n,
+            &old_armored,
+            &new_armored,
+            drops.doc,
+            drops.excused,
+            drops.allow,
+            drops.flag,
+        ) {
+            Ok(()) => {}
+            Err(CmdError::WouldDrop(msg)) => {
+                eprintln!("  kept `{n}` as it was: {msg}");
+                outcome.kept += 1;
+                continue;
+            }
+            Err(e) => {
+                outcome.fail(n, e);
+                continue;
+            }
+        }
+
+        let cipher_in = match sync::rewrap_preserving(&open.session, existing, &new_armored) {
+            Ok(c) => c,
+            Err(se) => {
+                outcome.fail(n, CmdError::Sync(se));
+                continue;
+            }
+        };
+
+        while join_set.len() >= BATCH_PUT_CONCURRENCY {
+            match join_set.join_next().await {
+                Some(Ok((done_idx, res))) => results[done_idx] = Some(res),
+                Some(Err(join_err)) => {
+                    return Err(CmdError::InvalidArg(format!(
+                        "batch update task failed: {join_err}"
+                    )));
+                }
+                None => break,
+            }
+        }
+
+        let dispatch_idx = dispatched.len();
+        let expected_rev = existing.revision_date.clone();
+        let fallback_armored = if expected_rev.is_none() {
+            Some(new_armored)
+        } else {
+            None
+        };
+        dispatched.push(DispatchedBatchItem {
+            name: n.clone(),
+            cipher_id: cipher_id.clone(),
+            old_armored,
+        });
+        results.push(None);
+
+        let task_client = client.clone();
+        let task_server = Arc::clone(&server);
+        let task_session = Arc::clone(&session);
+        join_set.spawn(async move {
+            let res = if expected_rev.is_some() {
+                sync::update_cipher_if(
+                    &task_client,
+                    &task_server,
+                    &task_session,
+                    &cipher_id,
+                    &cipher_in,
+                    expected_rev.as_deref(),
+                )
+                .await
+                .map_err(CmdError::Sync)
+            } else {
+                let armored = fallback_armored.expect("fallback armored when no revision");
+                sync::update_preserving_at(
+                    &task_client,
+                    &task_server,
+                    &task_session,
+                    &cipher_id,
+                    Some(&armored),
+                    &CipherEdit::default(),
+                    None,
+                )
+                .await
+                .map_err(CmdError::Sync)
+            };
+            (dispatch_idx, res)
+        });
+    }
+
+    if !dispatched.is_empty() {
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((done_idx, res)) => results[done_idx] = Some(res),
+                Err(join_err) => {
+                    return Err(CmdError::InvalidArg(format!(
+                        "batch update task failed: {join_err}"
+                    )));
+                }
+            }
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or_else(|_| Utc::now().timestamp_millis());
+        let mut history_entries: Vec<HistoryEntry> = Vec::with_capacity(dispatched.len());
+
+        for (item, res) in dispatched.into_iter().zip(results) {
+            let res = res.expect("every spawned batch PUT returned a result");
+            match res {
+                Ok(saved) => {
+                    vault.upsert_cipher(saved);
+                    if !history_recipients.is_empty() {
+                        history_entries.push(HistoryEntry::revision(
+                            item.cipher_id,
+                            item.old_armored,
+                            history_labels.clone(),
+                            now_ms,
+                        ));
+                    }
+                    outcome.done += 1;
+                    println!(
+                        "  {verb_past} `{}` -> {} recipient(s)",
+                        item.name, target_label_count
+                    );
+                }
+                Err(CmdError::Sync(se)) if sync::is_conflict(&se) => {
+                    eprintln!(
+                        "  skipped `{}` (changed on another device; sync and retry): {se}",
+                        item.name
+                    );
+                    outcome.conflicted += 1;
+                }
+                Err(e) => outcome.fail(&item.name, e),
+            }
+        }
+
+        if !history_entries.is_empty() {
+            match record_revisions_batch(
+                client,
+                &open.server,
+                &open.session,
+                vault,
+                None,
+                history_entries,
+            )
+            .await
+            {
+                Ok(Some(saved_history)) => {
+                    vault.upsert_cipher(saved_history);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let ce = CmdError::InvalidArg(format!(
+                        "could not record batch revision history: {e}"
+                    ));
+                    eprintln!("  FAILED (history): {ce}");
+                    if outcome.first_failure.is_none() {
+                        outcome.first_failure = Some(ce);
+                    }
+                }
+            }
+        }
+    }
+
+    vault_cache::save(vault)?;
+    Ok(outcome)
+}
+
 /// The protected (rage-wrapped) item names in the vault, optionally filtered to
 /// one folder. Fetches a fresh vault so a bulk re-encrypt can't miss an item a
 /// sibling device added since this machine last synced.
-/// The item's blob has a PRF stanza in the pre-`wrap_salt` format, whose body
-/// key every secret wrapped to that authenticator shares; `reencrypt --legacy`
-/// rewrites it in the current format.
-pub fn wrap_is_legacy(armored: &str) -> bool {
-    ragewarden_core::legacy_prf_wraps(&AgeBlob::from_bytes(armored.as_bytes().to_vec()))
-        .map(|n| n > 0)
-        .unwrap_or(false)
-}
-
-async fn protected_item_names(
-    folder_filter: Option<&str>,
-    legacy_only: bool,
-) -> Result<Vec<String>, CmdError> {
+async fn protected_item_names(folder_filter: Option<&str>) -> Result<Vec<String>, CmdError> {
     let Some(open) = session::load()? else {
         return Ok(Vec::new());
     };
@@ -2843,11 +3566,19 @@ async fn protected_item_names(
     let vault = fetch_vault(&client, &open.server, &open.session).await?;
     vault_cache::save(&vault)?;
 
+    Ok(protected_item_names_in_vault(&open.session, &vault, folder_filter))
+}
+
+fn protected_item_names_in_vault(
+    session: &sync::Session,
+    vault: &sync::Vault,
+    folder_filter: Option<&str>,
+) -> Vec<String> {
     let folder_names: std::collections::HashMap<String, String> = vault
         .folders
         .iter()
         .filter_map(|f| {
-            sync::decrypt_string(&open.session, &f.name)
+            sync::decrypt_string(session, &f.name)
                 .ok()
                 .map(|n| (f.id.clone(), n))
         })
@@ -2855,13 +3586,14 @@ async fn protected_item_names(
 
     let mut names = Vec::new();
     for c in &vault.ciphers {
-        let Ok(name) = sync::cipher_name(&open.session, c) else {
+        let Ok(name) = sync::cipher_name(session, c) else {
             continue;
         };
-        let Some(blob) = sync::extract_rage_blob(&open.session, c).ok().flatten() else {
-            continue;
-        };
-        if legacy_only && !wrap_is_legacy(&blob) {
+        if sync::extract_rage_blob(session, c)
+            .ok()
+            .flatten()
+            .is_none()
+        {
             continue;
         }
         if let Some(want) = folder_filter {
@@ -2877,7 +3609,7 @@ async fn protected_item_names(
     }
     names.sort();
     names.dedup();
-    Ok(names)
+    names
 }
 
 /// Re-encrypt items to the CURRENT recipient set -- folds a newly-enrolled
@@ -2913,36 +3645,53 @@ fn is_decrypt_skippable(e: &CmdError) -> bool {
 pub async fn cmd_reencrypt(
     name: Option<&str>,
     all: bool,
-    legacy: bool,
     folder: Option<&str>,
     only: Option<&str>,
     allow_revoke: bool,
     yes: bool,
     no_wait: bool,
 ) -> Result<(), CmdError> {
-    let selectors = [name.is_some(), all, legacy, only.is_some()]
+    let selectors = [name.is_some(), all, only.is_some()]
         .iter()
         .filter(|b| **b)
         .count();
     if selectors == 0 {
         return Err(CmdError::InvalidArg(
-            "name one item, or pass --all, --legacy or --only <names>".into(),
+            "name one item, or pass --all or --only <names>".into(),
         ));
     }
     if selectors > 1 {
         return Err(CmdError::InvalidArg(
-            "choose one of: a single item name, --all, --legacy, or --only".into(),
+            "choose one of: a single item name, --all, or --only".into(),
         ));
     }
-    if folder.is_some() && !(all || legacy) {
+    if folder.is_some() && !all {
         return Err(CmdError::InvalidArg(
-            "--folder only applies with --all or --legacy".into(),
+            "--folder only applies with --all".into(),
         ));
     }
 
-    let plan = recipients::load_encrypt_plan().await?;
-    recipients::warn_about_skips(&plan.skips);
-    let target = plan.selection.recipients;
+    let mut online_ctx: Option<(OpenSession, ReqwestClient, Vault)> = match session::load()? {
+        Some(open) => {
+            let client = new_client()?;
+            let vault = fetch_vault(&client, &open.server, &open.session).await?;
+            Some((open, client, vault))
+        }
+        None => None,
+    };
+
+    let plan = match &online_ctx {
+        Some((open, _, vault)) => recipients::load_encrypt_plan_from_vault(open, vault)?,
+        None => recipients::load_encrypt_plan().await?,
+    };
+    recipients::warn_about_plan(&plan);
+    let target = plan.selection.recipients.clone();
+    let drops = DropPolicy {
+        doc: &plan.doc,
+        excused: &[],
+        allow: allow_revoke,
+        flag: "--allow-revoke",
+    };
 
     let would_revoke = plan
         .skips
@@ -2950,20 +3699,26 @@ pub async fn cmd_reencrypt(
         .any(|s| s.reason != ragewarden_core::policy::SkipReason::DefaultEncryptOff);
 
     let names: Vec<String> = if let Some(only) = only {
-        refresh_vault_cache().await?;
         only.split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect()
-    } else if all || legacy {
-        protected_item_names(folder, legacy).await?
+    } else if all {
+        match &online_ctx {
+            Some((open, _, vault)) => {
+                protected_item_names_in_vault(&open.session, vault, folder)
+            }
+            None => Vec::new(),
+        }
     } else {
-        refresh_vault_cache().await?;
         vec![name.unwrap().to_string()]
     };
 
     if names.is_empty() {
+        if let Some((_, _, vault)) = &online_ctx {
+            vault_cache::save(vault)?;
+        }
         eprintln!("(no protected items to re-encrypt)");
         return Ok(());
     }
@@ -3015,55 +3770,120 @@ pub async fn cmd_reencrypt(
 
     let mut done = 0usize;
     let mut skipped = 0usize;
+    let mut kept = 0usize;
+    let mut conflicted = 0usize;
     let mut failed = 0usize;
     let mut first_failure: Option<CmdError> = None;
-    for n in &names {
-        audit_helper::record_target(ragewarden_core::audit::AuditKind::Rotate, n.clone());
-        match rewrap_one(
-            n,
-            "the current recipient set",
-            &target,
-            &target,
-            "Reencrypt",
-            effective_yes,
-            no_wait,
-        )
-        .await
-        {
-            Ok(labels) => {
-                done += 1;
-                if batch {
-                    println!("  re-encrypted `{n}` -> {} recipient(s)", labels.len());
-                } else {
-                    println!("Re-encrypted `{n}` to {} recipient(s):", labels.len());
-                    for label in &labels {
-                        println!("  {label}");
-                    }
-                }
-            }
-            Err(CmdError::Cancelled) => {
-                eprintln!("(cancelled at `{n}`; {done} re-encrypted, stopping)");
+    let mut ran_batch = false;
+
+    if batch && !has_prf_recipients(&target) {
+        if let Some((open, client, vault)) = online_ctx.as_mut() {
+            let outcome = rewrap_batch(
+                client,
+                open,
+                vault,
+                &names,
+                "the current recipient set",
+                &target,
+                &target,
+                &drops,
+                "Reencrypt",
+                effective_yes,
+                no_wait,
+                "re-encrypted",
+                "no key for it on this machine",
+            )
+            .await?;
+            if let Some(cancelled_name) = outcome.cancelled_at {
+                eprintln!(
+                    "(cancelled at `{cancelled_name}`; {} re-encrypted, stopping)",
+                    outcome.done
+                );
                 return Ok(());
             }
-            Err(e) if batch => {
-                if is_decrypt_skippable(&e) {
-                    eprintln!("  skipped `{n}` (no key for it on this machine): {e}");
-                    skipped += 1;
-                } else {
-                    eprintln!("  FAILED `{n}` (network/write): {e}");
-                    failed += 1;
-                    if first_failure.is_none() {
-                        first_failure = Some(e);
+            done = outcome.done;
+            skipped = outcome.skipped;
+            kept = outcome.kept;
+            conflicted = outcome.conflicted;
+            failed = outcome.failed;
+            first_failure = outcome.first_failure;
+            ran_batch = true;
+            online_ctx = None;
+        }
+    }
+
+    if let Some((_, _, vault)) = online_ctx.take() {
+        vault_cache::save(&vault)?;
+    }
+
+    if !ran_batch {
+        for n in &names {
+            audit_helper::record_target(ragewarden_core::audit::AuditKind::Rotate, n.clone());
+            match rewrap_one(
+                n,
+                "the current recipient set",
+                &target,
+                &target,
+                &drops,
+                "Reencrypt",
+                effective_yes,
+                no_wait,
+            )
+            .await
+            {
+                Ok(labels) => {
+                    done += 1;
+                    if batch {
+                        println!("  re-encrypted `{n}` -> {} recipient(s)", labels.len());
+                    } else {
+                        println!("Re-encrypted `{n}` to {} recipient(s):", labels.len());
+                        for label in &labels {
+                            println!("  {label}");
+                        }
                     }
                 }
+                Err(CmdError::Cancelled) => {
+                    eprintln!("(cancelled at `{n}`; {done} re-encrypted, stopping)");
+                    return Ok(());
+                }
+                Err(e) if batch => {
+                    if is_decrypt_skippable(&e) {
+                        eprintln!("  skipped `{n}` (no key for it on this machine): {e}");
+                        skipped += 1;
+                    } else if matches!(e, CmdError::WouldDrop(_)) {
+                        eprintln!("  kept `{n}` as it was: {e}");
+                        kept += 1;
+                    } else if matches!(&e, CmdError::Sync(se) if sync::is_conflict(se)) {
+                        eprintln!(
+                            "  skipped `{n}` (changed on another device; sync and retry): {e}"
+                        );
+                        conflicted += 1;
+                    } else {
+                        eprintln!("  FAILED `{n}` (network/write): {e}");
+                        failed += 1;
+                        if first_failure.is_none() {
+                            first_failure = Some(e);
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         }
     }
     if batch {
         let mut parts = vec![format!("re-encrypted {done}")];
         if skipped > 0 {
             parts.push(format!("skipped {skipped} (no key here)"));
+        }
+        if kept > 0 {
+            parts.push(format!(
+                "kept {kept} as they were (re-wrapping would drop a recipient; --allow-revoke drops it)"
+            ));
+        }
+        if conflicted > 0 {
+            parts.push(format!(
+                "skipped {conflicted} (changed on another device; `rageterm sync` and run again)"
+            ));
         }
         if failed > 0 {
             parts.push(format!("FAILED {failed} (network/write)"));
@@ -3086,7 +3906,7 @@ pub async fn cmd_restrict(
     no_wait: bool,
 ) -> Result<(), CmdError> {
     let plan = recipients::load_encrypt_plan().await?;
-    recipients::warn_about_skips(&plan.skips);
+    recipients::warn_about_plan(&plan);
 
     let list = recipients::load().await?;
     let mut chosen: Vec<Recipient> = Vec::new();
@@ -3118,11 +3938,18 @@ pub async fn cmd_restrict(
         format!("restrict to {to_csv}"),
     );
 
+    let drops = DropPolicy {
+        doc: &plan.doc,
+        excused: &[],
+        allow: true,
+        flag: "",
+    };
     let labels = rewrap_one(
         name,
         "a narrower recipient set",
         &plan.selection.recipients,
         &chosen,
+        &drops,
         "Restrict",
         yes,
         no_wait,
@@ -3140,7 +3967,7 @@ pub async fn cmd_restrict(
 /// they are re-encrypted. Declining (or no terminal to ask on) is not an error:
 /// the enrollment itself already succeeded.
 async fn offer_fold_in(new_recipient_label: &str) -> Result<(), CmdError> {
-    let names = match protected_item_names(None, false).await {
+    let names = match protected_item_names(None).await {
         Ok(n) => n,
         Err(e) => {
             eprintln!("(could not list existing items to fold in: {e})");
@@ -3159,8 +3986,7 @@ async fn offer_fold_in(new_recipient_label: &str) -> Result<(), CmdError> {
         names.len()
     )) {
         Ok(()) => {
-            if let Err(e) = cmd_reencrypt(None, true, false, None, None, false, false, false).await
-            {
+            if let Err(e) = cmd_reencrypt(None, true, None, None, false, false, false).await {
                 eprintln!("(fold-in incomplete: {e}. Run `rageterm reencrypt --all` to finish.)");
             }
             Ok(())
@@ -3214,7 +4040,13 @@ pub(crate) fn prf_table_from(outputs: &[PrfOutput]) -> Vec<PrfEntry<'_>> {
         .collect()
 }
 
-async fn save_rage_blob_under_name(name: &str, armored: &str) -> Result<(), CmdError> {
+/// `expected_revision`: the server revision the new blob was made from; the
+/// write is refused as a conflict if the item has moved since.
+async fn save_rage_blob_under_name(
+    name: &str,
+    armored: &str,
+    expected_revision: Option<&str>,
+) -> Result<(), CmdError> {
     if let Some(open) = session::load()? {
         let client = new_client()?;
         let cached = vault_cache::load()?;
@@ -3224,13 +4056,14 @@ async fn save_rage_blob_under_name(name: &str, armored: &str) -> Result<(), CmdE
             .and_then(|c| c.id.clone());
         let saved = match existing_id {
             Some(id) => {
-                sync::update_preserving(
+                sync::update_preserving_at(
                     &client,
                     &open.server,
                     &open.session,
                     &id,
                     Some(armored),
                     &CipherEdit::default(),
+                    expected_revision,
                 )
                 .await?
             }
@@ -3276,19 +4109,12 @@ async fn register_recipient(id: &str, label: &str, recipient: Recipient) -> Resu
     Ok(())
 }
 
-fn age_pubkey_to_bytes(armored: &str) -> Result<[u8; 32], CmdError> {
-    ragewarden_core::bech32::decode_age_x25519(armored)
-        .ok_or_else(|| CmdError::InvalidArg(format!("malformed age recipient: {armored}")))
-}
-
 fn recipient_kind_str(r: &Recipient) -> &'static str {
     match r {
-        Recipient::X25519 { .. } => "x25519",
         Recipient::YubiKeyPiv { .. } => "yubikey-piv",
         Recipient::YubiKeyPivP256 { .. } => "yubikey-piv-p256",
         Recipient::Fido2HmacSecret { .. } => "fido2-hmac",
         Recipient::PasskeyPrf { .. } => "passkey-prf",
-        Recipient::AndroidKeystore { .. } => "android-keystore",
         Recipient::SoftwarePassphrase { .. } => "software/recovery",
     }
 }
@@ -3473,7 +4299,7 @@ pub async fn cmd_pass_import(opts: PassImportOpts<'_>) -> Result<(), CmdError> {
         target
     } else {
         let plan = recipients::load_encrypt_plan().await?;
-        recipients::warn_about_skips(&plan.skips);
+        recipients::warn_about_plan(&plan);
         if plan.selection.recipients.is_empty() {
             return Err(CmdError::PassImport(
                 PassImportError::NoRecipients.to_string(),
@@ -3546,7 +4372,22 @@ async fn import_one(
         pass_import::encrypt_password_to_recipients(&password, recipients_vec, prf_table)?;
     drop(password);
 
-    save_rage_blob_under_name(name, &armored).await?;
+    let mut expected: Option<String> = None;
+    if let Some(open) = session::load()? {
+        let cached = vault_cache::load()?;
+        if let Some(existing) = cached
+            .as_ref()
+            .and_then(|v| find_cipher_by_name(&open.session, v, name))
+        {
+            let client = new_client()?;
+            let server = server_copy_matching(&client, &open, existing, name).await?;
+            history_helper::record_prior_revision(&server, recipients_vec)
+                .await
+                .map_err(CmdError::InvalidArg)?;
+            expected = server.revision_date.clone();
+        }
+    }
+    save_rage_blob_under_name(name, &armored, expected.as_deref()).await?;
     Ok(())
 }
 
@@ -3605,4 +4446,752 @@ pub async fn cmd_fill(
         backend.name()
     );
     Ok(())
+}
+
+pub(crate) fn select_own_pairing_entry(
+    own: &[ragewarden_core::registry::WireEntry],
+    registry: &[ragewarden_core::registry::WireEntry],
+    id_filter: Option<&str>,
+) -> Result<ragewarden_core::registry::WireEntry, CmdError> {
+    use ragewarden_core::registry::kinds;
+
+    if own.is_empty() {
+        return Err(CmdError::NotFound(
+            "no enrolled key found on this device -- run `rageterm enroll-software-identity` or \
+             enroll a hardware key first"
+                .into(),
+        ));
+    }
+
+    let prefer_registry = |local: &ragewarden_core::registry::WireEntry| {
+        let fp = local.fingerprint();
+        registry
+            .iter()
+            .find(|r| r.id == local.id && r.fingerprint() == fp)
+            .or_else(|| registry.iter().find(|r| r.fingerprint() == fp))
+            .cloned()
+            .unwrap_or_else(|| local.clone())
+    };
+
+    if let Some(want) = id_filter {
+        let matches: Vec<&ragewarden_core::registry::WireEntry> = own
+            .iter()
+            .filter(|e| e.id == want || e.id.starts_with(want))
+            .collect();
+        return match matches.as_slice() {
+            [one] => Ok(prefer_registry(one)),
+            [] => Err(CmdError::NotFound(format!(
+                "no local device key matching id `{want}`"
+            ))),
+            _ => Err(CmdError::InvalidArg(format!(
+                "`{want}` matches {} local keys; pass a fuller id",
+                matches.len()
+            ))),
+        };
+    }
+
+    let non_recovery: Vec<&ragewarden_core::registry::WireEntry> = own
+        .iter()
+        .filter(|e| e.kind != kinds::RECOVERY)
+        .collect();
+    let pool: Vec<&ragewarden_core::registry::WireEntry> = if non_recovery.is_empty() {
+        own.iter().collect()
+    } else {
+        non_recovery
+    };
+
+    if let Some(published) = pool.iter().find_map(|local| {
+        let fp = local.fingerprint();
+        registry
+            .iter()
+            .find(|r| r.id == local.id && r.fingerprint() == fp)
+            .or_else(|| registry.iter().find(|r| r.fingerprint() == fp))
+    }) {
+        return Ok(published.clone());
+    }
+
+    Ok(pool[0].clone())
+}
+
+pub(crate) fn format_pair_show(
+    entry: &ragewarden_core::registry::WireEntry,
+) -> Result<String, CmdError> {
+    format_pair_show_with_nonce(entry, None)
+}
+
+pub(crate) fn format_pair_show_with_nonce(
+    entry: &ragewarden_core::registry::WireEntry,
+    nonce: Option<&[u8; ragewarden_core::pairing::PAIR_NONCE_LEN]>,
+) -> Result<String, CmdError> {
+    use std::fmt::Write;
+    let base_payload = ragewarden_core::pairing::PairingPayload::from_entry(entry);
+    let qr_payload = match nonce {
+        Some(n) => base_payload.clone().with_nonce(n),
+        None => base_payload.clone(),
+    };
+    let qr_uri = qr_payload.to_uri();
+    // Copy-safe URI omits `&n=` so terminal scrollback / copy-paste never leaks
+    // the ephemeral reverse-pairing nonce outside the optical QR channel.
+    let copy_uri = base_payload.without_nonce().to_uri();
+    let qr = ragewarden_core::pairing::render_ascii_qr(&qr_uri)
+        .map_err(|e| CmdError::InvalidArg(format!("failed to render pairing QR: {e}")))?;
+    let sas = base_payload.short_sas();
+    let mut out = String::new();
+    let _ = writeln!(out, "Device:     {} [{}]", base_payload.device_name, entry.kind);
+    let _ = writeln!(out, "Entry ID:   {}", base_payload.entry_id);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{qr}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Match code: {sas}");
+    let _ = writeln!(out, "Pairing URI: {copy_uri}");
+    Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) fn verify_pairing_entry<'a>(
+    payload: &ragewarden_core::pairing::PairingPayload,
+    doc: &'a ragewarden_core::registry::WireDocument,
+) -> Result<&'a ragewarden_core::registry::WireEntry, CmdError> {
+    verify_pairing_entry_with_local_revoked(payload, doc, &[])
+}
+
+pub(crate) fn verify_pairing_entry_with_local_revoked<'a>(
+    payload: &ragewarden_core::pairing::PairingPayload,
+    doc: &'a ragewarden_core::registry::WireDocument,
+    local_revoked: &[String],
+) -> Result<&'a ragewarden_core::registry::WireEntry, CmdError> {
+    if doc.has_duplicate_ids() {
+        return Err(CmdError::InvalidArg(
+            "refusing to pair: vault registry contains duplicate recipient IDs".into(),
+        ));
+    }
+    if doc.revoked.iter().any(|r| r.id == payload.entry_id)
+        || doc.is_revoked_fp(&payload.fingerprint)
+        || local_revoked
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&payload.fingerprint))
+    {
+        return Err(CmdError::InvalidArg(format!(
+            "refusing to pair `{}` (id={}): this key was revoked",
+            payload.device_name, payload.entry_id
+        )));
+    }
+    let entry = doc
+        .entries
+        .iter()
+        .find(|e| e.id == payload.entry_id && !doc.is_revoked(e))
+        .ok_or_else(|| {
+            CmdError::NotFound(format!(
+                "no pending entry with id `{}` in the vault registry (make sure the other device \
+                 has synced its key)",
+                payload.entry_id
+            ))
+        })?;
+    if !payload.verify_entry(entry) {
+        return Err(CmdError::InvalidArg(format!(
+            "pairing fingerprint mismatch for `{}` (id={}): the vault registry entry does NOT \
+             match the QR/URI fingerprint; refusing to trust or re-wrap",
+            payload.device_name, payload.entry_id
+        )));
+    }
+    Ok(entry)
+}
+
+pub(crate) fn paired_display_name(
+    payload: &ragewarden_core::pairing::PairingPayload,
+    entry: &ragewarden_core::registry::WireEntry,
+) -> String {
+    if !payload.device_name.trim().is_empty() {
+        payload.device_name.clone()
+    } else if !entry.device_label.trim().is_empty() {
+        entry.device_label.clone()
+    } else {
+        entry.display_name.clone()
+    }
+}
+
+pub async fn cmd_pair_show(id: Option<&str>, wait: bool, no_wait: bool) -> Result<(), CmdError> {
+    let own = recipients::own_entries()?;
+    let open = session::load()?;
+    let registry_entries = if let Some(ref open) = open {
+        let vault = match new_client() {
+            Ok(client) => match fetch_vault(&client, &open.server, &open.session).await {
+                Ok(v) => {
+                    let _ = vault_cache::save(&v);
+                    Some(v)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "(warning: could not refresh vault registry from server: {e}; using cached/local entry)"
+                    );
+                    vault_cache::load()?
+                }
+            },
+            Err(_) => vault_cache::load()?,
+        };
+        match vault {
+            Some(v) => ragewarden_core::registry::extract_document(&open.session, &v)?
+                .map(|d| d.live_entries())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let entry = select_own_pairing_entry(&own, &registry_entries, id)?;
+    let should_wait = open.is_some() && !no_wait && (wait || io::stdout().is_terminal());
+
+    if !should_wait {
+        let rendered = format_pair_show(&entry)?;
+        print!("{rendered}");
+        return Ok(());
+    }
+
+    let open = open.unwrap();
+    let target_fp = entry.fingerprint();
+    let started = std::time::Instant::now();
+    let (mut pair_session, nonce) =
+        ragewarden_core::pairing::PairingSession::start(entry.id.clone(), target_fp.clone(), 0);
+    let rendered = format_pair_show_with_nonce(&entry, Some(&nonce))?;
+    drop(nonce);
+    print!("{rendered}");
+    println!(
+        "Waiting up to 5 minutes for peer to scan this QR for 1-scan bidirectional sync (Ctrl-C to stop)..."
+    );
+
+    let client = new_client()?;
+    let account = crate::trust_store::account_key(&open.server, &open.session);
+    let matched: (ragewarden_core::registry::WireEntry, Vault) = loop {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if elapsed_ms > ragewarden_core::pairing::PAIR_SESSION_TTL_MS {
+            pair_session.cancel();
+            println!("Pairing session expired (5m); ephemeral nonce cleared.");
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let Ok(vault) = fetch_vault(&client, &open.server, &open.session).await else {
+            continue;
+        };
+        let Ok(Some(doc)) = ragewarden_core::registry::extract_document(&open.session, &vault) else {
+            continue;
+        };
+        let local_revoked: Vec<String> = crate::trust_store::load(&account)
+            .map(|s| s.revoked.into_iter().collect())
+            .unwrap_or_default();
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if let Some(peer) = pair_session.try_accept_from_document(&doc, &local_revoked, elapsed_ms) {
+            break (peer, vault);
+        }
+    };
+
+    let (peer, mut vault) = matched;
+    {
+        let peer_fp = peer.fingerprint();
+        let peer_name = if !peer.device_label.trim().is_empty() {
+            peer.device_label.clone()
+        } else {
+            peer.display_name.clone()
+        };
+        let short_fp = ragewarden_core::trust::short_fingerprint(&peer_fp);
+        crate::trust_store::trust(&account, &peer_fp)?;
+        let _ = ragewarden_core::registry::update_document(
+            &client,
+            &open.server,
+            &open.session,
+            Some(vault.clone()),
+            |doc| doc.consume_pair_acks_for(&entry.id, &target_fp),
+        )
+        .await;
+        println!("Paired in 1 scan: {peer_name} ({short_fp})");
+        let _ = rewrap_vault_for_paired_peer(&client, &open, &mut vault, &peer, &peer_name, no_wait)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn rewrap_vault_for_paired_peer(
+    client: &ReqwestClient,
+    open: &OpenSession,
+    vault: &mut Vault,
+    entry: &ragewarden_core::registry::WireEntry,
+    name: &str,
+    no_wait: bool,
+) -> Result<usize, CmdError> {
+    let plan = recipients::load_encrypt_plan_from_vault(open, vault)?;
+    recipients::warn_about_plan(&plan);
+    let target = plan.selection.recipients.clone();
+    let drops = DropPolicy {
+        doc: &plan.doc,
+        excused: &[],
+        allow: false,
+        flag: "--allow-revoke",
+    };
+
+    let names = protected_item_names_in_vault(&open.session, vault, None);
+    if names.is_empty() {
+        vault_cache::save(vault)?;
+        return Ok(0);
+    }
+
+    let by_name = build_cipher_name_index(&open.session, vault);
+    let entry_descs = entry.descriptors();
+    let mut already_wrapped = 0usize;
+    let mut to_rewrap = Vec::with_capacity(names.len());
+    for n in &names {
+        if !entry_descs.is_empty() {
+            if let Some(&idx) = by_name.get(n) {
+                if let Ok(Some(old_str)) =
+                    sync::extract_rage_blob(&open.session, &vault.ciphers[idx])
+                {
+                    let present = ragewarden_core::recipient_descriptors(&old_str);
+                    if entry_descs.iter().all(|d| present.contains(d)) {
+                        already_wrapped += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        to_rewrap.push(n.clone());
+    }
+
+    let mut rewrapped = 0usize;
+    let mut skipped = 0usize;
+    let mut kept = 0usize;
+    let mut conflicted = 0usize;
+    let mut failed = 0usize;
+    let mut first_failure: Option<CmdError> = None;
+
+    if to_rewrap.is_empty() {
+        vault_cache::save(vault)?;
+    } else if !has_prf_recipients(&target) {
+        let outcome = rewrap_batch(
+            client,
+            open,
+            vault,
+            &to_rewrap,
+            &format!("paired device `{name}`"),
+            &target,
+            &target,
+            &drops,
+            "Pair",
+            true,
+            no_wait,
+            "re-wrapped",
+            "not readable on this machine",
+        )
+        .await?;
+        if let Some(cancelled_name) = outcome.cancelled_at {
+            eprintln!(
+                "(cancelled at `{cancelled_name}`; {} re-wrapped, stopping)",
+                outcome.done
+            );
+            return Ok(0);
+        }
+        rewrapped = outcome.done;
+        skipped = outcome.skipped;
+        kept = outcome.kept;
+        conflicted = outcome.conflicted;
+        failed = outcome.failed;
+        first_failure = outcome.first_failure;
+    } else {
+        vault_cache::save(vault)?;
+        for n in &to_rewrap {
+            audit_helper::record_target(ragewarden_core::audit::AuditKind::Rotate, n.clone());
+            match rewrap_one(
+                n,
+                &format!("paired device `{name}`"),
+                &target,
+                &target,
+                &drops,
+                "Pair",
+                true,
+                no_wait,
+            )
+            .await
+            {
+                Ok(labels) => {
+                    rewrapped += 1;
+                    println!("  re-wrapped `{n}` -> {} recipient(s)", labels.len());
+                }
+                Err(CmdError::Cancelled) => {
+                    eprintln!("(cancelled at `{n}`; {rewrapped} re-wrapped, stopping)");
+                    return Ok(0);
+                }
+                Err(e) if is_decrypt_skippable(&e) => {
+                    eprintln!("  skipped `{n}` (not readable on this machine): {e}");
+                    skipped += 1;
+                }
+                Err(CmdError::WouldDrop(msg)) => {
+                    eprintln!("  kept `{n}` as it was: {msg}");
+                    kept += 1;
+                }
+                Err(CmdError::Sync(se)) if sync::is_conflict(&se) => {
+                    eprintln!("  skipped `{n}` (changed on another device; sync and retry): {se}");
+                    conflicted += 1;
+                }
+                Err(e) => {
+                    eprintln!("  FAILED `{n}` (network/write): {e}");
+                    failed += 1;
+                    if first_failure.is_none() {
+                        first_failure = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut summary = vec![format!("re-wrapped {rewrapped}")];
+    if already_wrapped > 0 {
+        summary.push(format!("{already_wrapped} already included `{name}`"));
+    }
+    if skipped > 0 {
+        summary.push(format!("skipped {skipped} (no key here)"));
+    }
+    if kept > 0 {
+        summary.push(format!("kept {kept} (would drop another recipient)"));
+    }
+    if conflicted > 0 {
+        summary.push(format!("skipped {conflicted} (conflict)"));
+    }
+    if failed > 0 {
+        summary.push(format!("FAILED {failed}"));
+    }
+    println!("Pairing batch complete: {}.", summary.join(", "));
+    if let Some(e) = first_failure {
+        return Err(e);
+    }
+    Ok(skipped)
+}
+
+pub async fn cmd_pair_accept(uri: &str, no_wait: bool) -> Result<(), CmdError> {
+    let payload = ragewarden_core::pairing::PairingPayload::parse_uri(uri)
+        .map_err(|e| CmdError::InvalidArg(e.to_string()))?;
+
+    let open = session::load()?
+        .ok_or_else(|| CmdError::InvalidArg("not logged in -- run `rageterm login`".into()))?;
+    let client = new_client()?;
+    let mut vault = fetch_vault(&client, &open.server, &open.session).await?;
+
+    let doc = ragewarden_core::registry::extract_document(&open.session, &vault)?
+        .unwrap_or_default();
+    let account = crate::trust_store::account_key(&open.server, &open.session);
+    let local_revoked: Vec<String> = crate::trust_store::load(&account)?
+        .revoked
+        .into_iter()
+        .collect();
+    let entry = verify_pairing_entry_with_local_revoked(&payload, &doc, &local_revoked)?.clone();
+
+    let name = paired_display_name(&payload, &entry);
+    let sas = payload.short_sas();
+    let target_fp = entry.fingerprint();
+    crate::trust_store::trust(&account, &target_fp)?;
+
+    println!("Paired: {name} ({sas})");
+
+    let skipped =
+        rewrap_vault_for_paired_peer(&client, &open, &mut vault, &entry, &name, no_wait).await?;
+
+    // If the scanned QR carried an ephemeral 256-bit nonce (`&n=...`), emit an
+    // HMAC-SHA512 reverse-pairing acknowledgment so the peer trusts this machine
+    // automatically without a second QR scan.
+    let mut ack_sent = false;
+    if let Some(nonce) = payload
+        .nonce_bytes()
+        .map_err(|e| CmdError::InvalidArg(e.to_string()))?
+    {
+        let own = recipients::own_entries().unwrap_or_default();
+        let live = doc.live_entries();
+        if let Ok(own_entry) = select_own_pairing_entry(&own, &live, None) {
+            let own_fp = own_entry.fingerprint();
+            if own_entry.id != entry.id && own_fp != target_fp {
+                let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                let mut published_ack = false;
+                let res = ragewarden_core::registry::update_document(
+                    &client,
+                    &open.server,
+                    &open.session,
+                    Some(vault.clone()),
+                    |d| {
+                        // Re-verify preconditions on every CAS retry.
+                        if d.has_duplicate_ids()
+                            || d.is_revoked_fp(&target_fp)
+                            || d.is_revoked_fp(&own_fp)
+                            || local_revoked.iter().any(|r| {
+                                r.eq_ignore_ascii_case(&target_fp)
+                                    || r.eq_ignore_ascii_case(&own_fp)
+                            })
+                        {
+                            return false;
+                        }
+                        if !d.entries.iter().any(|e| e.id == own_entry.id && e.fingerprint() == own_fp) {
+                            let (_c, refused) = d.publish(std::slice::from_ref(&own_entry));
+                            if !refused.is_empty() {
+                                return false;
+                            }
+                        }
+                        if let Ok(ack) = ragewarden_core::pairing::PairingAck::sign(
+                            &entry.id,
+                            &target_fp,
+                            &own_entry.id,
+                            &own_fp,
+                            now_ms,
+                            &nonce,
+                        ) {
+                            published_ack = d.add_pair_ack(ack, now_ms);
+                            published_ack
+                        } else {
+                            false
+                        }
+                    },
+                )
+                .await;
+                if res.is_ok() && published_ack {
+                    ack_sent = true;
+                    println!(
+                        "Sent authenticated 1-scan acknowledgment to `{name}` (no second QR scan needed)."
+                    );
+                }
+            }
+        }
+    }
+
+    if !ack_sent && skipped > 0 {
+        println!(
+            "Tip: to pull the {skipped} item(s) created on `{name}`, pair this machine there \
+             using `rageterm pair show`."
+        );
+    }
+
+    Ok(())
+}
+
+pub(crate) fn format_recovery_export_pub(
+    phrase: &str,
+    purpose: &str,
+    index: u32,
+    label: &str,
+    qr: bool,
+) -> Result<String, CmdError> {
+    use std::fmt::Write;
+    let exported = ragewarden_core::recovery::export_public_key_from_phrase(
+        phrase.trim(),
+        purpose,
+        index,
+        label,
+    )
+    .map_err(|e| CmdError::InvalidArg(e.to_string()))?;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Path:       m/{}/{}", exported.purpose, exported.index);
+    if !exported.label.is_empty() {
+        let _ = writeln!(out, "Label:      {}", exported.label);
+    }
+    let _ = writeln!(out, "Public key: {}", exported.armored_pubkey);
+    let _ = writeln!(out, "Match code: {}", exported.short_sas);
+
+    if qr {
+        let frames = ragewarden_core::pairing::encode_pubkey_frames(
+            exported.armored_pubkey.as_str(),
+            ragewarden_core::pairing::DEFAULT_PUBKEY_FRAMES,
+        )
+        .map_err(|e| CmdError::InvalidArg(e.to_string()))?;
+        for (idx, frame) in frames.iter().enumerate() {
+            let rendered = ragewarden_core::pairing::render_ascii_qr(frame)
+                .map_err(|e| CmdError::InvalidArg(e.to_string()))?;
+            let _ = writeln!(out);
+            let _ = writeln!(out, "QR Frame {}/{}:", idx + 1, frames.len());
+            let _ = writeln!(out, "{rendered}");
+            let _ = writeln!(out, "{frame}");
+        }
+    }
+
+    Ok(out)
+}
+
+pub(crate) fn execute_recovery_derive(
+    phrase: &str,
+    purpose: &str,
+    index: u32,
+    out_path: Option<&std::path::Path>,
+) -> Result<String, CmdError> {
+    use std::fmt::Write;
+    let identity = ragewarden_core::recovery::derive_child_from_phrase(
+        phrase.trim(),
+        purpose,
+        index,
+    )
+    .map_err(|e| CmdError::InvalidArg(e.to_string()))?;
+    let armored_pub = identity.armored_pubkey();
+
+    if let Some(path) = out_path {
+        if path.exists() {
+            return Err(CmdError::InvalidArg(format!(
+                "{} already exists; refusing to overwrite. Remove the file first if you want to replace it.",
+                path.display()
+            )));
+        }
+        let secret = identity.to_armored_secret();
+        config::write_private(path, secret.expose_secret().as_bytes())?;
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Path:       m/{purpose}/{index}");
+    let _ = writeln!(out, "Public key: {armored_pub}");
+    if let Some(path) = out_path {
+        let _ = writeln!(out, "Wrote secret key (0600) to {}.", path.display());
+    }
+    Ok(out)
+}
+
+pub fn cmd_recovery_export_pub(
+    purpose: &str,
+    index: u32,
+    label: &str,
+    qr: bool,
+) -> Result<(), CmdError> {
+    let phrase = recovery_mod::read_phrase_secure()?;
+    let rendered = format_recovery_export_pub(&phrase, purpose, index, label, qr)?;
+    print!("{rendered}");
+    Ok(())
+}
+
+pub fn cmd_recovery_derive(
+    purpose: &str,
+    index: u32,
+    out_path: Option<&std::path::Path>,
+) -> Result<(), CmdError> {
+    let phrase = recovery_mod::read_phrase_secure()?;
+    let rendered = execute_recovery_derive(&phrase, purpose, index, out_path)?;
+    print!("{rendered}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod drop_guard_tests {
+    use ragewarden_core::registry::WireDocument;
+
+    use super::*;
+
+    fn sealed(r: &Recipient, n: usize) -> String {
+        let blob = ragewarden_core::encrypt(b"s", &vec![r.clone(); n]).unwrap();
+        String::from_utf8(blob.0).unwrap()
+    }
+
+    #[test]
+    fn a_rewrap_that_loses_a_recipient_is_refused_unless_allowed_or_excused() {
+        let doc = WireDocument::default();
+        let id = ragewarden_core::recovery::generate().unwrap();
+        let r = Recipient::SoftwarePassphrase {
+            armored_pubkey: id.armored_pubkey.clone(),
+        };
+        let (two, one) = (sealed(&r, 2), sealed(&r, 1));
+        let desc = ragewarden_core::recipient_descriptors(&one)[0].clone();
+        assert!(refuse_lost("x", &two, &two, &doc, &[], false, "--f").is_ok());
+        let err = refuse_lost("x", &two, &one, &doc, &[], false, "--allow-drop").unwrap_err();
+        assert!(matches!(err, CmdError::WouldDrop(_)));
+        assert!(
+            err.to_string().contains("software, device, or paper key")
+                && err.to_string().contains("--allow-drop")
+        );
+        assert!(refuse_lost("x", &two, &one, &doc, &[], true, "--f").is_ok());
+        assert!(refuse_lost("x", &two, &one, &doc, &[desc], false, "--f").is_ok());
+    }
+
+    #[test]
+    fn has_prf_recipients_classifies_asymmetric_vs_prf() {
+        let id = ragewarden_core::HybridPqIdentity::generate();
+        let pq = Recipient::SoftwarePassphrase {
+            armored_pubkey: id.armored_pubkey(),
+        };
+        let piv_x = Recipient::YubiKeyPiv {
+            public_key: [7u8; 32],
+            serial: 1,
+            slot: 0x9a,
+        };
+        let piv_p = Recipient::YubiKeyPivP256 {
+            public_key: vec![2u8; 33],
+            serial: 2,
+            slot: 0x9a,
+        };
+        let fido = Recipient::Fido2HmacSecret {
+            credential_id: vec![1, 2, 3],
+            salt: [0u8; 32],
+            rp_id: "ragewarden".into(),
+        };
+        let passkey = Recipient::PasskeyPrf {
+            credential_id: vec![4, 5, 6],
+            salt: [0u8; 32],
+            rp_id: "ragewarden".into(),
+            label: "passkey".into(),
+        };
+
+        assert!(!has_prf_recipients(std::slice::from_ref(&pq)));
+        assert!(!has_prf_recipients(&[pq.clone(), piv_x, piv_p]));
+        assert!(has_prf_recipients(&[pq.clone(), fido]));
+        assert!(has_prf_recipients(&[pq, passkey]));
+    }
+
+    #[test]
+    fn decrypt_blob_with_cached_identities_enforces_guard_and_reuses_cache() {
+        let _g = crate::tests_lock::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        crate::tests_lock::set_var("RAGEWARDEN_CONFIG_DIR", dir.path());
+
+        let id = ragewarden_core::HybridPqIdentity::generate();
+        config::write_private(
+            &config::identity_path().unwrap(),
+            id.to_armored_secret().expose_secret().as_bytes(),
+        )
+        .unwrap();
+
+        let prepared = prepare_recipients(&[Recipient::SoftwarePassphrase {
+            armored_pubkey: id.armored_pubkey(),
+        }])
+        .unwrap();
+        let blob_a = encrypt_prepared(b"secret-alpha", &prepared, &[]).unwrap();
+        let blob_b = encrypt_prepared(b"secret-beta", &prepared, &[]).unwrap();
+
+        let mut sw_cache: Option<Vec<Box<dyn Identity>>> = None;
+
+        let guard_a = consent::require("Reencrypt", "alpha", "test", true).unwrap();
+        let mismatch = decrypt_blob_with_cached_identities(
+            "beta",
+            &blob_b,
+            &guard_a,
+            &[],
+            &mut sw_cache,
+        );
+        assert!(mismatch.is_err());
+        assert!(
+            sw_cache.is_none(),
+            "software identities must not load on mismatched consent guard"
+        );
+
+        let pt_a = decrypt_blob_with_cached_identities(
+            "alpha",
+            &blob_a,
+            &guard_a,
+            &[],
+            &mut sw_cache,
+        )
+        .unwrap();
+        assert_eq!(pt_a.as_slice(), b"secret-alpha");
+        assert!(sw_cache.is_some());
+
+        let guard_b = consent::require("Reencrypt", "beta", "test", true).unwrap();
+        let pt_b = decrypt_blob_with_cached_identities(
+            "beta",
+            &blob_b,
+            &guard_b,
+            &[],
+            &mut sw_cache,
+        )
+        .unwrap();
+        assert_eq!(pt_b.as_slice(), b"secret-beta");
+
+        crate::tests_lock::remove_var("RAGEWARDEN_CONFIG_DIR");
+    }
 }

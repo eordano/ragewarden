@@ -35,6 +35,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        FailureReporter.flush(this)
         idleLock.touch()
         idleHandler.postDelayed(idleCheck, IDLE_CHECK_MS)
     }

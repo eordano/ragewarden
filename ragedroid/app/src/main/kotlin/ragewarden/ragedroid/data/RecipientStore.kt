@@ -30,29 +30,28 @@ data class StoredRecipient(
     val fido2CredentialId: ByteArray? = null,
     val fido2RpId: String? = null,
     val fido2Salt: ByteArray? = null,
-    val keystorePubkey: ByteArray? = null,
-    val keystoreHandle: String? = null,
     val passkeyCredentialId: ByteArray? = null,
     val passkeyRpId: String? = null,
     val passkeySalt: ByteArray? = null,
     /** The passkey's own P-256 public key, SPKI DER, published so a browser can verify its assertions. */
     val passkeyPublicKeySpki: ByteArray? = null,
+    /** Armored `age1mlkem1024x255191...` public key used by `DevicePq`, `Recovery`, and `Software`. */
     val recoveryArmoredPubkey: String? = null,
-    /**
-     * True when the Keystore key was generated with
-     * `setUserAuthenticationRequired(true)`. Null means "enrolled before this
-     * field existed" and is treated as *not* auth-bound, i.e. as a recipient
-     * that cannot enforce a physical action.
-     */
+    /** AES-256-GCM key alias in `AndroidKeyStore` sealing the 32-byte `DevicePq` seed. */
+    val keystoreAlias: String? = null,
+    /** Base64 12-byte GCM IV for the sealed `DevicePq` seed. */
+    val sealedSeedIvB64: String? = null,
+    /** Base64 48-byte AES-256-GCM ciphertext+tag of the 32-byte `DevicePq` seed. */
+    val sealedSeedCtB64: String? = null,
+    /** True when the Keystore AES-256-GCM key requires biometric/device-credential auth (`validity = 0`). */
     val keystoreAuthBound: Boolean? = null,
-    /** The auth-bound key asks for authentication on every use (API 35+), not once per 30 seconds. */
-    val keystorePerUse: Boolean = false,
+    /** True when the Keystore AES-256-GCM key is backed by StrongBox hardware. */
+    val keystoreStrongBox: Boolean = false,
     /**
      * True when this recipient's "hardware" is simulated. Mock recipients are
-     * never published to the cross-device registry
-     * (`BitwardenVaultRepository.pushRecipientRegistry`), are dropped entirely by
+     * never published to the cross-device registry, are dropped by
      * [RecipientStore.forAccount] outside a mock-enabled debug build, and render
-     * with [MockHardware.LABEL_PREFIX] wherever they are shown.
+     * with [MockHardware.LABEL_PREFIX].
      */
     val mock: Boolean = false,
 ) {
@@ -97,36 +96,28 @@ class RecipientStore(context: Context) {
     private val _flow = MutableStateFlow<List<StoredRecipient>>(emptyList())
     val flow: StateFlow<List<StoredRecipient>> = _flow.asStateFlow()
 
-    fun forAccount(accountId: String): List<StoredRecipient> =
-        loadAll(accountId)
-            .filterNot {
-                it.kind == RecipientKind.StrongBox &&
-                    (it.keystorePubkey?.size ?: 0) != EXPECTED_KEYSTORE_PUBKEY_LEN
-            }
+    private val filteredCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Boolean, List<StoredRecipient>>>()
+
+    fun forAccount(accountId: String): List<StoredRecipient> {
+        if (accountId.isBlank()) return emptyList()
+        val mockAllowed = MockHardware.enabled()
+        filteredCache[accountId]?.let { (cachedMock, list) ->
+            if (cachedMock == mockAllowed) return list
+        }
+        val filtered = loadAll(accountId)
             // A mock recipient persisted by a debug build must not become live if
             // the same profile is ever read by a release build.
-            .filterNot { it.mock && !MockHardware.enabled() }
+            .filterNot { it.mock && !mockAllowed }
+        filteredCache[accountId] = mockAllowed to filtered
+        return filtered
+    }
 
     suspend fun setActiveAccount(accountId: String?) {
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 activeAccountId = accountId
-                if (accountId != null && accountId.isNotBlank()) {
-                    pruneLegacyKeystoreEntriesLocked(accountId)
-                }
                 _flow.value = loadAll(accountId)
             }
-        }
-    }
-
-    private fun pruneLegacyKeystoreEntriesLocked(accountId: String) {
-        val current = loadAll(accountId)
-        val cleaned = current.filterNot {
-            it.kind == RecipientKind.StrongBox &&
-                (it.keystorePubkey?.size ?: 0) != EXPECTED_KEYSTORE_PUBKEY_LEN
-        }
-        if (cleaned.size != current.size) {
-            save(accountId, cleaned)
         }
     }
 
@@ -184,25 +175,32 @@ class RecipientStore(context: Context) {
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 prefs.remove(prefKey(accountId))
+                accountCache.remove(accountId)
+                filteredCache.remove(accountId)
                 if (accountId == activeAccountId) _flow.value = emptyList()
             }
         }
     }
 
     private val unreadableAccounts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val accountCache = java.util.concurrent.ConcurrentHashMap<String, List<StoredRecipient>>()
 
     fun isUnreadable(accountId: String): Boolean = accountId in unreadableAccounts
 
     private fun loadAll(accountId: String?): List<StoredRecipient> {
         if (accountId.isNullOrBlank()) return emptyList()
+        accountCache[accountId]?.let { return it }
         val raw = try {
             prefs.getString(prefKey(accountId), null)
         } catch (e: StoreUnreadableException) {
             unreadableAccounts += accountId
             return emptyList()
-        } ?: return emptyList()
+        } ?: return emptyList<StoredRecipient>().also { accountCache[accountId] = it }
         return try {
-            decodeStored(raw).also { unreadableAccounts -= accountId }
+            decodeStored(raw).also {
+                unreadableAccounts -= accountId
+                accountCache[accountId] = it
+            }
         } catch (e: Exception) {
             unreadableAccounts += accountId
             emptyList()
@@ -214,11 +212,15 @@ class RecipientStore(context: Context) {
             throw StoreUnreadableException("recipients", IllegalStateException("refusing to overwrite an unreadable recipient list"))
         }
         prefs.putString(prefKey(accountId), JSON.encodeToString(list))
+        accountCache[accountId] = list.toList()
+        filteredCache.remove(accountId)
     }
 
     fun resetUnreadable(accountId: String) {
         prefs.remove(prefKey(accountId))
         unreadableAccounts -= accountId
+        accountCache.remove(accountId)
+        filteredCache.remove(accountId)
         if (accountId == activeAccountId) _flow.value = emptyList()
     }
 
@@ -229,7 +231,6 @@ class RecipientStore(context: Context) {
 
         internal fun decodeStored(raw: String): List<StoredRecipient> =
             JSON.decodeFromString<List<StoredRecipient>>(raw).map(StoredRecipient::withRpDefaults)
-        private const val EXPECTED_KEYSTORE_PUBKEY_LEN = 33
     }
 }
 
@@ -249,7 +250,7 @@ fun StoredRecipient.toUiRecipient(): Recipient = Recipient(
 )
 
 private fun StoredRecipient.fingerprintShort(): String {
-    val bytes = pivPubkey ?: keystorePubkey ?: fido2CredentialId ?: passkeyCredentialId
+    val bytes = pivPubkey ?: fido2CredentialId ?: passkeyCredentialId
     if (bytes == null) {
         val s = recoveryArmoredPubkey
         return if (s != null && s.length >= 16) s.takeLast(12) else "--"

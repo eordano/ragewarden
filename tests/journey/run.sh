@@ -166,11 +166,7 @@ adb reverse "tcp:$port" "tcp:$port" >/dev/null
 
 results_dir="$root/ragedroid/app/build/outputs/androidTest-results/connected"
 extra_dir="$root/ragedroid/app/build/outputs/connected_android_test_additional_output"
-# Each instrumented run below reads only its own results: a file left by an
-# earlier run (an unfiltered connected suite, the other flavour) would be read
-# as this one's.
 fresh_results() { rm -rf "$results_dir" "$extra_dir"; }
-# The <testsuite> tag this run wrote for one test class.
 class_suite() {
   find "$results_dir" -maxdepth 4 -name '*.xml' -exec grep -ho '<testsuite [^>]*>' {} + 2>/dev/null |
     grep "name=\"[^\"]*\.$1\"" | head -n 1
@@ -188,6 +184,7 @@ fresh_results
   cd "$root/ragedroid" && gradle --no-daemon connectedFdroidDebugAndroidTest \
     -Pandroid.testInstrumentationRunnerArguments.class=ragewarden.ragedroid.journey.JourneyTest \
     -Pandroid.testInstrumentationRunnerArguments.journeyServer="$server" \
+    -Pandroid.testInstrumentationRunnerArguments.journeyPace="${JOURNEY_PACE:-0}" \
     -Pandroid.testInstrumentationRunnerArguments.journeyEmail="$email" \
     -Pandroid.testInstrumentationRunnerArguments.journeyPassword="$password" \
     -Pandroid.testInstrumentationRunnerArguments.journeyPhrase="$(printf '%s' "$phrase" | tr ' ' _)" \
@@ -289,6 +286,7 @@ fresh_results
   cd "$root/ragedroid" && gradle --no-daemon connectedFdroidDebugAndroidTest \
     -Pandroid.testInstrumentationRunnerArguments.class=ragewarden.ragedroid.journey.DeliveryFlowsTest \
     -Pandroid.testInstrumentationRunnerArguments.journeyServer="$server" \
+    -Pandroid.testInstrumentationRunnerArguments.journeyPace="${JOURNEY_PACE:-0}" \
     -Pandroid.testInstrumentationRunnerArguments.journeyEmail="$email" \
     -Pandroid.testInstrumentationRunnerArguments.journeyPassword="$password" \
     -Pandroid.testInstrumentationRunnerArguments.journeyPhrase="$(printf '%s' "$phrase" | tr ' ' _)" \
@@ -312,6 +310,32 @@ say "delivery flows: tests=$(flows_attr tests) failures=$(flows_attr failures) e
 [ "$(flows_attr tests)" -ge 6 ] && [ "$(flows_attr skipped)" -eq 0 ] &&
   [ "$(flows_attr failures)" -eq 0 ] && [ "$(flows_attr errors)" -eq 0 ] ||
   die "the delivery flows did not all run and pass; see $out/flows-results.xml"
+
+say "key trust: another device adds keys; the phone approves one and revokes the other"
+adb uninstall "$app_id" >/dev/null 2>&1 || true
+adb uninstall "$app_id.test" >/dev/null 2>&1 || true
+trust_ok=1
+fresh_results
+(
+  cd "$root/ragedroid" && gradle --no-daemon connectedFdroidDebugAndroidTest \
+    -Pandroid.testInstrumentationRunnerArguments.class=ragewarden.ragedroid.journey.KeyTrustJourneyTest \
+    -Pandroid.testInstrumentationRunnerArguments.journeyServer="$server" \
+    -Pandroid.testInstrumentationRunnerArguments.journeyPace="${JOURNEY_PACE:-0}" \
+    -Pandroid.testInstrumentationRunnerArguments.journeyEmail="$email" \
+    -Pandroid.testInstrumentationRunnerArguments.journeyPassword="$password"
+) >"$work/trust.log" 2>&1 || trust_ok=0
+trust_xml=$(find "$root/ragedroid/app/build/outputs/androidTest-results/connected" \
+  -name '*.xml' -exec grep -l 'KeyTrustJourneyTest' {} + 2>/dev/null | head -n 1)
+[ -n "$trust_xml" ] && cp "$trust_xml" "$out/trust-results.xml"
+if [ "$trust_ok" -eq 0 ]; then
+  tail -n 40 "$work/trust.log" >&2
+  die "the key-trust journey failed; see $work/trust.log"
+fi
+trust_suite=$(grep -ho '<testsuite [^>]*>' "$out/trust-results.xml" 2>/dev/null | head -n 1)
+say "key trust: tests=$(tag_attr "$trust_suite" tests) failures=$(tag_attr "$trust_suite" failures) skipped=$(tag_attr "$trust_suite" skipped)"
+[ "$(tag_attr "$trust_suite" tests)" = 1 ] && [ "$(tag_attr "$trust_suite" skipped)" = 0 ] &&
+  [ "$(tag_attr "$trust_suite" failures)" = 0 ] ||
+  die "the key-trust journey did not run and pass; see $out/trust-results.xml"
 
 if [ "${JOURNEY_BENCH:-0}" = 1 ]; then
   say "benchmarking the release-shaped build on the journey account (JOURNEY_BENCH=1)"
@@ -371,8 +395,6 @@ node "$here/seed-browser-registry.mjs" audit "$registry_state" \
 }
 cp "$work/registry-audit.log" "$out/registry-audit.log"
 
-# The item the phone wrote above (JourneyTest's COMPOSER_ITEM/COMPOSER_SECRET),
-# opened in the browser with the paper phrase.
 android_item=composer-fail-open-item
 android_secret=composer-fail-open-secret
 journey_kt="$root/ragedroid/app/src/androidTest/kotlin/ragewarden/ragedroid/journey/JourneyTest.kt"

@@ -21,9 +21,9 @@ use thiserror::Error;
 use crate::sync::{
     self, CIPHER_TYPE_SECURE_NOTE, Cipher, CipherFieldIn, CipherIn, CipherOut, HttpClient,
     SecureNote, Server, Session, SyncError, Vault, cipher_name, create_cipher, decrypt_string,
-    delete_cipher, encrypt_string, extract_rage_blob, update_cipher,
+    delete_cipher, encrypt_string, extract_rage_blob, update_cipher_if,
 };
-use crate::{AgeBlob, DecryptError, Identity, decrypt, parse_header_stanzas};
+use crate::{AgeBlob, DecryptError, Identity, decrypt, visit_header_stanzas_bytes};
 
 pub const MARKER_NAME: &str = "__ragewarden_history_v2__";
 
@@ -110,14 +110,14 @@ impl HistoryEntry {
 /// when the payload does not parse.
 pub fn stanza_tags(armored: &str) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
-    if let Ok(stanzas) = parse_header_stanzas(&AgeBlob::from_bytes(armored.as_bytes().to_vec())) {
-        for s in stanzas {
-            if !s.tag.ends_with("-grease") && !tags.contains(&s.tag) {
-                tags.push(s.tag);
-            }
+    let ok = visit_header_stanzas_bytes(armored.as_bytes(), |tag, _| {
+        if !tag.ends_with("-grease") && !tags.iter().any(|t| t == tag) {
+            tags.push(tag.to_string());
         }
-    }
-    tags
+        true
+    })
+    .is_ok();
+    if ok { tags } else { Vec::new() }
 }
 
 /// `entries` maps `cipher_id -> revision list`, stored oldest-first;
@@ -198,6 +198,7 @@ pub fn append_revision(doc: &mut HistoryDoc, mut entry: HistoryEntry) {
 pub struct HistoryState {
     pub doc: HistoryDoc,
     marker_id: Option<String>,
+    marker_revision: Option<String>,
     legacy_ids: Vec<String>,
 }
 
@@ -245,6 +246,7 @@ pub fn read_history(
     {
         state.doc = doc_from_cipher(session, marker)?;
         state.marker_id = marker.id.clone();
+        state.marker_revision = marker.revision_date.clone();
     }
 
     let per_item_prefix = format!("{LEGACY_MARKER_NAME}:");
@@ -306,25 +308,66 @@ fn build_history_cipher_in(session: &Session, doc: &HistoryDoc) -> Result<Cipher
     })
 }
 
-/// Appends `entry` to the history and saves it, folding in any legacy
-/// documents [`read_history`] could read. A legacy document is deleted only
-/// after the saved history has been read back with all of its entries.
-/// Callers wanting an updated `Vault` snapshot swap the returned cipher in and
-/// drop the deleted legacy ones themselves (or re-sync).
-pub async fn record_revision(
+/// Appends all `entries` to the history in a single read-modify-write and saves
+/// it, folding in any legacy documents [`read_history`] could read. A legacy
+/// document is deleted only after the saved history has been read back with all
+/// of its entries.
+///
+/// Returns `Ok(None)` immediately without any network call when `entries` is
+/// empty. Otherwise returns `Ok(Some(saved))` with the updated history cipher.
+pub async fn record_revisions_batch(
     client: &dyn HttpClient,
     server: &Server,
     session: &Session,
     vault: &Vault,
     legacy_identities: Option<&[Box<dyn Identity>]>,
-    entry: HistoryEntry,
-) -> Result<CipherOut, HistoryError> {
-    let mut state = read_history(session, vault, legacy_identities)?;
-    append_revision(&mut state.doc, entry);
-    let cipher_in = build_history_cipher_in(session, &state.doc)?;
-    let saved = match &state.marker_id {
-        Some(id) => update_cipher(client, server, session, id, &cipher_in).await?,
-        None => create_cipher(client, server, session, &cipher_in).await?,
+    mut entries: Vec<HistoryEntry>,
+) -> Result<Option<CipherOut>, HistoryError> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+
+    // Populate stanza tags once up front so conflict retries don't rescan headers.
+    for entry in &mut entries {
+        if entry.stanza_tags.is_empty() {
+            entry.stanza_tags = stanza_tags(&entry.prior_payload_armored);
+        }
+    }
+
+    // The history is one document every device rewrites. The write names the
+    // revision it read; when another device wrote in between, the server
+    // refuses it and the batch append is redone on a fresh copy, so neither
+    // device's entries are lost.
+    let mut fresh: Option<Vault> = None;
+    let mut attempt = 0;
+    let (state, saved) = loop {
+        let mut state = read_history(session, fresh.as_ref().unwrap_or(vault), legacy_identities)?;
+        for entry in &entries {
+            append_revision(&mut state.doc, entry.clone());
+        }
+        let cipher_in = build_history_cipher_in(session, &state.doc)?;
+        let res = match &state.marker_id {
+            Some(id) => {
+                update_cipher_if(
+                    client,
+                    server,
+                    session,
+                    id,
+                    &cipher_in,
+                    state.marker_revision.as_deref(),
+                )
+                .await
+            }
+            None => create_cipher(client, server, session, &cipher_in).await,
+        };
+        match res {
+            Ok(saved) => break (state, saved),
+            Err(e) if sync::is_conflict(&e) && attempt < 3 => {
+                attempt += 1;
+                fresh = Some(sync::fetch_vault(client, server, session).await?);
+            }
+            Err(e) => return Err(e.into()),
+        }
     };
     if !state.legacy_ids.is_empty() {
         let stored = doc_from_cipher(session, &saved)?;
@@ -341,7 +384,25 @@ pub async fn record_revision(
             delete_cipher(client, server, session, id).await?;
         }
     }
-    Ok(saved)
+    Ok(Some(saved))
+}
+
+/// Appends `entry` to the history and saves it, folding in any legacy
+/// documents [`read_history`] could read. A legacy document is deleted only
+/// after the saved history has been read back with all of its entries.
+/// Callers wanting an updated `Vault` snapshot swap the returned cipher in and
+/// drop the deleted legacy ones themselves (or re-sync).
+pub async fn record_revision(
+    client: &dyn HttpClient,
+    server: &Server,
+    session: &Session,
+    vault: &Vault,
+    legacy_identities: Option<&[Box<dyn Identity>]>,
+    entry: HistoryEntry,
+) -> Result<CipherOut, HistoryError> {
+    record_revisions_batch(client, server, session, vault, legacy_identities, vec![entry])
+        .await
+        .map(|opt| opt.expect("single-entry batch always writes"))
 }
 
 pub use sync::RAGE_FIELD_NAME;
@@ -352,14 +413,10 @@ mod tests {
 
     use std::sync::Mutex;
 
-    use age::secrecy::ExposeSecret;
-    use age::x25519;
     use async_trait::async_trait;
 
     use crate::sync::{HttpBody, HttpError, HttpResponse, build_meta_cipher, build_rage_cipher};
-    use crate::{
-        ArmoredAgeRecipient, ArmoredAgeSecret, Recipient, encrypt, software_passphrase_identity,
-    };
+    use crate::{HybridPqIdentity, Recipient, encrypt, software_passphrase_identity};
 
     fn fake_session() -> Session {
         Session {
@@ -375,9 +432,9 @@ mod tests {
     }
 
     fn identity_pair() -> (Vec<Recipient>, Vec<Box<dyn Identity>>) {
-        let id = x25519::Identity::generate();
-        let pubkey = ArmoredAgeRecipient::from_trusted(id.to_public().to_string());
-        let secret = ArmoredAgeSecret::from_trusted(id.to_string().expose_secret().to_string());
+        let id = HybridPqIdentity::generate();
+        let pubkey = id.armored_pubkey();
+        let secret = id.to_armored_secret();
         let sw = software_passphrase_identity(&secret).expect("sw identity");
         (
             vec![Recipient::SoftwarePassphrase {
@@ -493,18 +550,17 @@ mod tests {
     fn a_revision_records_the_stanza_types_of_its_payload() {
         let (recipients, _) = identity_pair();
         let e = HistoryEntry::revision("A", sealed(&recipients, "old"), vec!["laptop".into()], 1);
-        assert_eq!(e.stanza_tags, vec!["X25519".to_string()]);
+        assert_eq!(e.stanza_tags, vec!["mlkem1024x25519-sha512".to_string()]);
     }
 
     #[test]
-    fn a_revision_lists_the_recipient_bound_piv_and_keystore_tags() {
+    fn a_revision_lists_the_recipient_bound_piv_tag() {
         let blob = crate::encrypt(
             b"x",
             &[crate::Recipient::YubiKeyPiv {
                 public_key: [9u8; 32],
                 serial: 1,
                 slot: 0x9a,
-                stanza_version: 2,
             }],
         )
         .unwrap();
@@ -697,5 +753,71 @@ mod tests {
             serde_json::from_str(r#"{"recordedAt":1,"cipherId":"A","priorPayloadArmored":"p"}"#)
                 .unwrap();
         assert!(!old.deleted && old.stanza_tags.is_empty());
+    }
+
+    #[test]
+    fn record_revisions_batch_appends_20_entries_in_a_single_http_write() {
+        let s = fake_session();
+        let mock = MockServer::default();
+
+        let empty = block_on(record_revisions_batch(
+            &mock,
+            &server(),
+            &s,
+            &Vault::default(),
+            None,
+            Vec::new(),
+        ))
+        .unwrap();
+        assert!(empty.is_none());
+        assert!(mock.writes.lock().unwrap().is_empty());
+
+        let mut entries = Vec::with_capacity(20);
+        for i in 0..15i64 {
+            entries.push(HistoryEntry::revision(
+                "item-a",
+                format!("payload-a-{i}"),
+                vec!["laptop".into()],
+                100 + i,
+            ));
+        }
+        for i in 0..5i64 {
+            entries.push(HistoryEntry::revision(
+                "item-b",
+                format!("payload-b-{i}"),
+                vec!["phone".into()],
+                200 + i,
+            ));
+        }
+
+        let saved = block_on(record_revisions_batch(
+            &mock,
+            &server(),
+            &s,
+            &Vault::default(),
+            None,
+            entries,
+        ))
+        .unwrap()
+        .expect("non-empty batch writes history cipher");
+
+        assert_eq!(
+            mock.writes.lock().unwrap().len(),
+            1,
+            "all 20 entries must be persisted in a single HTTP write"
+        );
+
+        let vault = Vault {
+            ciphers: vec![saved],
+            ..Vault::default()
+        };
+        let hist_a = load_history(&s, &vault, "item-a").unwrap();
+        let hist_b = load_history(&s, &vault, "item-b").unwrap();
+        assert_eq!(hist_a.len(), MAX_ENTRIES_PER_CIPHER);
+        assert_eq!(hist_a[0].recorded_at, 114);
+        assert_eq!(hist_a[MAX_ENTRIES_PER_CIPHER - 1].recorded_at, 105);
+        assert_eq!(hist_b.len(), 5);
+        assert_eq!(hist_b[0].recorded_at, 204);
+        assert_eq!(hist_b[4].recorded_at, 200);
     }
 }

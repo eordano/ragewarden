@@ -1,15 +1,6 @@
-import { test, expect, fillOnboarding, waitForBootstrap } from './fixtures';
+import { test, expect, attachAuthenticator, fillOnboarding, waitForBootstrap } from './fixtures';
 import type { Page } from '@playwright/test';
 
-/*
- * The browser half of tests/journey/run.sh. rageterm registered the account and
- * enrolled a 24-word paper recipient; the phone signed in, enrolled nothing,
- * and wrote an item wrapped to that set. This browser enrols nothing either, so
- * the phrase is the only key it holds: it must refuse the decoy phrase and open
- * both the phone's item and rageterm's with the real one. run.sh passes the
- * account through JOURNEY_* and the server through VAULTWARDEN_URL, and fails
- * the journey if this test was skipped.
- */
 const env = (name: string) => process.env[name] ?? '';
 const journey = {
   email: env('JOURNEY_EMAIL'),
@@ -24,10 +15,11 @@ const journey = {
 
 test.skip(!journey.phrase, 'needs the account tests/journey/run.sh seeds (JOURNEY_*)');
 
-async function openWithPhrase(page: Page, name: string, phrase: string) {
-  await page.locator('select').selectOption({ label: name });
-  await page.locator('textarea').fill(phrase);
-  await page.getByRole('button', { name: 'Open the item' }).click();
+async function reveal(page: Page, name: string, value: string) {
+  await page.locator('.vrow-name', { hasText: name }).click();
+  await page.getByRole('button', { name: 'Reveal', exact: true }).click();
+  await expect(page.locator('.secret-value:not(.totp-code)')).toHaveText(value, { timeout: 30_000 });
+  await page.getByTitle('Back').click();
 }
 
 test('the browser opens an item protected on Android with the paper phrase', async ({ context, popupUrl, vaultwardenUrl }) => {
@@ -35,43 +27,43 @@ test('the browser opens an item protected on Android with the paper phrase', asy
   for (const [k, v] of Object.entries(journey)) expect(v, `JOURNEY_* is missing ${k}`).not.toBe('');
 
   const page = await context.newPage();
+  await attachAuthenticator(page);
   await page.goto(popupUrl);
   await fillOnboarding(page, {
     server: vaultwardenUrl, email: journey.email, password: journey.password, mode: 'login',
+    dismissProtectionWizard: false,
   });
+  await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Enroll passkey', { timeout: 30_000 });
+  await expect(page.locator('.ragewarden-onb-card')).toContainText('Create a passkey here, then pair or import.');
+  await page.click('.ragewarden-onb-primary');
+  await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Pair this browser', { timeout: 30_000 });
+  await page.getByRole('button', { name: 'Import phrase' }).click();
+  await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Import recovery phrase', { timeout: 30_000 });
+  await page.locator('.ragewarden-onb-card textarea').fill(journey.decoy);
+  await page.click('.ragewarden-onb-primary');
+  await expect(page.locator('.ragewarden-onb-error'), 'a valid phrase that is not a recipient is refused')
+    .toContainText("not one of this account's recovery keys", { timeout: 60_000 });
+  await page.locator('.ragewarden-onb-card textarea').fill(journey.phrase);
+  await page.click('.ragewarden-onb-primary');
+  await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Phrase imported', { timeout: 60_000 });
+  await page.click('.ragewarden-onb-primary');
   await waitForBootstrap(page);
   await expect(page.locator('#vault-list')).toBeVisible({ timeout: 30_000 });
   await expect(page.locator('.vrow', { hasText: journey.androidItem })).toBeVisible();
 
   type Bridge = { RagewardenVault: {
     items(): { id: string; name: string }[];
-    stanzaSummary(id: string): Promise<{ prfCredentialIdsB64: string[]; x25519: number }>;
+    stanzaSummary(id: string): Promise<{ prfCredentialIdsB64: string[]; mlkem1024x25519: number }>;
   } };
   const summary = await page.evaluate(async (name) => {
     const v = (window as unknown as Bridge).RagewardenVault;
     const it = v.items().find(i => i.name === name)!;
     return v.stanzaSummary(it.id);
   }, journey.androidItem);
-  expect(summary.prfCredentialIdsB64, 'the phone enrolled nothing, so no passkey stanza').toHaveLength(0);
-  // The phone wraps to the registry's recipients. rageterm's identity.age is not one
-  // (enroll-software-identity keeps it local; rageterm adds it to its own writes only),
-  // so the phone's item carries the paper stanza the rest of this test opens it with.
-  expect(summary.x25519, 'the paper recipient, from the registry').toBeGreaterThanOrEqual(1);
+  expect(summary.prfCredentialIdsB64, 're-encrypted without a passkey stanza').toHaveLength(0);
+  expect(summary.mlkem1024x25519, 'the paper recipient and this browser\'s software key').toBeGreaterThanOrEqual(2);
 
-  await page.getByTitle('Settings').click();
-  await page.getByText('Paper recovery', { exact: true }).click();
-  await page.getByRole('button', { name: 'Open an item with a phrase' }).click();
-
-  await openWithPhrase(page, journey.androidItem, journey.decoy);
-  await expect(page.getByText('Recovery failed'), 'a valid phrase that is not a recipient is refused')
-    .toBeVisible({ timeout: 30_000 });
-  await expect(page.locator('.secret-value')).toHaveCount(0);
-
-  await openWithPhrase(page, journey.androidItem, journey.phrase);
-  await expect(page.locator('.secret-value')).toHaveText(journey.androidSecret, { timeout: 30_000 });
-  await page.getByRole('button', { name: 'Hide' }).click();
-
-  await openWithPhrase(page, journey.item, journey.phrase);
-  await expect(page.locator('.secret-value')).toHaveText(journey.secret, { timeout: 30_000 });
+  await reveal(page, journey.androidItem, journey.androidSecret);
+  await reveal(page, journey.item, journey.secret);
   await page.close();
 });

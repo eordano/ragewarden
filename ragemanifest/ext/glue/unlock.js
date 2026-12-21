@@ -2,7 +2,7 @@ import * as wasmGlue from './crypto.js';
 import { attestationEntriesFromRegistry } from './inventory.js';
 import { unwrapWithPrf } from './passkey.js';
 import { b64ToBytes, bytesToB64 } from './b64.js';
-import { loadAllPasskeyRecipients, loadSoftwareIdentity } from './passkey-store.js';
+import { loadHardwareCredentials } from './passkey-store.js';
 import { bumpCounter } from './tap-counters.js';
 import {
     NativeTapRefusedError,
@@ -27,18 +27,6 @@ const NO_BROWSER_IDENTITY_MESSAGE =
     + 'profile. Enrol a passkey, use another enrolled device, or recover with your '
     + 'paper phrase. There is no software fallback.';
 
-/**
- * The words a decrypt failure reaches the user in.
- *
- * The wasm now rejects with Error objects carrying a stable `code`, and the
- * message next to the code is an internal (`rage decrypt: no supplied identity
- * matched any stanza in the header`, `decrypt: no login.password`). Branching
- * is on the code, never the message; the two legacy message patterns are kept
- * only for a stale wasm bundle that predates the codes. Errors this module
- * mints itself (NoHardwareError, NativeTapRefusedError, a user's decline)
- * already say the right thing and pass through untouched, as does anything
- * unrecognised -- an unknown failure must not be dressed up as a known one.
- */
 function recipientPhrase(cipher) {
     const n = (cipher && typeof cipher.recipient_count === 'number')
         ? cipher.recipient_count : 0;
@@ -85,15 +73,6 @@ export function friendlyDecryptError(err, cipher) {
     return friendly;
 }
 
-/*
- * Identity for a receipt that has crossed the wasm boundary.
- *
- * Reference equality is what normally holds -- wasm hands back the same JsValue
- * it was given -- but it is not something this side should depend on, and the
- * consequence of it not holding must not be a refused unlock on a real tap.
- * These four fields are what the ceremony produced; nothing else in the receipt
- * is minted per-tap.
- */
 function sameReceipt(a, b) {
     return !!a && !!b
         && a.backend === b.backend
@@ -102,26 +81,6 @@ function sameReceipt(a, b) {
         && a.slot === b.slot;
 }
 
-/*
- * Route a blob this browser cannot open through `rageterm --native-host`.
- *
- * Reached only when the browser-local identities are absent or have already
- * failed, because every attempt here demands a physical touch on the
- * workstation: asking speculatively would raise a desktop prompt for an item
- * the browser could have opened by itself.
- *
- * Failure semantics are the whole design:
- *   - no host, no reply, or "I cannot open this" -> NativeHostUnavailableError,
- *     which this function converts back into the error the browser-local path
- *     produced. A profile without rageterm therefore behaves exactly as it did
- *     before this bridge had an importer; nothing degrades, nothing new is
- *     claimed.
- *   - a host that answers without a verified touch, or with a malformed `tap`
- *     block -> NativeTapRefusedError, which propagates. No fallback, no
- *     plaintext. This is the case that matters: an operator running the host
- *     with RAGEWARDEN_NATIVE_HOST_ALLOW_SOFTWARE=1 gets a refusal, not a
- *     silent software unwrap wearing a hardware receipt.
- */
 async function decryptThroughNativeHost({
     mod, session, cipher, fieldName, receipts, action, destination, origin, cipherId, fallbackError,
 }) {
@@ -211,9 +170,7 @@ async function decryptThroughNativeHost({
 }
 
 export async function hardwareInventory() {
-    const recipients = await loadAllPasskeyRecipients();
-    const software = await loadSoftwareIdentity();
-    return { recipients, software };
+    return loadHardwareCredentials();
 }
 
 function normB64(b64) {
@@ -229,16 +186,6 @@ function stanzaSummary(mod, session, cipher, fieldName) {
     return mod.wasm_rage_stanza_summary(session, cipher, fieldName);
 }
 
-/*
- * Exactly one ceremony per unlock. The blob is inspected first (header only,
- * nothing unwrapped) and the single tap that can open it is chosen:
- *
- *   - a webauthn-prf stanza for a passkey enrolled in this profile: one PRF
- *     tap, evaluated for that stanza;
- *   - otherwise an X25519 stanza and this profile's passkey-wrapped software
- *     identity: one PRF tap that unwraps the identity;
- *   - otherwise PIV (piv-x25519-v2, piv-p256) / fido2-hmac stanzas: the rageterm native host.
- */
 async function unwrapSoftwareIdentity(software, ctx) {
     const tap = await performPrfTap({
         pairs: [{ credentialId: software.wrap_credential_id_b64, salt: software.wrap_salt_b64 }],
@@ -273,7 +220,7 @@ export async function unlockCipherField(opts) {
     const mod = await wasmGlue.init();
     const { recipients, software } = await hardwareInventory();
     const receipts = [];
-    const summary = stanzaSummary(mod, session, cipher, fieldName);
+    const summary = opts.stanzaSummary || stanzaSummary(mod, session, cipher, fieldName);
 
     let bytes;
     if (summary.rage) {
@@ -284,9 +231,6 @@ export async function unlockCipherField(opts) {
         const armoredSecrets = [];
         let prfCallback = null;
 
-        // A phone passkey (prf-relay.js) is asked only when nothing in this
-        // browser opens the item: the software identity is tried first, in
-        // the same decrypt.
         const phone = !direct && prfIds.length > 0 && typeof opts.relayCredentials === 'function'
             ? (await opts.relayCredentials()).filter(c => prfIds.includes(normB64(c.credentialIdB64)))
             : [];
@@ -300,7 +244,7 @@ export async function unlockCipherField(opts) {
                 return { credentialId: tap.credentialId, prfOutput: tap.prfOutput };
             };
         } else {
-            if (software && summary.x25519 > 0) {
+            if (software && ((summary.mlkem1024x25519 || 0) > 0 || summary.x25519 > 0)) {
                 const opened = await unwrapSoftwareIdentity(software, ctx);
                 receipts.push(opened.receipt);
                 armoredSecrets.push(opened.secret);
@@ -371,16 +315,25 @@ export async function unlockCipherField(opts) {
     }
     for (const r of receipts) assertReceiptIsRealTap(r);
 
+    if (opts.asBytes) return { bytes, receipts };
     const value = new TextDecoder().decode(bytes);
     if (bytes && bytes.fill) bytes.fill(0);
     return { value, receipts };
 }
 
-/*
- * One ceremony for many items: unwrap this profile's software identity once
- * and open every item wrapped to it with that secret. The secret lives only
- * inside the returned handle and is wiped by close().
- */
+export async function withSoftwareSecret({ action, destination, origin }, use) {
+    const { software } = await hardwareInventory();
+    if (!software) throw new NoHardwareError(NO_BROWSER_IDENTITY_MESSAGE);
+    const opened = await unwrapSoftwareIdentity(software, { action, destination, origin, cipherId: '' });
+    assertReceiptIsRealTap(opened.receipt);
+    let secret = opened.secret;
+    try {
+        return await use(secret);
+    } finally {
+        secret = '';
+    }
+}
+
 export async function openBatch({ action, destination, origin }) {
     const { software } = await hardwareInventory();
     if (!software) {

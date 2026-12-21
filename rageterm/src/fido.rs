@@ -622,7 +622,7 @@ mod tests {
 
         let enrolled = mock_enroll("ragewarden").expect("mock enroll");
         assert!(enrolled.mock);
-        let mut file_key = [0u8; 16];
+        let mut file_key = [0u8; 32];
         for (i, b) in file_key.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(11);
         }

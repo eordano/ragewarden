@@ -6,10 +6,9 @@ use chrono::{DateTime, Utc};
 use ragewarden_core::Recipient;
 use ragewarden_core::policy;
 use ragewarden_core::registry::WireEntry;
-use ragewarden_core::sync::{
-    self, Cipher, Session, Vault, create_cipher, decrypt_string, encrypt_string, fetch_vault,
-    update_cipher,
-};
+use ragewarden_core::registry::WireDocument;
+use ragewarden_core::sync::{self, Cipher, Session, Vault, fetch_vault};
+use ragewarden_core::trust::{self, PendingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -35,6 +34,12 @@ pub enum RecipientListError {
 
     #[error("http: {0}")]
     Http(String),
+
+    #[error(
+        "`{0}` was revoked from this account (`rageterm recipients remove` or another \
+         device); it is not published again and this machine forgot it"
+    )]
+    Revoked(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,8 +129,23 @@ pub async fn save(list: &RecipientList) -> Result<(), RecipientListError> {
             .and_then(|v| find_recipient_cipher(&open.session, v));
 
         let cipher_in = build_recipients_cipher(&open.session, &serialized)?;
-        let saved =
-            sync::save_cipher(&client, &open.server, &open.session, existing, &cipher_in).await?;
+        // Named revision: a list another terminal changed since this one read
+        // it is refused (SyncError::Conflict) instead of overwritten.
+        let saved = match existing {
+            Some(c) => {
+                let id = c.id.clone().unwrap_or_default();
+                sync::update_cipher_if(
+                    &client,
+                    &open.server,
+                    &open.session,
+                    &id,
+                    &cipher_in,
+                    c.revision_date.as_deref(),
+                )
+                .await?
+            }
+            None => sync::create_cipher(&client, &open.server, &open.session, &cipher_in).await?,
+        };
 
         let mut vault = cached.unwrap_or_default();
         vault.upsert_cipher(saved);
@@ -175,10 +195,13 @@ async fn open_with_fresh_vault()
     Ok(Some((open, client, vault)))
 }
 
-/// Replace any prior copy of `saved` in the cache and add it back, so the local
-/// vault reflects the cipher we just wrote server-side.
-fn persist_saved_cipher(mut vault: Vault, saved: Cipher) -> Result<(), RecipientListError> {
-    vault.upsert_cipher(saved);
+/// Re-reads the vault after a registry write so the cache holds what the
+/// server now has.
+async fn refresh_cache(
+    client: &ReqwestClient,
+    open: &crate::session::OpenSession,
+) -> Result<(), RecipientListError> {
+    let vault = fetch_vault(client, &open.server, &open.session).await?;
     vault_cache::save(&vault)?;
     Ok(())
 }
@@ -224,7 +247,6 @@ fn local_attestation_keys() -> Result<Vec<(String, String)>, RecipientListError>
 /// rewritten by a client that dropped the field. Entries keep every other
 /// field. Returns how many changed.
 pub async fn publish_missing_attestation_keys() -> Result<usize, RecipientListError> {
-    use ragewarden_core::registry::{self, MARKER_NAME};
     let wanted = local_attestation_keys()?;
     if wanted.is_empty() {
         return Ok(0);
@@ -232,94 +254,111 @@ pub async fn publish_missing_attestation_keys() -> Result<usize, RecipientListEr
     let Some((open, client, vault)) = open_with_fresh_vault().await? else {
         return Ok(0);
     };
-    let Some(mut doc) = registry::extract_document(&open.session, &vault)? else {
-        return Ok(0);
-    };
     let mut changed = 0;
-    for e in doc.entries.iter_mut() {
-        if let Some((_, key)) = wanted.iter().find(|(id, _)| *id == e.id) {
-            if e.attestation_public_key.as_deref() != Some(key.as_str()) {
-                e.attestation_public_key = Some(key.clone());
-                changed += 1;
-            }
-        }
-    }
-    if changed == 0 {
-        return Ok(0);
-    }
-    let Some(id) = registry::marker_cipher_id(&open.session, &vault).map(str::to_owned) else {
-        return Ok(0);
-    };
-    let payload = serde_json::to_string(&doc)?;
-    let cipher_in = sync::build_meta_cipher(&open.session, MARKER_NAME, &payload)?;
-    let saved = update_cipher(&client, &open.server, &open.session, &id, &cipher_in).await?;
-    persist_saved_cipher(vault, saved)?;
-    Ok(changed)
-}
-
-pub async fn publish_wire_entry_to_registry(
-    entry: ragewarden_core::registry::WireEntry,
-) -> Result<(), RecipientListError> {
-    use ragewarden_core::registry::{self, MARKER_NAME};
-
-    let Some((open, client, vault)) = open_with_fresh_vault().await? else {
-        return Ok(());
-    };
-
-    let mut doc = registry::extract_document(&open.session, &vault)?.unwrap_or_default();
-
-    if doc.entries.iter().any(|e| e == &entry) {
-        return Ok(());
-    }
-
-    doc.entries.retain(|e| e.id != entry.id);
-    doc.entries.push(entry);
-
-    let payload = serde_json::to_string(&doc)?;
-    let cipher_in = sync::build_meta_cipher(&open.session, MARKER_NAME, &payload)?;
-    let existing_id = registry::marker_cipher_id(&open.session, &vault).map(str::to_owned);
-
-    let saved = if let Some(id) = existing_id {
-        update_cipher(&client, &open.server, &open.session, &id, &cipher_in).await?
-    } else {
-        create_cipher(&client, &open.server, &open.session, &cipher_in).await?
-    };
-
-    persist_saved_cipher(vault, saved)
-}
-
-pub async fn unpublish_from_registry(entry_id: &str) -> Result<(), RecipientListError> {
-    use ragewarden_core::registry::{self, MARKER_NAME};
-
-    let Some((open, client, vault)) = open_with_fresh_vault().await? else {
-        return Ok(());
-    };
-
-    let Some(mut doc) = registry::extract_document(&open.session, &vault)? else {
-        return Ok(());
-    };
-    let before = doc.entries.len();
-    doc.entries.retain(|e| e.id != entry_id);
-    if doc.entries.len() == before {
-        return Ok(());
-    }
-
-    let payload = serde_json::to_string(&doc)?;
-    let cipher_in = sync::build_meta_cipher(&open.session, MARKER_NAME, &payload)?;
-    let Some(existing_id) = registry::marker_cipher_id(&open.session, &vault).map(str::to_owned)
-    else {
-        return Ok(());
-    };
-    let saved = update_cipher(
+    ragewarden_core::registry::update_document(
         &client,
         &open.server,
         &open.session,
-        &existing_id,
-        &cipher_in,
+        Some(vault),
+        |doc| {
+            changed = 0;
+            for e in doc.entries.iter_mut() {
+                if let Some((_, key)) = wanted.iter().find(|(id, _)| *id == e.id) {
+                    if e.attestation_public_key.as_deref() != Some(key.as_str()) {
+                        e.attestation_public_key = Some(key.clone());
+                        changed += 1;
+                    }
+                }
+            }
+            changed > 0
+        },
     )
     .await?;
+    if changed > 0 {
+        refresh_cache(&client, &open).await?;
+    }
+    Ok(changed)
+}
 
-    persist_saved_cipher(vault, saved)
+/// Publishes one of this machine's keys (upsert by id) through the shared
+/// revision-checked read-modify-write, and trusts it here. A key the account
+/// revoked is not published again: it is dropped from the account-wide
+/// recipient list and reported as [`RecipientListError::Revoked`].
+pub async fn publish_wire_entry_to_registry(entry: WireEntry) -> Result<(), RecipientListError> {
+    let Some((open, client, vault)) = open_with_fresh_vault().await? else {
+        return Ok(());
+    };
+    let mut refused = Vec::new();
+    let mut changed = false;
+    ragewarden_core::registry::update_document(
+        &client,
+        &open.server,
+        &open.session,
+        Some(vault),
+        |doc| {
+            let (c, r) = doc.publish(std::slice::from_ref(&entry));
+            changed = c;
+            refused = r;
+            c
+        },
+    )
+    .await?;
+    let account = crate::trust_store::account_key(&open.server, &open.session);
+    if !refused.is_empty() {
+        crate::trust_store::distrust(&account, &entry.fingerprint())?;
+        forget_from_list(&entry.id).await?;
+        return Err(RecipientListError::Revoked(entry.display_name.clone()));
+    }
+    crate::trust_store::trust(&account, &entry.fingerprint())?;
+    if changed {
+        refresh_cache(&client, &open).await?;
+    }
+    Ok(())
+}
+
+/// Removes `entry_id` from the registry and records its revocation, so no
+/// client -- the device holding the key included -- publishes or wraps to it
+/// again. Also forgets it here and in the account-wide recipient list.
+pub async fn unpublish_from_registry(entry_id: &str) -> Result<(), RecipientListError> {
+    let Some((open, client, vault)) = open_with_fresh_vault().await? else {
+        return Ok(());
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut revoked_fp: Option<String> = None;
+    ragewarden_core::registry::update_document(
+        &client,
+        &open.server,
+        &open.session,
+        Some(vault),
+        |doc| {
+            revoked_fp = doc
+                .entries
+                .iter()
+                .find(|e| e.id == entry_id)
+                .map(|e| e.fingerprint());
+            doc.revoke(entry_id, now)
+        },
+    )
+    .await?;
+    if let Some(fp) = revoked_fp {
+        let account = crate::trust_store::account_key(&open.server, &open.session);
+        crate::trust_store::distrust(&account, &fp)?;
+        refresh_cache(&client, &open).await?;
+    }
+    Ok(())
+}
+
+/// Drops every account-wide recipient-list entry that is, or publishes as,
+/// registry id `wire_id`.
+async fn forget_from_list(wire_id: &str) -> Result<(), RecipientListError> {
+    let mut list = load().await?;
+    let before = list.entries.len();
+    list.entries
+        .retain(|k, e| k != wire_id && local_entry_as_wire(e).id != wire_id);
+    if list.entries.len() != before {
+        save(&list).await?;
+    }
+    Ok(())
 }
 
 pub async fn publish_local_identity_to_registry() -> Result<(), RecipientListError> {
@@ -343,13 +382,10 @@ fn wire_entry(id: String, kind: &str, display_name: &str) -> WireEntry {
         piv_pubkey: None,
         piv_serial: None,
         piv_slot: None,
-        keystore_pubkey: None,
-        keystore_handle: None,
         fido2_credential_id: None,
         fido2_rp_id: None,
         fido2_salt: None,
         recovery_armored_pubkey: None,
-        stanza_version: None,
         attestation_public_key: None,
     }
 }
@@ -503,14 +539,12 @@ pub fn local_entry_as_wire(entry: &RecipientEntry) -> WireEntry {
             public_key,
             serial,
             slot,
-            stanza_version,
         } => {
             wire.id = stable_piv_recipient_id(*serial, *slot);
             wire.kind = kinds::YUBIKEY.into();
             wire.piv_pubkey = Some(hex::encode(public_key));
             wire.piv_serial = Some(*serial as i32);
             wire.piv_slot = Some(*slot as i32);
-            wire.stanza_version = (*stanza_version != 1).then_some(*stanza_version);
         }
         Recipient::YubiKeyPivP256 {
             public_key,
@@ -553,22 +587,6 @@ pub fn local_entry_as_wire(entry: &RecipientEntry) -> WireEntry {
             wire.kind = kinds::SOFTWARE.into();
             wire.recovery_armored_pubkey = Some(armored_pubkey.as_str().to_string());
         }
-        Recipient::AndroidKeystore {
-            public_key,
-            key_handle,
-            stanza_version,
-        } => {
-            wire.kind = kinds::STRONG_BOX.into();
-            wire.keystore_pubkey = Some(hex::encode(public_key));
-            wire.keystore_handle = Some(key_handle.clone());
-            wire.stanza_version = (*stanza_version != 1).then_some(*stanza_version);
-        }
-        Recipient::X25519 { public_key } => {
-            wire.id = stable_software_recipient_id(&hex::encode(public_key));
-            wire.kind = kinds::SOFTWARE.into();
-            wire.recovery_armored_pubkey =
-                Some(ragewarden_core::bech32::encode_age_x25519(public_key));
-        }
     }
 
     wire
@@ -604,6 +622,43 @@ pub struct EncryptPlan {
     pub selection: policy::Selection,
 
     pub skips: Vec<SkipNote>,
+
+    /// Keys on the account this machine has not approved; never wrapped to.
+    pub pending: Vec<PendingKey>,
+
+    /// Every key considered (registry and account-wide list, this machine's
+    /// own winning) with the registry's revocations: what a re-wrap's lost
+    /// recipients are named and excused against.
+    pub doc: WireDocument,
+
+    /// [`crate::trust_store::account_key`], when logged in.
+    pub account: Option<String>,
+}
+
+/// The coverage holes and the keys waiting for approval. Call once per
+/// command, like [`warn_about_skips`].
+pub fn warn_about_plan(plan: &EncryptPlan) {
+    warn_about_skips(&plan.skips);
+    warn_about_pending(&plan.pending);
+}
+
+pub fn warn_about_pending(pending: &[PendingKey]) {
+    if pending.is_empty() {
+        return;
+    }
+    eprintln!(
+        "rageterm: {} key(s) were added to this account since this machine last approved its \
+         key list; they are not encrypted to. Review: rageterm recipients pending",
+        pending.len()
+    );
+}
+
+/// Names the recipients `lost` (descriptors from [`trust::lost_recipients`]).
+pub fn describe_lost(lost: &[String], doc: &WireDocument) -> String {
+    lost.iter()
+        .map(|d| trust::describe_lost(d, doc))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn skip_reason_str(reason: policy::SkipReason) -> &'static str {
@@ -735,13 +790,30 @@ fn describe_skips(
 }
 
 /// Runs the one canonical policy (`ragewarden_core::policy`) that ragedroid and
-/// ragemanifest also run. rageterm gets to it by linking core directly; the
-/// other two reach the same function through JNI and wasm respectively.
+/// ragemanifest also run, over the keys this machine trusts
+/// (`ragewarden_core::trust`). Reads the registry fresh from the server: a
+/// write never wraps to a copy older than the server's.
 ///
-/// Returns the skips as well, so callers can warn about the recipients this
-/// machine could not cover.
+/// Returns the skips and pending keys as well, so callers can warn.
 pub async fn load_encrypt_plan() -> Result<EncryptPlan, RecipientListError> {
-    let plan = select_plan().await?;
+    validate_encrypt_plan(select_plan(true).await?)
+}
+
+/// Like [`load_encrypt_plan`], reusing a freshly fetched `vault` instead of
+/// issuing a second `/api/sync` round trip.
+pub fn load_encrypt_plan_from_vault(
+    open: &crate::session::OpenSession,
+    vault: &Vault,
+) -> Result<EncryptPlan, RecipientListError> {
+    let local = extract_from_vault(&open.session, vault)?.unwrap_or_default();
+    let doc = ragewarden_core::registry::extract_document(&open.session, vault)?
+        .unwrap_or_default();
+    let account = crate::trust_store::account_key(&open.server, &open.session);
+    let plan = select_plan_from_inputs(local, doc, Some(account))?;
+    validate_encrypt_plan(plan)
+}
+
+fn validate_encrypt_plan(plan: EncryptPlan) -> Result<EncryptPlan, RecipientListError> {
     if plan.selection.recipients.is_empty() {
         return Err(RecipientListError::Io(io::Error::new(
             io::ErrorKind::NotFound,
@@ -759,17 +831,121 @@ pub async fn load_encrypt_plan() -> Result<EncryptPlan, RecipientListError> {
     Ok(plan)
 }
 
-/// The recipients a write from this machine goes to by the shared policy,
-/// from its own state: the local recipient list, the registry in the synced
-/// vault, `identity.age`, paper recovery and the FIDO2 credentials it holds.
-/// [`load_encrypt_plan`] adds the guards that refuse an unusable plan.
-pub async fn select_plan() -> Result<EncryptPlan, RecipientListError> {
-    let local = load().await?;
+/// This machine's own keys as registry entries, from per-device state only --
+/// `identities.json` and `identity.age`. Never from the account-wide
+/// recipient list: that is a vault item anyone with the master password can
+/// edit, so it is reviewed like the registry.
+pub fn own_entries() -> Result<Vec<WireEntry>, RecipientListError> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64URL};
 
-    let registry_entries: Vec<WireEntry> = if let Some(open) = crate::session::load()
-        .map_err(|e| RecipientListError::Io(io::Error::other(e.to_string())))?
-    {
-        let vault = match vault_cache::load()? {
+    use crate::identities::{Identities, IdentityKind, fido_public_key};
+    let mocks = crate::hw::mock_enabled();
+    let ids =
+        Identities::load().map_err(|e| RecipientListError::Io(io::Error::other(e.to_string())))?;
+    let mut out = Vec::new();
+    for e in ids.items.values() {
+        match &e.kind {
+            IdentityKind::YubiKeyPiv {
+                public_key_hex,
+                serial,
+                slot,
+                mock,
+            } => {
+                if *mock && !mocks {
+                    continue;
+                }
+                if let Ok(pk) = hex::decode(public_key_hex) {
+                    out.push(piv_wire_entry(&pk, *serial, *slot, &e.label));
+                }
+            }
+            IdentityKind::Fido2HmacSecret {
+                credential_id_b64,
+                salt_hex,
+                rp_id,
+                mock,
+                public_key_hex,
+                ..
+            } => {
+                if *mock && !mocks {
+                    continue;
+                }
+                let (Ok(cred), Some(salt)) = (
+                    B64URL.decode(credential_id_b64),
+                    hex::decode(salt_hex)
+                        .ok()
+                        .and_then(|b| <[u8; 32]>::try_from(b).ok()),
+                ) else {
+                    continue;
+                };
+                let pk = fido_public_key(public_key_hex);
+                out.push(fido2_wire_entry(
+                    &cred,
+                    &salt,
+                    rp_id,
+                    &e.label,
+                    pk.as_ref().map(|k| &k[..]),
+                ));
+            }
+            IdentityKind::OsKeyring { armored_pubkey, .. } => {
+                out.push(software_wire_entry(armored_pubkey.as_str(), &e.label));
+            }
+            IdentityKind::PaperRecovery { armored_pubkey } => {
+                out.push(recovery_wire_entry(armored_pubkey.as_str(), &e.label));
+            }
+        }
+    }
+    let id_path = config::identity_path()?;
+    if id_path.exists() {
+        let own = crate::idfile::read_public_key_armored(&id_path)
+            .map_err(|e| RecipientListError::Io(io::Error::other(e.to_string())))?;
+        let w = software_wire_entry(&own, "Terminal");
+        if !out.iter().any(|e| e.id == w.id) {
+            out.push(w);
+        }
+    }
+    Ok(out)
+}
+
+/// The registry and account-wide recipient list merged, this machine's own
+/// keys winning, with the registry's `default_encrypt` applied.
+pub fn considered_entries(
+    registry: &[WireEntry],
+    local: &[WireEntry],
+    own: &[WireEntry],
+) -> Vec<WireEntry> {
+    let mut mine: Vec<WireEntry> = local.to_vec();
+    for o in own {
+        match mine.iter_mut().find(|m| m.id == o.id) {
+            Some(slot) => {
+                let default_encrypt = slot.default_encrypt;
+                *slot = WireEntry {
+                    default_encrypt,
+                    ..o.clone()
+                };
+            }
+            None => mine.push(o.clone()),
+        }
+    }
+    for e in &mut mine {
+        if let Some(r) = registry.iter().find(|r| r.id == e.id) {
+            e.default_encrypt = r.default_encrypt;
+        }
+    }
+    policy::merge_entries(registry, &mine)
+}
+
+/// The recipients a write from this machine goes to by the shared policy,
+/// from the keys it trusts: its own, the ones it saw when it first read this
+/// account, and the ones approved with `rageterm recipients approve`.
+/// `fresh` reads the vault from the server (every write); otherwise the
+/// cached copy serves (display). [`load_encrypt_plan`] adds the guards that
+/// refuse an unusable plan.
+pub async fn select_plan(fresh: bool) -> Result<EncryptPlan, RecipientListError> {
+    let open = crate::session::load()
+        .map_err(|e| RecipientListError::Io(io::Error::other(e.to_string())))?;
+    let (local, registry_doc, account) = if let Some(open) = open {
+        let cached = if fresh { None } else { vault_cache::load()? };
+        let vault = match cached {
             Some(v) => v,
             None => {
                 let client =
@@ -779,13 +955,26 @@ pub async fn select_plan() -> Result<EncryptPlan, RecipientListError> {
                 v
             }
         };
-        ragewarden_core::registry::extract_document(&open.session, &vault)?
-            .map(|doc| doc.entries)
-            .unwrap_or_default()
+        let local = extract_from_vault(&open.session, &vault)?.unwrap_or_default();
+        let doc = ragewarden_core::registry::extract_document(&open.session, &vault)?
+            .unwrap_or_default();
+        (
+            local,
+            doc,
+            Some(crate::trust_store::account_key(&open.server, &open.session)),
+        )
     } else {
-        Vec::new()
+        (load_local()?, WireDocument::default(), None)
     };
 
+    select_plan_from_inputs(local, registry_doc, account)
+}
+
+fn select_plan_from_inputs(
+    local: RecipientList,
+    registry_doc: WireDocument,
+    account: Option<String>,
+) -> Result<EncryptPlan, RecipientListError> {
     let id_path = config::identity_path()?;
     let own_software = if id_path.exists() {
         Some(
@@ -796,6 +985,7 @@ pub async fn select_plan() -> Result<EncryptPlan, RecipientListError> {
         None
     };
     let paper = paper_recovery_pubkeys()?;
+    let registry_entries = registry_doc.live_entries();
     let local_entries = policy_inputs(
         local.iter_chronological(),
         own_software.as_deref(),
@@ -803,12 +993,87 @@ pub async fn select_plan() -> Result<EncryptPlan, RecipientListError> {
         &registry_entries,
         crate::hw::mock_enabled(),
     );
+    let own = own_entries()?;
+    let doc = WireDocument {
+        entries: considered_entries(&registry_entries, &local_entries, &own),
+        revoked: registry_doc.revoked.clone(),
+        ..WireDocument::default()
+    };
 
-    let local_auth = local_prf_authenticators(&registry_entries)?;
-    let selection = policy::select_for_encrypt(&registry_entries, &local_entries, &local_auth);
+    // Logged out there is no account to be attacked through: the local list
+    // is this machine's own file, so all of it counts as trusted.
+    let review = match &account {
+        Some(acct) => {
+            let state = crate::trust_store::load(acct)?;
+            let r = trust::review(&doc, &own, &state);
+            crate::trust_store::save(acct, &r.state)?;
+            r
+        }
+        None => trust::Review {
+            trusted: doc.live_entries(),
+            ..trust::Review::default()
+        },
+    };
+
+    let local_auth = local_prf_authenticators(&doc.entries)?;
+    let selection = policy::select_encrypt_recipients(&review.trusted, &local_auth);
 
     let skips = describe_skips(&selection.skipped, &registry_entries, &local_entries);
-    Ok(EncryptPlan { selection, skips })
+    Ok(EncryptPlan {
+        selection,
+        skips,
+        pending: review.pending,
+        doc,
+        account,
+    })
+}
+
+/// Trusts the pending key named by `which` (its registry id, or at least 8
+/// leading hex digits of its fingerprint). Returns it.
+pub async fn approve(which: &str) -> Result<PendingKey, RecipientListError> {
+    let plan = select_plan(true).await?;
+    let account = plan.account.clone().ok_or_else(|| {
+        RecipientListError::Io(io::Error::other("not logged in: nothing to approve"))
+    })?;
+    let key = find_pending(&plan.pending, which)?;
+    crate::trust_store::trust(&account, &key.fingerprint)?;
+    Ok(key)
+}
+
+/// Revokes the pending key `which` from the registry and drops it from the
+/// account-wide recipient list ("not mine"). Returns it.
+pub async fn reject(which: &str) -> Result<PendingKey, RecipientListError> {
+    let plan = select_plan(true).await?;
+    let key = find_pending(&plan.pending, which)?;
+    unpublish_from_registry(&key.id).await?;
+    forget_from_list(&key.id).await?;
+    if let Some(account) = &plan.account {
+        crate::trust_store::distrust(account, &key.fingerprint)?;
+    }
+    Ok(key)
+}
+
+/// The one pending key `which` names: an exact id, or a fingerprint prefix of
+/// at least 8 hex digits (spaces ignored, as `short_fingerprint` prints it).
+pub fn find_pending(pending: &[PendingKey], which: &str) -> Result<PendingKey, RecipientListError> {
+    let want: String = which.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+    let hits: Vec<&PendingKey> = pending
+        .iter()
+        .filter(|p| {
+            p.id == which || (want.len() >= 8 && p.fingerprint.starts_with(&want))
+        })
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(RecipientListError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no pending key `{which}`; `rageterm recipients pending` lists them"),
+        ))),
+        _ => Err(RecipientListError::Io(io::Error::other(format!(
+            "`{which}` matches {} pending keys; give more of the fingerprint",
+            hits.len()
+        )))),
+    }
 }
 
 /// The armored public keys of this machine's enrolled paper recovery identities.
@@ -941,11 +1206,7 @@ pub fn any_readable_on_this_machine(set: &[Recipient]) -> Result<bool, Recipient
                     _ => false,
                 })
         }
-        Recipient::X25519 { public_key } => {
-            own_software.as_deref()
-                == Some(ragewarden_core::bech32::encode_age_x25519(public_key).as_str())
-        }
-        Recipient::PasskeyPrf { .. } | Recipient::AndroidKeystore { .. } => false,
+        Recipient::PasskeyPrf { .. } => false,
     }))
 }
 
@@ -971,15 +1232,7 @@ fn build_recipients_cipher(
     session: &Session,
     serialized: &str,
 ) -> Result<sync::CipherIn, RecipientListError> {
-    let enc_name = encrypt_string(session, RECIPIENT_LIST_NAME)?;
-    let enc_notes = encrypt_string(session, serialized)?;
-    Ok(sync::CipherIn {
-        cipher_type: 2,
-        name: enc_name,
-        notes: Some(enc_notes),
-        secure_note: Some(sync::SecureNote { note_type: 0 }),
-        ..sync::CipherIn::default()
-    })
+    Ok(sync::build_meta_cipher(session, RECIPIENT_LIST_NAME, serialized)?)
 }
 
 fn find_recipient_cipher<'a>(session: &Session, vault: &'a Vault) -> Option<&'a Cipher> {
@@ -990,17 +1243,16 @@ fn find_recipient_cipher<'a>(session: &Session, vault: &'a Vault) -> Option<&'a 
     })
 }
 
-fn extract_from_vault(
+pub(crate) fn extract_from_vault(
     session: &Session,
     vault: &Vault,
 ) -> Result<Option<RecipientList>, RecipientListError> {
     let Some(cipher) = find_recipient_cipher(session, vault) else {
         return Ok(None);
     };
-    let Some(notes_ct) = &cipher.notes else {
+    let Some(plaintext) = sync::extract_meta_payload(session, cipher)? else {
         return Ok(None);
     };
-    let plaintext = decrypt_string(session, notes_ct)?;
     let list: RecipientList = serde_json::from_str(&plaintext)?;
     Ok(Some(list))
 }
@@ -1044,22 +1296,28 @@ mod tests {
         }
     }
 
+    fn pq_pubkey(seed: u8) -> String {
+        ragewarden_core::HybridPqIdentity::from_seed([seed; 32])
+            .armored_pubkey()
+            .into_inner()
+    }
+
     #[test]
     fn this_terminals_key_goes_through_the_policy_and_respects_default_encrypt_off() {
-        let own = "age1ownkey";
-        let mut reg = software_wire_entry(own, "Terminal");
+        let own = pq_pubkey(1);
+        let mut reg = software_wire_entry(&own, "Terminal");
         reg.default_encrypt = false;
-        let inputs = policy_inputs(std::iter::empty(), Some(own), &[], &[reg.clone()], false);
+        let inputs = policy_inputs(std::iter::empty(), Some(&own), &[], &[reg.clone()], false);
         assert_eq!(inputs.len(), 1);
         assert!(!inputs[0].default_encrypt);
         let sel = policy::select_for_encrypt(&[reg], &inputs, &Default::default());
-        assert!(!sel.recipients.contains(&software(own)));
-        let alone = policy_inputs(std::iter::empty(), Some(own), &[], &[], false);
+        assert!(!sel.recipients.contains(&software(&own)));
+        let alone = policy_inputs(std::iter::empty(), Some(&own), &[], &[], false);
         let sel = policy::select_for_encrypt(&[], &alone, &Default::default());
         assert_eq!(
             sel.recipients
                 .iter()
-                .filter(|r| **r == software(own))
+                .filter(|r| **r == software(&own))
                 .count(),
             1
         );
@@ -1145,12 +1403,11 @@ mod tests {
     fn local_entries_map_onto_registry_kinds() {
         use ragewarden_core::registry::kinds;
 
+        let sw_pk = pq_pubkey(2);
         let cases = [
             (
                 Recipient::SoftwarePassphrase {
-                    armored_pubkey: ragewarden_core::ArmoredAgeRecipient::from_trusted(
-                        "age1x".into(),
-                    ),
+                    armored_pubkey: ragewarden_core::ArmoredAgeRecipient::from_trusted(sw_pk),
                 },
                 kinds::SOFTWARE,
             ),
@@ -1159,7 +1416,6 @@ mod tests {
                     public_key: [1u8; 32],
                     serial: 7,
                     slot: 0x95,
-                    stanza_version: 1,
                 },
                 kinds::YUBIKEY,
             ),
@@ -1179,14 +1435,6 @@ mod tests {
                     label: "p".into(),
                 },
                 kinds::PASSKEY_PRF,
-            ),
-            (
-                Recipient::AndroidKeystore {
-                    public_key: vec![2u8; 33],
-                    key_handle: "h".into(),
-                    stanza_version: 1,
-                },
-                kinds::STRONG_BOX,
             ),
         ];
 
@@ -1235,7 +1483,6 @@ mod tests {
             public_key: [5u8; 32],
             serial: 4242,
             slot: 0x95,
-            stanza_version: 1,
         });
         assert_eq!(
             local_entry_as_wire(&piv).id,
@@ -1561,7 +1808,7 @@ mod vector_tests {
             .enable_all()
             .build()
             .unwrap();
-        let plan = rt.block_on(select_plan());
+        let plan = rt.block_on(select_plan(false));
 
         match prev {
             Some(p) => crate::tests_lock::set_var("RAGEWARDEN_CONFIG_DIR", p),
@@ -1590,5 +1837,89 @@ mod vector_tests {
             plan("browser_passkey_registry", None),
             expected("browser_passkey_no_local_authenticator")
         );
+    }
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use ragewarden_core::registry::kinds;
+    use ragewarden_core::trust::{self, TrustedKeys};
+
+    use super::*;
+
+    fn sw(armored: &str, name: &str) -> WireEntry {
+        software_wire_entry(armored, name)
+    }
+
+    #[test]
+    fn a_key_slipped_into_the_account_wide_list_or_registry_is_pending() {
+        let pq = |seed: u8| {
+            ragewarden_core::HybridPqIdentity::from_seed([seed; 32])
+                .armored_pubkey()
+                .into_inner()
+        };
+        let mine = sw(&pq(10), "Terminal");
+        let phone = WireEntry {
+            kind: kinds::DEVICE_PQ.into(),
+            ..sw(&pq(11), "Pixel")
+        };
+        let first = WireDocument {
+            entries: considered_entries(std::slice::from_ref(&phone), &[], std::slice::from_ref(&mine)),
+            ..WireDocument::default()
+        };
+        let state = trust::review(&first, std::slice::from_ref(&mine), &TrustedKeys::default()).state;
+
+        let reg_intruder = sw(&pq(12), "Pixel 10 · DevicePq");
+        let list_intruder = sw(&pq(13), "Terminal (laptop)");
+        let doc = WireDocument {
+            entries: considered_entries(
+                &[phone.clone(), reg_intruder.clone()],
+                std::slice::from_ref(&list_intruder),
+                std::slice::from_ref(&mine),
+            ),
+            ..WireDocument::default()
+        };
+        let r = trust::review(&doc, std::slice::from_ref(&mine), &state);
+        let trusted: Vec<_> = r.trusted.iter().map(|e| e.id.clone()).collect();
+        assert!(trusted.contains(&phone.id) && trusted.contains(&mine.id));
+        let pending: Vec<_> = r.pending.iter().map(|p| p.id.clone()).collect();
+        assert_eq!(pending.len(), 2, "{pending:?}");
+        assert!(pending.contains(&reg_intruder.id) && pending.contains(&list_intruder.id));
+    }
+
+    #[test]
+    fn this_machines_own_key_wins_over_a_swapped_copy_under_its_id() {
+        let mine = sw("age1mine", "Terminal");
+        let swapped = WireEntry {
+            recovery_armored_pubkey: Some("age1evil".into()),
+            default_encrypt: false,
+            ..mine.clone()
+        };
+        let merged = considered_entries(std::slice::from_ref(&swapped), &[], std::slice::from_ref(&mine));
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].recovery_armored_pubkey.as_deref(), Some("age1mine"));
+        assert!(!merged[0].default_encrypt, "the registry's on/off switch still applies");
+    }
+
+    fn pending(id: &str, fp: &str) -> PendingKey {
+        PendingKey {
+            id: id.into(),
+            kind: kinds::SOFTWARE.into(),
+            display_name: id.into(),
+            device_label: "d".into(),
+            created_at: 0,
+            fingerprint: fp.into(),
+        }
+    }
+
+    #[test]
+    fn a_pending_key_is_named_by_id_or_a_long_enough_fingerprint_prefix() {
+        let list = [pending("a", "abcdef0123456789"), pending("b", "abcdef9999999999")];
+        assert_eq!(find_pending(&list, "b").unwrap().id, "b");
+        assert_eq!(find_pending(&list, "ABCD EF01").unwrap().id, "a");
+        assert!(find_pending(&list, "abcdef").is_err(), "too short to name one");
+        assert!(find_pending(&list, "abcdef01x").is_err());
+        let ambiguous = [pending("a", "abcdef0100"), pending("b", "abcdef0199")];
+        assert!(find_pending(&ambiguous, "abcdef01").is_err());
     }
 }

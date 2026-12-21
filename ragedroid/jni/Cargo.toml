@@ -16,11 +16,8 @@ crate-type = ["cdylib", "rlib"]
 ragewarden-core = { workspace = true, features = ["reqwest-client"] }
 zeroize = { workspace = true }
 secrecy = { workspace = true }
-thiserror = { workspace = true }
-age = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-async-trait = { workspace = true }
 base64 = { workspace = true }
 jni = { version = "0.22", default-features = false }
 rustls-platform-verifier = "0.7"
@@ -29,11 +26,9 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 
 rayon = "1"
 
-hmac = { workspace = true }
 sha2 = { workspace = true }
-chacha20poly1305 = { workspace = true }
+aws-lc-rs = "1.20"
 x25519-dalek = { workspace = true }
-hkdf = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]

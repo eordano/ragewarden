@@ -54,8 +54,11 @@ async function buildWasmIfStale(): Promise<void> {
     }
     console.log('[global-setup] pkg/ stale relative to src/ -- rebuilding');
   }
-  console.log('[global-setup] running wasm-pack build --target web ragemanifest');
-  await runStreaming('wasm-pack', ['build', '--target', 'web', 'ragemanifest'], WORKSPACE_ROOT);
+  console.log('[global-setup] running wasm-pack build --target web ragemanifest (opt-level=z)');
+  await runStreaming('wasm-pack', ['build', '--target', 'web', 'ragemanifest'], WORKSPACE_ROOT, {
+    CARGO_PROFILE_RELEASE_OPT_LEVEL: process.env.CARGO_PROFILE_RELEASE_OPT_LEVEL || 'z',
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS: process.env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS || '1',
+  });
   if (!existsSync(pkgJs) || !existsSync(pkgWasm)) {
     throw new Error('wasm-pack completed but pkg/ outputs are missing');
   }
@@ -242,14 +245,6 @@ async function startContainer(runtime: 'docker' | 'podman'): Promise<State> {
   };
 }
 
-/**
- * A Vaultwarden the environment already provides.
- *
- * The devshell exports this (devshells/ragewarden.nix). Without it a NixOS box
- * with no container runtime had only the `cargo install` path, which is a
- * ten-minute first run and needs network -- so in practice Tier-2 simply did not
- * get run there.
- */
 async function ensureCargoVaultwarden(): Promise<string> {
   const provided = process.env.RAGEWARDEN_VAULTWARDEN_BIN;
   if (provided && provided.length > 0) {
@@ -380,10 +375,6 @@ async function isOnPath(cmd: string): Promise<boolean> {
   });
 }
 
-/**
- * The rageterm binary the cross-client specs drive. Built here when the caller
- * did not hand one in, so a fresh checkout runs the whole suite with one command.
- */
 async function ensureRagetermBinary(): Promise<void> {
   if (process.env.RAGETERM_BIN) {
     if (!existsSync(process.env.RAGETERM_BIN)) {

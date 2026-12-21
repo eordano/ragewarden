@@ -94,13 +94,13 @@ impl JniIdentity {
         let bytes = env
             .convert_byte_array(&arr)
             .map_err(|e| IdentityError::Hardware(format!("convert_byte_array: {e}")))?;
-        if bytes.len() != 16 {
+        if bytes.len() != 32 {
             return Err(IdentityError::Crypto(format!(
-                "kotlin returned {} bytes; expected 16",
+                "kotlin returned {} bytes; expected 32",
                 bytes.len()
             )));
         }
-        let mut fk = [0u8; 16];
+        let mut fk = [0u8; 32];
         fk.copy_from_slice(&bytes);
         Ok(Some(zeroize::Zeroizing::new(fk)))
     }

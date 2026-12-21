@@ -1,9 +1,3 @@
-/*
- * The item types the popup edits, by the field names core uses (Bitwarden's
- * camelCase block names), and the pure planning behind a typed save: which
- * values go into the Type-2 block, which are sealed into the rage blob, and
- * when the current blob has to be read first so no protected field is lost.
- */
 
 const f = (name, label, opts = {}) => Object.freeze({ name, label, ...opts });
 
@@ -68,7 +62,6 @@ export function fieldLabel(kind, name) {
     return { password: 'Password', notes: 'Note', username: 'Username', totp: 'TOTP seed' }[name] || name;
 }
 
-/** Whether writing one secret over this item would drop protected fields. */
 export function refusesSingleSecret(kind, protectedNames) {
     const primary = primaryField(kind);
     return (protectedNames || []).some(n => n !== primary);
@@ -85,7 +78,6 @@ export function multiFieldError(kind, protectedNames) {
 
 const nonEmpty = v => typeof v === 'string' && v.length > 0;
 
-/** A new typed item: the core CipherDraft and the fields to seal (null: none). */
 export function buildDraft(kind, { name, values = {}, protect = [], folderId = null }) {
     const spec = ITEM_KINDS[kind];
     if (!spec || !spec.block) throw new Error(`not a typed item kind: ${kind}`);
@@ -102,15 +94,6 @@ export function buildDraft(kind, { name, values = {}, protect = [], folderId = n
     return { draft, protectedFields: Object.keys(sealed).length > 0 ? sealed : null };
 }
 
-/**
- * An edit of a typed item. `values` are the editor's inputs: an unprotected
- * descriptive field holds its full new value; a secret or protected field is
- * blank to keep what is stored. `previous` holds the stored Type-2 values,
- * `wasProtected` what the blob holds now, and `payload` the blob's fields once
- * read (null before). Returns { needsPayload: true } when the blob must be
- * read first, otherwise { edit, protectedFields } -- protectedFields null
- * keeps the blob as it is.
- */
 export function planEdit(kind, { name, previousName, values = {}, previous = {}, protect = [],
     wasProtected = [], payload = null }) {
     const spec = ITEM_KINDS[kind];

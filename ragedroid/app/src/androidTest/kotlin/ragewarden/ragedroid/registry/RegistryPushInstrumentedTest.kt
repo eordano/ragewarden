@@ -22,7 +22,7 @@ import ragewarden.ragedroid.data.SessionStore
 import ragewarden.ragedroid.data.StoredRecipient
 import ragewarden.ragedroid.data.audit.AuditFeed
 import ragewarden.ragedroid.identities.MockHardware
-import ragewarden.ragedroid.identities.enrollKeystoreIdentity
+import ragewarden.ragedroid.identities.enrollDevicePqIdentity
 import ragewarden.ragedroid.model.RecipientKind
 
 /**
@@ -173,6 +173,8 @@ class RegistryPushInstrumentedTest {
             vaultCache = ragewarden.ragedroid.data.VaultCache(ctx),
             deviceIdentity = ragewarden.ragedroid.data.DeviceIdentity(ctx),
             kdfPins = ragewarden.ragedroid.data.KdfPinStore(ctx),
+            offlineQueue = ragewarden.ragedroid.data.OfflineQueue(ctx),
+            trustedKeys = ragewarden.ragedroid.data.TrustedKeys(ctx),
         )
 
         repo.login(server, email, password).getOrThrow()
@@ -201,21 +203,20 @@ class RegistryPushInstrumentedTest {
         // recipient, then push. The keystore key is real -- StrongBox if the device
         // has it, a software-backed AndroidKeyStore key otherwise (the emulator
         // takes that fallback), and either way not a mock, so it is published.
-        val (real, _) = enrollKeystoreIdentity(
+        val (real, _) = enrollDevicePqIdentity(
             displayName = "Registry push test key",
             requireBiometric = false,
         )
         val mock = StoredRecipient(
             id = "mock-registry-push-test",
-            kind = RecipientKind.StrongBox,
+            kind = RecipientKind.DevicePq,
             displayName = MockHardware.label("Simulated authenticator", isMock = true),
             createdAt = System.currentTimeMillis(),
             lastUsedAt = 0L,
-            // 33 bytes of SEC1-compressed-looking material: RecipientStore.forAccount
-            // drops StrongBox entries of any other length, and this one has to
-            // survive that far to be worth filtering at push time.
-            keystorePubkey = ByteArray(33) { if (it == 0) 0x02 else it.toByte() },
-            keystoreHandle = "mock-registry-push-test-handle",
+            recoveryArmoredPubkey = real.recoveryArmoredPubkey,
+            keystoreAlias = "mock-registry-push-test-alias",
+            sealedSeedIvB64 = "AAAAAAAAAAAAAAAA",
+            sealedSeedCtB64 = "BBBBBBBBBBBBBBBB",
             mock = true,
         )
         recipientStore.add(accountId, mock)

@@ -112,6 +112,9 @@ impl KdfParams {
     /// account's owner would not have chosen: fewer PBKDF2 iterations, fewer
     /// Argon2id passes or less memory, or a move from Argon2id to PBKDF2.
     pub fn weaker_than(&self, pinned: &KdfParams) -> bool {
+        if self.kdf != KDF_PBKDF2 && self.kdf != KDF_ARGON2ID {
+            return true;
+        }
         match (pinned.is_argon2id(), self.is_argon2id()) {
             (false, false) => self.iterations < pinned.iterations,
             (true, false) => true,
@@ -235,6 +238,8 @@ mod tests {
         assert!(KdfParams::argon2id(3, 32, 4).weaker_than(&pin));
         assert!(KdfParams::argon2id(2, 64, 4).weaker_than(&pin));
         assert!(!KdfParams::argon2id(3, 64, 1).weaker_than(&pin));
+        assert!(KdfParams::from_parts(Some(99), 999_999, None, None).weaker_than(&pin));
+        assert!(KdfParams::from_parts(Some(99), 999_999, None, None).weaker_than(&KdfParams::pbkdf2(600_000)));
     }
 
     #[test]

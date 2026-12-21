@@ -1,9 +1,18 @@
 package ragewarden.ragedroid.data
 
+import android.util.JsonReader
+import android.util.JsonToken
+import java.io.ByteArrayInputStream
+import java.io.InputStreamReader
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toPersistentList
 import org.json.JSONArray
 import org.json.JSONObject
+import ragewarden.ragedroid.model.NO_FOLDER
 import ragewarden.ragedroid.model.VaultItem
 import ragewarden.ragedroid.model.VaultItemKind
 
@@ -52,15 +61,286 @@ object VaultMetaNames {
             name.startsWith("$HISTORY_V1:")
 }
 
-data class VaultSnapshot(val items: ImmutableList<VaultItem>) {
+data class ParsedVault(
+    val snapshot: VaultSnapshot,
+    val visibleItems: ImmutableList<VaultItem>,
+    val itemsById: Map<String, VaultItem>,
+    val blobMap: CipherRageBlobMap,
+)
+
+data class VaultSnapshot(
+    val items: ImmutableList<VaultItem>,
+    val folders: ImmutableList<Folder> = persistentListOf(),
+) {
     companion object {
+        /**
+         * Single-pass streaming parse of `RageNative.decryptVault` output using
+         * `android.util.JsonReader`, avoiding intermediate `org.json.JSONObject`
+         * DOM allocation and double-walking the items array.
+         */
+        fun parseFull(bytes: ByteArray): ParsedVault {
+            val allItems = ArrayList<VaultItem>(64)
+            val visible = ArrayList<VaultItem>(64)
+            val byId = HashMap<String, VaultItem>(64)
+            val blobs = HashMap<String, String>(64)
+            val folders = ArrayList<Folder>(16)
+
+            JsonReader(InputStreamReader(ByteArrayInputStream(bytes), Charsets.UTF_8)).use { r ->
+                r.beginObject()
+                while (r.hasNext()) {
+                    when (r.nextName()) {
+                        "items" -> {
+                            if (r.peek() == JsonToken.NULL) {
+                                r.nextNull()
+                            } else {
+                                r.beginArray()
+                                while (r.hasNext()) {
+                                    val (item, blob) = readItem(r)
+                                    allItems.add(item)
+                                    byId[item.id] = item
+                                    if (!VaultMetaNames.isMeta(item.name)) visible.add(item)
+                                    if (item.rage && !blob.isNullOrBlank()) blobs[item.id] = blob
+                                }
+                                r.endArray()
+                            }
+                        }
+                        "folders" -> {
+                            if (r.peek() == JsonToken.NULL) {
+                                r.nextNull()
+                            } else {
+                                r.beginArray()
+                                while (r.hasNext()) {
+                                    if (r.peek() == JsonToken.NULL) {
+                                        r.nextNull()
+                                    } else {
+                                        var fid = ""
+                                        var fname = ""
+                                        r.beginObject()
+                                        while (r.hasNext()) {
+                                            when (r.nextName()) {
+                                                "id" -> fid = readNullableString(r) ?: ""
+                                                "name" -> fname = readNullableString(r) ?: ""
+                                                else -> r.skipValue()
+                                            }
+                                        }
+                                        r.endObject()
+                                        if (fid.isNotEmpty()) folders.add(Folder(fid, fname))
+                                    }
+                                }
+                                r.endArray()
+                            }
+                        }
+                        else -> r.skipValue()
+                    }
+                }
+                r.endObject()
+            }
+
+            folders.sortBy { it.name.lowercase() }
+            val snap = VaultSnapshot(allItems.toImmutableList(), folders.toImmutableList())
+            return ParsedVault(
+                snapshot = snap,
+                visibleItems = visible.toPersistentList(),
+                itemsById = byId,
+                blobMap = CipherRageBlobMap(blobs),
+            )
+        }
+
+        fun parseSingleItem(bytes: ByteArray): Pair<VaultItem, String?> {
+            JsonReader(InputStreamReader(ByteArrayInputStream(bytes), Charsets.UTF_8)).use { r ->
+                return readItem(r)
+            }
+        }
+
+        private fun readNullableString(r: JsonReader): String? {
+            if (r.peek() == JsonToken.NULL) {
+                r.nextNull()
+                return null
+            }
+            return r.nextString()
+        }
+
+        private fun readNonBlankString(r: JsonReader): String? =
+            readNullableString(r)?.ifBlank { null }
+
+        private fun readStringList(r: JsonReader): ImmutableList<String> {
+            if (r.peek() == JsonToken.NULL) {
+                r.nextNull()
+                return persistentListOf()
+            }
+            val list = ArrayList<String>(4)
+            r.beginArray()
+            while (r.hasNext()) {
+                if (r.peek() == JsonToken.NULL) r.nextNull() else list.add(r.nextString())
+            }
+            r.endArray()
+            return if (list.isEmpty()) persistentListOf() else list.toImmutableList()
+        }
+
+        private fun readStringMap(r: JsonReader): Map<String, String>? {
+            if (r.peek() == JsonToken.NULL) {
+                r.nextNull()
+                return null
+            }
+            val map = LinkedHashMap<String, String>()
+            r.beginObject()
+            while (r.hasNext()) {
+                val key = r.nextName()
+                val value = readNullableString(r)
+                if (!value.isNullOrEmpty()) map[key] = value
+            }
+            r.endObject()
+            return map
+        }
+
+        private fun readItem(r: JsonReader): Pair<VaultItem, String?> {
+            var id = ""
+            var name = ""
+            var username = ""
+            var site = ""
+            var folder = NO_FOLDER
+            var folderId: String? = null
+            var rage = false
+            var recipients: ImmutableList<String> = persistentListOf()
+            var lastUsed = ""
+            var history = 0
+            var rageBlob: String? = null
+            var plainPassword = ""
+            var totpSeed: String? = null
+            var notes: String? = null
+            var favorite = false
+            var cipherType = 1
+            var card: Map<String, String>? = null
+            var identity: Map<String, String>? = null
+            var ssh: Map<String, String>? = null
+            var protectedFields: ImmutableList<String> = persistentListOf()
+            var revision: String? = null
+
+            r.beginObject()
+            while (r.hasNext()) {
+                when (r.nextName()) {
+                    "id" -> id = readNullableString(r) ?: ""
+                    "name" -> name = readNonBlankString(r) ?: ""
+                    "username" -> username = readNonBlankString(r) ?: ""
+                    "site" -> site = readNonBlankString(r) ?: ""
+                    "folder" -> folder = readNonBlankString(r) ?: NO_FOLDER
+                    "folderId" -> folderId = readNonBlankString(r)
+                    "rage" -> rage = if (r.peek() == JsonToken.NULL) { r.nextNull(); false } else r.nextBoolean()
+                    "recipients" -> recipients = readStringList(r)
+                    "lastUsed" -> lastUsed = readNonBlankString(r) ?: ""
+                    "history" -> history = if (r.peek() == JsonToken.NULL) { r.nextNull(); 0 } else r.nextInt()
+                    "rageBlob" -> rageBlob = readNullableString(r)
+                    "plainPassword" -> plainPassword = readNonBlankString(r) ?: ""
+                    "totpSeed" -> totpSeed = readNonBlankString(r)
+                    "notes" -> notes = readNonBlankString(r)
+                    "favorite" -> favorite = if (r.peek() == JsonToken.NULL) { r.nextNull(); false } else r.nextBoolean()
+                    "cipherType" -> cipherType = if (r.peek() == JsonToken.NULL) { r.nextNull(); 1 } else r.nextInt()
+                    "card" -> card = readStringMap(r)
+                    "identity" -> identity = readStringMap(r)
+                    "ssh" -> ssh = readStringMap(r)
+                    "protectedFields" -> protectedFields = readStringList(r)
+                    "revision" -> revision = readNullableString(r)?.ifEmpty { null }
+                    else -> r.skipValue()
+                }
+            }
+            r.endObject()
+
+            val kind = when (cipherType) {
+                1 -> VaultItemKind.Login
+                2 -> VaultItemKind.Note
+                3 -> VaultItemKind.Card
+                4 -> VaultItemKind.Identity
+                else -> if (ssh != null) VaultItemKind.SshKey else VaultItemKind.Login
+            }
+            fun optMap(m: Map<String, String>?, k: String): String? = m?.get(k)?.ifBlank { null }
+            val identityFullName = identity?.let {
+                listOfNotNull(optMap(it, "firstName"), optMap(it, "middleName"), optMap(it, "lastName"))
+                    .joinToString(" ").ifBlank { null }
+            }
+            val identityAddress = identity?.let {
+                val parts = listOfNotNull(
+                    optMap(it, "address1"),
+                    optMap(it, "address2"),
+                    optMap(it, "address3"),
+                    optMap(it, "city"),
+                    optMap(it, "state"),
+                    optMap(it, "postalCode"),
+                    optMap(it, "country"),
+                )
+                if (parts.isEmpty()) null else parts.joinToString(", ")
+            }
+            val block: ImmutableMap<String, String> = if (card == null && identity == null && ssh == null) {
+                persistentMapOf()
+            } else {
+                val out = LinkedHashMap<String, String>()
+                fun copy(src: Map<String, String>?, names: List<String>, rename: Map<String, String> = emptyMap()) {
+                    if (src == null) return
+                    for (n in names) {
+                        val dtoKey = rename[n] ?: n
+                        src[dtoKey]?.takeIf { it.isNotEmpty() }?.let { out[n] = it }
+                    }
+                }
+                copy(card, ItemFields.CARD)
+                copy(identity, ItemFields.IDENTITY)
+                copy(ssh, ItemFields.SSH_KEY, mapOf("keyFingerprint" to "fingerprint"))
+                if (out.isEmpty()) persistentMapOf() else persistentMapOf<String, String>().putAll(out)
+            }
+
+            val item = VaultItem(
+                id = id,
+                name = name,
+                username = username,
+                site = site,
+                folder = folder,
+                folderId = folderId,
+                rage = rage,
+                recipients = recipients,
+                password = if (rage) "" else plainPassword,
+                totpSeed = totpSeed,
+                notes = notes,
+                lastUsed = lastUsed,
+                history = history,
+                favorite = favorite,
+                kind = kind,
+                cardNumber = optMap(card, "number"),
+                cvv = optMap(card, "code"),
+                expiry = card?.let {
+                    val m = optMap(it, "expMonth")
+                    val y = optMap(it, "expYear")
+                    if (m != null && y != null) "$m/$y" else null
+                },
+                cardholder = optMap(card, "cardholderName"),
+                brand = optMap(card, "brand"),
+                fullName = identityFullName,
+                dob = optMap(identity, "dob"),
+                address = identityAddress,
+                phone = optMap(identity, "phone"),
+                email = optMap(identity, "email"),
+                nationalId = optMap(identity, "ssn") ?: optMap(identity, "passportNumber"),
+                keyType = optMap(ssh, "keyType"),
+                fingerprint = optMap(ssh, "fingerprint"),
+                publicKey = optMap(ssh, "publicKey"),
+                privateKey = optMap(ssh, "privateKey"),
+                comment = optMap(ssh, "comment"),
+                passphrase = optMap(ssh, "passphrase"),
+                block = block,
+                protectedFields = protectedFields,
+                revision = revision,
+            )
+            return item to rageBlob
+        }
+
         fun fromJsonObject(obj: JSONObject): VaultSnapshot {
             val arr = obj.optJSONArray("items") ?: JSONArray()
             val out = ArrayList<VaultItem>(arr.length())
             for (i in 0 until arr.length()) {
                 out.add(parseItem(arr.getJSONObject(i)))
             }
-            return VaultSnapshot(out.toImmutableList())
+            val fs = obj.optJSONArray("folders") ?: JSONArray()
+            val folders = (0 until fs.length()).mapNotNull { i ->
+                fs.optJSONObject(i)?.let { f -> f.optString("id").takeIf { it.isNotEmpty() }?.let { Folder(it, f.optString("name")) } }
+            }
+            return VaultSnapshot(out.toImmutableList(), folders.sortedBy { it.name.lowercase() }.toImmutableList())
         }
 
         fun fromJson(bytes: ByteArray): VaultSnapshot =
@@ -152,6 +432,7 @@ data class VaultSnapshot(val items: ImmutableList<VaultItem>) {
                     ?.let { a -> (0 until a.length()).map(a::getString) }
                     .orEmpty()
                     .toImmutableList(),
+                revision = o.optString("revision").ifEmpty { null },
             )
         }
 

@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Build the Safari app (host + web extension) from dist/safari on macOS.
-# Unsigned unless SAFARI_TEAM_ID is set; nothing is uploaded or notarized.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -23,12 +21,10 @@ xcrun safari-web-extension-converter "$dist" \
 
 project="$out/Ragewarden/Ragewarden.xcodeproj"
 [ -d "$project" ] || { echo "converter produced no $project" >&2; exit 1; }
-# The converter names the app <org>.<AppName>; the extension must be prefixed by it.
 BUNDLE_ID="$bundle_id" perl -pi -e \
     's/PRODUCT_BUNDLE_IDENTIFIER = [A-Za-z0-9.-]*\.Ragewarden;/PRODUCT_BUNDLE_IDENTIFIER = $ENV{BUNDLE_ID};/' \
     "$project/project.pbxproj"
 
-# The extension's native messages go to rageterm through our handler.
 cp "$here/Extension/SafariWebExtensionHandler.swift" \
     "$out/Ragewarden/Ragewarden Extension/SafariWebExtensionHandler.swift"
 ext_entitlements=$(find "$out/Ragewarden/Ragewarden Extension" -name '*.entitlements' | head -n 1)
@@ -61,9 +57,6 @@ app="$out/DerivedData/Build/Products/Release/Ragewarden.app"
 appex="$app/Contents/PlugIns/Ragewarden Extension.appex"
 [ -d "$appex" ] || { echo "no extension bundle inside $app" >&2; exit 1; }
 [ -f "$appex/Contents/Resources/manifest.json" ] || { echo "the extension bundle carries no manifest.json" >&2; exit 1; }
-# RAGETERM_BIN (a macOS rageterm) is bundled next to the handler, which prefers it.
-# It runs inside the extension's sandbox; on a signed build it is signed to inherit
-# that sandbox and the extension and app are re-sealed around it.
 if [ -n "${RAGETERM_BIN:-}" ]; then
     install -m 0755 "$RAGETERM_BIN" "$appex/Contents/MacOS/rageterm"
     if [ -n "${SAFARI_TEAM_ID:-}" ]; then

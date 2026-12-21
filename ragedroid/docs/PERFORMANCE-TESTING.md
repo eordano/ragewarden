@@ -42,7 +42,7 @@ item ("Flow login", from `DeliveryFlowsTest`) and, with `JOURNEY_BENCH=1`,
 runs the macrobenchmark and the baseline-profile generator against it:
 
 ```bash
-nix develop <nixos-config>#android             # SDK, NDK 26.3.11579264, gradle 9.7.1, adb, emulator
+nix develop <nixos-config>#android             # SDK 37, NDK 26.3.11579264, gradle 9.9.3, adb, emulator
 ragedroid-avd && (ragedroid-emulator &) && ragedroid-wait-boot
 export ANDROID_SERIAL=emulator-5554
 export ADB_MDNS=0          # see "emulator gotchas" below

@@ -7,7 +7,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Fingerprint
-import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Nfc
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material3.Icon
@@ -33,9 +32,13 @@ fun RecipientPip(
         RecipientKind.YubiKey -> Icons.Outlined.Nfc
         RecipientKind.Fido2 -> Icons.Outlined.Fingerprint
         RecipientKind.PasskeyPrf -> Icons.Outlined.Fingerprint
-        RecipientKind.StrongBox -> Icons.Outlined.Memory
+        RecipientKind.DevicePq -> Icons.Outlined.Shield
         RecipientKind.Recovery -> Icons.Outlined.Description
         RecipientKind.Software -> Icons.Outlined.Shield
+    }
+    val tint = when (kind) {
+        RecipientKind.DevicePq -> c.success
+        else -> c.accent
     }
     Box(
         modifier = modifier
@@ -46,7 +49,7 @@ fun RecipientPip(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = c.accent,
+            tint = tint,
             modifier = Modifier.size(15.dp),
         )
     }

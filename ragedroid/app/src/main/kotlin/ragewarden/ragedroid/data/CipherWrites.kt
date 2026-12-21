@@ -22,6 +22,8 @@ data class ItemEdit(
     val currentPayload: ByteArray? = null,
     /** Turn a protected note holding an OpenSSH private key into an SSH key item. */
     val migrateToSsh: OpenSshKeys.Public? = null,
+    /** Write even though the new blob drops a key the old one had (the person confirmed it). */
+    val allowDrop: Boolean = false,
 )
 
 object CipherWrites {

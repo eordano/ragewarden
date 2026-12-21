@@ -49,12 +49,11 @@ import ragewarden.ragedroid.MainActivity
  *
  *   * THE NEGATIVE CONTROL. Before the real 24 words, the same screen is given
  *     a DECOY phrase: a valid BIP-39 mnemonic deriving a real age identity that
- *     simply is not a recipient of the item. The reveal must be refused. Without
- *     it, every clause below would still pass if the screen rendered the
- *     instrumentation argument instead of a decrypted blob. A checksum-broken
- *     phrase is not a substitute -- the "24 of 24 words" gate and
- *     `RecoverFromPhraseScreen`'s mnemonic branch catch that long before any
- *     unwrap, so it proves nothing about the unwrap.
+ *     simply is not one of the account's keys. The check must refuse it, and it
+ *     must not unwrap the item. Without it, every clause below would still pass
+ *     if the screen echoed whatever it was given. A checksum-broken
+ *     phrase is not a substitute -- the "24 of 24 words" gate catches that
+ *     long before any unwrap, so it proves nothing about the unwrap.
  *
  *   * THE RECIPIENT PIP. The vault row's `RAGE · N` is `item.recipients.size`,
  *     and those come from `jni/src/lib.rs::rage_recipient_descriptors` parsing
@@ -321,116 +320,65 @@ class JourneyTest {
         journal.step("open Settings") {
             compose.onNodeWithContentDescription("Settings").performClick()
         }
-        journal.step("tap Recover from paper backup") {
+        journal.step("tap Test my paper backup") {
             // Settings is one long verticalScroll; scroll the row into view rather
             // than assuming a screen height.
             compose.onNodeWithText("Test my paper backup").performScrollTo().performClick()
         }
 
-        // --- negative control: a valid phrase that is not a recipient -------
-        // This runs BEFORE the real phrase, on the same screen, in the same
-        // session, against the same item. The only difference between the
-        // refusal below and the reveal after it is the 24 words, which is what
-        // makes the reveal evidence of an age unwrap rather than of a screen
-        // echoing an instrumentation argument back at the test.
+        // --- negative control: a valid phrase that is not this account's ----
+        // The check runs BEFORE the real phrase, on the same screen, in the same
+        // session. The only difference between the refusal below and the match
+        // after it is the 24 words.
         journal.note(
             "NEGATIVE CONTROL. These 24 words are a VALID BIP-39 mnemonic -- run.sh " +
                 "minted them with `rageterm enroll-recovery` on a second throwaway " +
-                "account, so they derive a real age identity. That identity is simply " +
-                "not a recipient of '$item'. A phrase with a broken checksum would prove " +
-                "nothing here: the '24 of 24 words' gate and RecoverFromPhraseScreen's " +
-                "own mnemonic branch reject it before any unwrap is attempted."
+                "account, so they derive a real age identity that is not one of this " +
+                "account's recovery keys. A phrase with a broken checksum would prove " +
+                "nothing here: the '24 of 24 words' gate rejects it before any check."
         )
-        // One BasicTextField on this screen, so no positional guessing needed.
         journal.step("type a DECOY 24-word phrase") {
             typePhrase(decoyPhrase)
         }
-        journal.step("tap Recover with the decoy phrase") {
-            compose.onNodeWithText("Recover").performClick()
-        }
-        journal.step("tap the protected item with the decoy phrase") {
-            tapItemRow()
-            // Wait for whichever comes first -- a reveal or the refusal toast --
-            // instead of burning the timeout on an absence. A reveal and a
-            // refusal are mutually exclusive: the row expands only when
-            // decryptWithRecoveryPhrase succeeds, and the toast fires only when
-            // it fails.
-            try {
-                compose.waitUntil(timeoutMillis = REVEAL_TIMEOUT_MS) {
-                    nodes(secret).isNotEmpty() || nodes(REFUSAL_TOAST, substring = true).isNotEmpty()
-                }
-            } catch (e: ComposeTimeoutException) {
-                error(
-                    "the decoy tap produced neither a reveal nor a refusal within " +
-                        "${REVEAL_TIMEOUT_MS}ms. The row is only clickable while the " +
-                        "phrase field is non-blank, so the likeliest cause is that the " +
-                        "tap never reached the row; the after-tree of this step shows " +
-                        "the screen unchanged if so."
-                )
-            }
-            check(nodes(secret).isEmpty()) {
-                "A PHRASE THAT IS NOT A RECIPIENT OPENED '$item'. Either the item is " +
-                    "wrapped to something both phrases derive, or the screen is not " +
-                    "decrypting at all and is rendering text it was handed. Everything " +
-                    "the positive assertion below claims is void until this is explained."
-            }
-            check(nodes(REFUSAL_TOAST, substring = true).isNotEmpty()) {
-                "the decoy was refused, but silently: no toast containing " +
-                    "'$REFUSAL_TOAST' is in the tree. RecoverFromPhraseScreen's failure " +
-                    "branch is the user's only signal that the phrase was wrong, and " +
-                    "this app's toasts are Compose state (RageApp.showToast), so a " +
-                    "missing one is a real regression and not a capture blind spot."
-            }
+        journal.step("tap Check with the decoy phrase") {
+            compose.onNodeWithText("Check").performClick()
+            compose.waitUntil(timeoutMillis = REVEAL_TIMEOUT_MS) { nodes(DECOY_VERDICT, substring = true).isNotEmpty() }
         }
 
         // --- the real phrase ------------------------------------------------
         journal.step("type the 24-word recovery phrase") {
             typePhrase(phrase)
         }
-        journal.step("tap Recover") {
-            compose.onNodeWithText("Recover").performClick()
-        }
-
-        journal.note(
-            "Tapping the item derives the age identity from the typed words and " +
-                "unwraps the cipher. Nothing is persisted: the identity lives only as " +
-                "long as the reveal, which auto-clears after 8 seconds."
-        )
-        journal.step("tap the protected item to reveal it") {
-            tapItemRow()
-            // Decrypt is a JNI round trip through age; poll for the plaintext to
-            // appear rather than racing it. The reveal auto-clears, so the
-            // after-capture that follows is inside that window by construction.
-            //
-            // Sampling this screen on a timer instead of polling is how you get a
-            // false negative: driving the same route from the host with
-            // `uiautomator dump` (~3s per sample) missed the 8-second window and
-            // only found the "Plaintext cleared from screen" toast that
-            // RecoverFromPhraseScreen emits AFTER the reveal has already come and
-            // gone. waitUntil returns on the frame the text appears.
+        journal.step("tap Check with the real phrase") {
+            compose.onNodeWithText("Check").performClick()
             try {
-                compose.waitUntil(timeoutMillis = REVEAL_TIMEOUT_MS) {
-                    nodes(secret).isNotEmpty()
-                }
+                compose.waitUntil(timeoutMillis = REVEAL_TIMEOUT_MS) { nodes(MATCH_VERDICT, substring = true).isNotEmpty() }
             } catch (e: ComposeTimeoutException) {
                 error(
-                    "no plaintext ${REVEAL_TIMEOUT_MS}ms after tapping '$item'. " +
-                        "REVEAL_TIMEOUT_MS is deliberately under RageApp's 3s toast " +
-                        "lifetime, so if decryptWithRecoveryPhrase failed the refusal " +
-                        "toast IS still in the after-tree of this step; if the after-tree " +
-                        "shows a collapsed row and no toast, the tap did not reach the " +
-                        "row. The decoy step above ruled the row out as unreachable, so " +
-                        "a failure here that late is a decrypt failure."
+                    "the real phrase was not recognised as one of this account's recovery " +
+                        "keys within ${REVEAL_TIMEOUT_MS}ms; the after-tree shows the verdict " +
+                        "the screen gave instead."
                 )
             }
         }
 
         // The assertion the whole journey exists for: a secret written by
-        // rageterm on the host, read back on the phone from 24 typed words --
-        // and refused, moments earlier, for 24 different valid words.
-        check(nodes(secret).isNotEmpty()) {
-            "the item did not reveal '$secret' -- the phrase did not unwrap the cipher. " +
-                "The after-tree of the last step shows what the screen said instead."
+        // rageterm on the host, unwrapped on the phone from 24 typed words.
+        // Import (which re-wraps to this device's keys) needs a key enrolled
+        // here, and this journey deliberately enrols none, so the unwrap is
+        // asserted through the same repository call import makes per item.
+        journal.step("unwrap the item with the phrase") {
+            val repo = checkNotNull(ragewarden.ragedroid.data.VaultBridge.repository()) { "no repository bound" }
+            val id = repo.snapshot().single { it.name == item }.id
+            val opened = kotlinx.coroutines.runBlocking { repo.decryptWithRecoveryPhrase(id, phrase) }
+            check(opened.isSuccess && String(opened.getOrThrow(), Charsets.UTF_8) == secret) {
+                "the phrase did not unwrap '$item' to '$secret': ${opened.exceptionOrNull()}"
+            }
+            val decoy = kotlinx.coroutines.runBlocking { repo.decryptWithRecoveryPhrase(id, decoyPhrase) }
+            check(decoy.isFailure) {
+                "A PHRASE THAT IS NOT A RECIPIENT OPENED '$item'. Everything above is void until " +
+                    "this is explained."
+            }
         }
 
         // --- fail-closed on write -------------------------------------------
@@ -586,21 +534,6 @@ class JourneyTest {
         }
     }
 
-    /**
-     * Tap the item's row on the recover screen.
-     *
-     * `performScrollTo` is not decoration. The row is in a LazyColumn under a
-     * 160dp phrase field with the soft keyboard up; measured on a 1080x2400
-     * emulator it cleared the IME by 24px with 100px of unscrolled content still
-     * below it. A shorter device, a taller keyboard, one more line of intro
-     * copy, or -- as happens later in this very journey -- a second item in the
-     * vault puts it under the keyboard, and the test then dies with "no node
-     * found", which reads like a product regression and is not one.
-     */
-    private fun tapItemRow() {
-        compose.onNodeWithText(item).performScrollTo().performClick()
-    }
-
     private data class VaultCounts(val items: Int, val protected: Int)
 
     /**
@@ -661,13 +594,11 @@ class JourneyTest {
          */
         const val REVEAL_TIMEOUT_MS = 2_500L
 
-        /**
-         * RecoverFromPhraseScreen's refusal, minus the item name it is prefixed
-         * with. Matched as a substring so the item name does not have to be
-         * spliced in, but matched by value so a screen that silently does
-         * nothing cannot pass for one that refused.
-         */
-        const val REFUSAL_TOAST = "can't be unlocked by this phrase"
+        /** The check screen's verdict on a valid phrase that is not this account's. */
+        const val DECOY_VERDICT = "not one of this account's recovery keys"
+
+        /** The check screen's verdict on one of this account's recovery keys. */
+        const val MATCH_VERDICT = "That is your recovery key"
 
         /** AddItemScreen's warning under the recipient chips. */
         const val UNOPENABLE_WARNING = "None of these are keys this device can unlock with."

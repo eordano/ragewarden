@@ -49,13 +49,14 @@ class HardwareTapCoordinator(
      * Identity set for this surface. Cheap and side-effect free; safe to call
      * during composition to decide what the prompt should say.
      */
-    fun identitySet(onlyRecipientIds: Set<String>? = null): IdentitySet =
+    fun identitySet(onlyRecipientIds: Set<String>? = null, purpose: String? = null): IdentitySet =
         IdentityResolver.resolve(
             recipientStore = recipientStore,
             accountId = accountId,
             activity = activity,
             pinProvider = if (activity == null) null else ::collectPin,
             onlyRecipientIds = onlyRecipientIds,
+            purpose = purpose,
         )
 
     /**
@@ -76,7 +77,7 @@ class HardwareTapCoordinator(
         onlyRecipientIds: Set<String>? = null,
         decrypt: suspend (List<KotlinIdentity>) -> ByteArray,
     ): ByteArray {
-        val set = identitySet(onlyRecipientIds)
+        val set = identitySet(onlyRecipientIds, purpose = purpose)
         if (set.isEmpty) {
             throw NoUsableIdentityException(
                 skipped = set.skipped,
@@ -84,7 +85,7 @@ class HardwareTapCoordinator(
                     append("No recipient on this device can unlock this item.")
                     set.skipped.forEach { append("\n• ${it.label}: ${it.reason}") }
                     if (set.skipped.isEmpty()) {
-                        append(" Enrol a key, or use Settings -> Recover from phrase.")
+                        append(" Enrol a key, or use Settings -> Import recovery phrase.")
                     }
                 },
             )

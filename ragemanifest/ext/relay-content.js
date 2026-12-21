@@ -1,9 +1,3 @@
-/*
- * Runs only on https://ragewarden.decent.foundation/prf (the passkey relay).
- * It carries the worker's request into the page and the page's answer back:
- * the nonce in the URL fragment names the request, and the worker accepts an
- * answer only from the tab it opened, for that nonce, before its deadline.
- */
 (() => {
     const api = (typeof browser !== 'undefined' && browser.runtime) ? browser : chrome;
     const REQUEST = 'ragewarden-prf-request';

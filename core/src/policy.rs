@@ -12,7 +12,7 @@
 //! can only be wrapped to by a client that can evaluate the authenticator's PRF
 //! *at wrap time*, which means physically holding the authenticator. No client
 //! can wrap to a passkey that lives on someone else's device. Everything else --
-//! Software, Recovery, YubiKey PIV, StrongBox -- is an asymmetric public-key
+//! Software, Recovery, DevicePq, YubiKey PIV -- is an asymmetric public-key
 //! operation that every client can and MUST perform.
 
 use serde::{Deserialize, Serialize};
@@ -113,7 +113,7 @@ pub fn requires_local_authenticator(r: &Recipient) -> bool {
 fn is_known_kind(kind: &str) -> bool {
     matches!(
         kind,
-        kinds::STRONG_BOX
+        kinds::DEVICE_PQ
             | kinds::YUBIKEY
             | kinds::FIDO2
             | kinds::PASSKEY_PRF
@@ -130,7 +130,15 @@ fn is_known_kind(kind: &str) -> bool {
 /// [`select_encrypt_recipients`] regardless of how it stores things.
 pub fn merge_entries(registry: &[WireEntry], local: &[WireEntry]) -> Vec<WireEntry> {
     let mut out: Vec<WireEntry> = Vec::with_capacity(registry.len() + local.len());
-    for e in registry.iter().chain(local.iter()) {
+    // First-wins within `registry` so an appended duplicate id cannot shadow an
+    // earlier legitimate entry (consistent with `select_encrypt_recipients`).
+    for e in registry {
+        if !out.iter().any(|x| x.id == e.id) {
+            out.push(e.clone());
+        }
+    }
+    // Local device entries authoritatively override registry entries of the same id.
+    for e in local {
         match out.iter_mut().find(|x| x.id == e.id) {
             Some(slot) => *slot = e.clone(),
             None => out.push(e.clone()),
@@ -204,6 +212,13 @@ pub fn select_for_encrypt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HybridPqIdentity;
+
+    fn pq_key(seed: u8) -> String {
+        HybridPqIdentity::from_seed([seed; 32])
+            .armored_pubkey()
+            .into_inner()
+    }
 
     fn entry(id: &str, kind: &str, created_at: i64) -> WireEntry {
         WireEntry {
@@ -216,20 +231,17 @@ mod tests {
             piv_pubkey: None,
             piv_serial: None,
             piv_slot: None,
-            keystore_pubkey: None,
-            keystore_handle: None,
             fido2_credential_id: None,
             fido2_rp_id: None,
             fido2_salt: None,
             recovery_armored_pubkey: None,
-            stanza_version: None,
             attestation_public_key: None,
         }
     }
 
-    fn software(id: &str, at: i64, pubkey: &str) -> WireEntry {
+    fn software(id: &str, at: i64, seed: u8) -> WireEntry {
         let mut e = entry(id, kinds::SOFTWARE, at);
-        e.recovery_armored_pubkey = Some(pubkey.into());
+        e.recovery_armored_pubkey = Some(pq_key(seed));
         e
     }
 
@@ -246,14 +258,14 @@ mod tests {
     }
 
     #[test]
-    fn software_and_recovery_are_both_selected() {
-        let entries = vec![software("sw", 1, "age1sw"), {
-            let mut e = entry("rec", kinds::RECOVERY, 2);
-            e.recovery_armored_pubkey = Some("age1rec".into());
-            e
-        }];
+    fn software_recovery_and_device_pq_are_all_selected() {
+        let mut rec = entry("rec", kinds::RECOVERY, 2);
+        rec.recovery_armored_pubkey = Some(pq_key(2));
+        let mut dev = entry("dev", kinds::DEVICE_PQ, 3);
+        dev.recovery_armored_pubkey = Some(pq_key(3));
+        let entries = vec![software("sw", 1, 1), rec, dev];
         let sel = select_encrypt_recipients(&entries, &LocalAuthenticators::none());
-        assert_eq!(sel.recipients.len(), 2, "{sel:?}");
+        assert_eq!(sel.recipients.len(), 3, "{sel:?}");
         assert!(sel.skipped.is_empty());
     }
 
@@ -274,14 +286,13 @@ mod tests {
 
     #[test]
     fn default_encrypt_off_and_malformed_are_distinguishable() {
-        let mut off = software("off", 1, "age1x");
+        let mut off = software("off", 1, 10);
         off.default_encrypt = false;
 
-        let mut bad = entry("bad", kinds::STRONG_BOX, 2);
-        bad.keystore_pubkey = Some("00".repeat(32));
-        bad.keystore_handle = Some("h".into());
+        let mut bad = entry("bad", kinds::DEVICE_PQ, 2);
+        bad.recovery_armored_pubkey = Some("age1classicalnotallowed".into());
 
-        let unknown = entry("weird", "SomethingElse", 3);
+        let unknown = entry("weird", "StrongBox", 3);
 
         let sel = select_encrypt_recipients(&[off, bad, unknown], &LocalAuthenticators::none());
         assert!(sel.recipients.is_empty());
@@ -298,21 +309,22 @@ mod tests {
 
     #[test]
     fn merge_prefers_local_copy_and_orders_canonically() {
-        let reg = vec![software("a", 20, "age1stale"), software("b", 10, "age1b")];
-        let local = vec![software("a", 20, "age1fresh")];
+        let reg = vec![software("a", 20, 1), software("b", 10, 2)];
+        let fresh_key = pq_key(3);
+        let local = vec![software("a", 20, 3)];
         let merged = merge_entries(&reg, &local);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].id, "b", "ordered by created_at");
         assert_eq!(
             merged[1].recovery_armored_pubkey.as_deref(),
-            Some("age1fresh")
+            Some(fresh_key.as_str())
         );
     }
 
     #[test]
     fn merge_order_does_not_change_the_selection() {
-        let a = software("a", 5, "age1a");
-        let b = software("b", 1, "age1b");
+        let a = software("a", 5, 1);
+        let b = software("b", 1, 2);
         let one = select_encrypt_recipients(
             &merge_entries(&[a.clone(), b.clone()], &[]),
             &LocalAuthenticators::none(),
@@ -324,8 +336,17 @@ mod tests {
 
     #[test]
     fn duplicate_ids_are_selected_once() {
-        let e = software("dup", 1, "age1dup");
+        let e = software("dup", 1, 1);
         let sel = select_encrypt_recipients(&[e.clone(), e], &LocalAuthenticators::none());
         assert_eq!(sel.recipients.len(), 1);
+    }
+
+    #[test]
+    fn merge_keeps_first_registry_entry_on_duplicate_id() {
+        let first = software("dup", 1, 1);
+        let rogue_second = software("dup", 2, 99);
+        let merged = merge_entries(&[first.clone(), rogue_second], &[]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].recovery_armored_pubkey, first.recovery_armored_pubkey);
     }
 }

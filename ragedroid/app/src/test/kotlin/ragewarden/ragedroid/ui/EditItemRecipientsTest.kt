@@ -1,5 +1,6 @@
 package ragewarden.ragedroid.ui
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -8,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.test.core.app.ApplicationProvider
 import kotlinx.collections.immutable.ImmutableList
 import org.junit.Before
 import org.junit.Rule
@@ -15,6 +17,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import ragewarden.ragedroid.R
 import ragewarden.ragedroid.model.Recipient
 import ragewarden.ragedroid.model.VaultItem
 import ragewarden.ragedroid.ui.screens.EditItemScreen
@@ -45,9 +48,11 @@ class EditItemRecipientsTest {
     @get:Rule
     val composeRule = createComposeRule()
 
+    private val context: Context get() = ApplicationProvider.getApplicationContext()
+
     private val yubi = DescriptorFixture.yubiKey("Maya YubiKey", 0x07)
     private val spare = DescriptorFixture.yubiKey("Spare YubiKey", 0x21)
-    private val box = DescriptorFixture.strongBox("Pixel StrongBox", "ragewarden-keystore-fixture")
+    private val box = DescriptorFixture.devicePq("Pixel PQ", "ragewarden-device-pq-fixture")
 
     private val live = DescriptorFixture.live(yubi, spare, box)
 
@@ -82,7 +87,7 @@ class EditItemRecipientsTest {
         val item = DescriptorFixture.protectedItem("Stripe Dashboard", wrappedTo = listOf(yubi))
         render(item)
 
-        composeRule.onNodeWithText("RECIPIENTS · VIEW ONLY").assertIsDisplayed()
+        composeRule.onNodeWithText(context.getString(R.string.recipients_view_only).uppercase()).assertIsDisplayed()
         composeRule.onNodeWithText(yubi.name).assertIsDisplayed()
         // The row's own fingerprint, not just its name: this is the recipient
         // whose stanza is in the header, not merely "a recipient rendered".
@@ -103,26 +108,20 @@ class EditItemRecipientsTest {
     }
 
     /**
-     * The control. An item wrapped only to software/paper keys genuinely has no
-     * nameable recipient, so an empty list is correct here -- and an empty list
-     * is what the broken comparison produced for every item. Without this case
-     * the tests above would only claim "the list is non-empty", which a screen
-     * that listed every enrolled recipient regardless of the header would also
-     * satisfy.
+     * The control. An item wrapped only to passphrase keys genuinely has no
+     * nameable recipient, so an empty list is correct here.
      */
     @Test
     fun an_item_no_enrolled_key_is_named_in_lists_nobody() {
-        val item = DescriptorFixture.protectedItem("Paper-only Cipher", anonymous = 2)
+        val item = DescriptorFixture.protectedItem("Passphrase-only Cipher", anonymous = 2)
         render(item)
 
-        composeRule.onNodeWithText("RECIPIENTS · VIEW ONLY").assertIsDisplayed()
+        composeRule.onNodeWithText(context.getString(R.string.recipients_view_only).uppercase()).assertIsDisplayed()
         composeRule.onNodeWithText(yubi.name).assertDoesNotExist()
         composeRule.onNodeWithText(spare.name).assertDoesNotExist()
         composeRule.onNodeWithText(box.name).assertDoesNotExist()
-        // ...and it says so, rather than implying the item has no recipients.
         composeRule.onNodeWithText(
-            "Any one of these can open it. 2 software or paper key(s) can open it too, " +
-                "but an item does not record which, so they cannot be listed here.",
+            context.getString(R.string.any_one_of_these_can_open, 2),
         ).assertIsDisplayed()
     }
 
@@ -131,6 +130,6 @@ class EditItemRecipientsTest {
     fun an_unprotected_item_has_no_recipients_section() {
         render(DescriptorFixture.plainItem("Family WiFi"))
 
-        composeRule.onNodeWithText("RECIPIENTS · VIEW ONLY").assertDoesNotExist()
+        composeRule.onNodeWithText(context.getString(R.string.recipients_view_only).uppercase()).assertDoesNotExist()
     }
 }

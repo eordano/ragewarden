@@ -244,9 +244,9 @@ fn cipher_from_in(id: &str, cipher_in: sync::CipherIn) -> Cipher {
 fn snapshot_flags_decryptability_and_hides_internal_items() {
     let session = make_session();
 
-    let identity = age::x25519::Identity::generate();
-    let local_pubkey = identity.to_public().to_string();
-    let armored_pubkey = ragewarden_core::ArmoredAgeRecipient::from_trusted(local_pubkey.clone());
+    let identity = ragewarden_core::SoftwareIdentity::generate();
+    let armored_pubkey = identity.armored_pubkey();
+    let local_pubkey = armored_pubkey.as_str().to_string();
     let blob = core_encrypt(
         b"payload",
         &[Recipient::SoftwarePassphrase { armored_pubkey }],
@@ -260,7 +260,6 @@ fn snapshot_flags_decryptability_and_hides_internal_items() {
             public_key: [9u8; 32],
             serial: 1,
             slot: 0x9a,
-            stanza_version: 1,
         }],
     )
     .expect("encrypt");
@@ -345,9 +344,8 @@ fn snapshot_carries_raw_cipher_for_round_trip_to_decrypt() {
     let session = make_session();
 
     let plaintext = b"correct-horse-battery-staple";
-    let identity = age::x25519::Identity::generate();
-    let armored_pubkey =
-        ragewarden_core::ArmoredAgeRecipient::from_trusted(identity.to_public().to_string());
+    let identity = ragewarden_core::SoftwareIdentity::generate();
+    let armored_pubkey = identity.armored_pubkey();
     let blob = core_encrypt(
         plaintext,
         &[Recipient::SoftwarePassphrase { armored_pubkey }],

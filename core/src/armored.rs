@@ -6,6 +6,9 @@ use zeroize::Zeroizing;
 pub enum ArmoredKeyError {
     #[error("expected prefix `{expected}`; got `{got}`")]
     WrongPrefix { expected: &'static str, got: String },
+
+    #[error("mlkem768 is not accepted; use mlkem1024x25519-sha512")]
+    ForbiddenMlkem768,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -18,9 +21,12 @@ impl ArmoredAgeRecipient {
     }
 
     pub fn try_new(s: String) -> Result<Self, ArmoredKeyError> {
-        if !s.starts_with("age1") {
+        if crate::hybrid_pq::is_forbidden_mlkem768_key(&s) {
+            return Err(ArmoredKeyError::ForbiddenMlkem768);
+        }
+        if !s.starts_with("age1mlkem1024x255191") {
             return Err(ArmoredKeyError::WrongPrefix {
-                expected: "age1",
+                expected: "age1mlkem1024x255191",
                 got: prefix_sample(&s),
             });
         }
@@ -61,9 +67,12 @@ impl ArmoredAgeSecret {
     }
 
     pub fn try_new(s: String) -> Result<Self, ArmoredKeyError> {
-        if !s.starts_with("AGE-SECRET-KEY-1") {
+        if crate::hybrid_pq::is_forbidden_mlkem768_key(&s) {
+            return Err(ArmoredKeyError::ForbiddenMlkem768);
+        }
+        if !s.starts_with("AGE-SECRET-KEY-MLKEM1024X25519-1") {
             return Err(ArmoredKeyError::WrongPrefix {
-                expected: "AGE-SECRET-KEY-1",
+                expected: "AGE-SECRET-KEY-MLKEM1024X25519-1",
                 got: prefix_sample(&s),
             });
         }
@@ -101,35 +110,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recipient_try_new_accepts_age1_prefix() {
-        let s = "age1xyz000".to_string();
+    fn recipient_try_new_accepts_hybrid_pq_prefix_only() {
+        let s = "age1mlkem1024x255191qqqq".to_string();
         let r = ArmoredAgeRecipient::try_new(s.clone()).unwrap();
         assert_eq!(r.as_str(), s);
     }
 
     #[test]
-    fn recipient_try_new_rejects_other_prefix() {
-        assert!(ArmoredAgeRecipient::try_new("AGE-SECRET-KEY-1xyz".into()).is_err());
+    fn recipient_try_new_rejects_classical_and_other_prefixes() {
+        assert!(ArmoredAgeRecipient::try_new("age1xyz000".into()).is_err());
+        assert!(ArmoredAgeRecipient::try_new("AGE-SECRET-KEY-MLKEM1024X25519-1XYZ".into()).is_err());
         assert!(ArmoredAgeRecipient::try_new("not-armored".into()).is_err());
     }
 
     #[test]
-    fn secret_try_new_accepts_age_secret_prefix() {
-        let s = "AGE-SECRET-KEY-1FAKE".to_string();
+    fn secret_try_new_accepts_hybrid_pq_secret_prefix_only() {
+        let s = "AGE-SECRET-KEY-MLKEM1024X25519-1FAKE".to_string();
         let sec = ArmoredAgeSecret::try_new(s.clone()).unwrap();
         assert_eq!(sec.expose_secret(), s);
     }
 
     #[test]
-    fn secret_try_new_rejects_pubkey_prefix() {
-        assert!(ArmoredAgeSecret::try_new("age1xyz".into()).is_err());
+    fn secret_try_new_rejects_classical_and_pubkey_prefixes() {
+        assert!(ArmoredAgeSecret::try_new("AGE-SECRET-KEY-1FAKE".into()).is_err());
+        assert!(ArmoredAgeSecret::try_new("age1mlkem1024x255191xyz".into()).is_err());
     }
 
     #[test]
     fn recipient_serde_round_trip_is_transparent() {
-        let r = ArmoredAgeRecipient::from_trusted("age1abc".into());
+        let r = ArmoredAgeRecipient::from_trusted("age1mlkem1024x255191abc".into());
         let json = serde_json::to_string(&r).unwrap();
-        assert_eq!(json, "\"age1abc\"");
+        assert_eq!(json, "\"age1mlkem1024x255191abc\"");
         let back: ArmoredAgeRecipient = serde_json::from_str(&json).unwrap();
         assert_eq!(back, r);
     }

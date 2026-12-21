@@ -27,7 +27,7 @@ class MockHardwareFenceTest {
         assumeTrue(System.getenv(MockHardware.ENV_VAR) != "1")
         System.clearProperty(MockHardware.ENV_VAR)
         val failures = listOf<() -> Any>(
-            { AndroidKeystoreIdentity.enrollMock() },
+            { DevicePqIdentity.enrollMock() },
             { Fido2HmacIdentity.enrollMock() },
         )
         failures.forEach { factory ->

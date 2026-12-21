@@ -57,8 +57,8 @@ fun TapFailureScreen(
     val c = rageColors
     val copy = failureCopy(kind)
     val tone = when (copy.tone) {
-        Tone.Danger -> ToneColors(bg = c.dangerStrong, fg = Color(0xFFFAF6EE))
-        Tone.Warning -> ToneColors(bg = c.warning, fg = Color(0xFF1A140A))
+        Tone.Danger -> ToneColors(bg = c.dangerStrong, fg = c.onFilled)
+        Tone.Warning -> ToneColors(bg = c.warning, fg = c.onWarning)
         Tone.Muted -> ToneColors(bg = c.tile, fg = c.fgEmphasis)
     }
 

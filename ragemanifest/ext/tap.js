@@ -1,10 +1,5 @@
-import { loadSession } from './glue/storage.js';
-import { unlockCipherField, isUserDecline, NoHardwareError } from './glue/unlock.js';
-import { backendIsMock } from './glue/hardware-tap.js';
-import { assertReleaseSafe } from './glue/build-flags.js';
-import { init as initWasm } from './glue/crypto.js';
-import { registryEntries } from './glue/inventory.js';
-import { relayCredentialsFromRegistry } from './glue/prf-relay.js';
+import { BUILD_FLAGS, assertReleaseSafe } from './glue/build-flags.js';
+import { icon } from './popup/ui.js';
 
 assertReleaseSafe();
 
@@ -15,11 +10,20 @@ const el = id => document.getElementById(id);
 let requestId = null;
 let request = null;
 let settled = false;
+let unlockBundlePromise = null;
+
+const ACTION_META = {
+    autofill: { verb: 'Fill', glyph: 'fill' },
+    fill: { verb: 'Fill', glyph: 'fill' },
+    copy: { verb: 'Copy', glyph: 'copy' },
+    reveal: { verb: 'Reveal', glyph: 'eye' },
+    totp: { verb: 'Code', glyph: 'eye' },
+};
 
 function send(message) {
     return new Promise((resolve, reject) => {
         if (!api) {
-            reject(new Error('no extension runtime available in this context'));
+            reject(new Error('Extension unavailable'));
             return;
         }
         try {
@@ -32,46 +36,63 @@ function send(message) {
     });
 }
 
+function preloadUnlockBundle() {
+    if (!unlockBundlePromise) {
+        unlockBundlePromise = Promise.all([
+            import('./glue/storage.js'),
+            import('./glue/unlock.js'),
+            import('./glue/hardware-tap.js'),
+            import('./glue/crypto.js'),
+            import('./glue/inventory.js'),
+            import('./glue/prf-relay.js'),
+        ]).then(([storage, unlock, hw, crypto, inventory, relay]) => {
+            const wasmPromise = crypto.init().catch(() => null);
+            const sessionPromise = storage.loadSession().catch(() => null);
+            const invPromise = unlock.hardwareInventory().catch(() => null);
+            return { storage, unlock, hw, crypto, inventory, relay, wasmPromise, sessionPromise, invPromise };
+        });
+    }
+    return unlockBundlePromise;
+}
+
 function setStatus(text, isError = false) {
     const s = el('status');
     s.textContent = text || '';
     s.classList.toggle('err', !!isError);
 }
 
-function renderMockBanner() {
-    if (!backendIsMock()) return;
+function renderMockBanner(isMock) {
+    if (!isMock) return;
     const b = el('mock-banner');
-    b.textContent = 'MOCK HARDWARE TAP -- NO PHYSICAL DEVICE IS INVOLVED. '
-        + 'THIS BUILD IS NOT SAFE FOR REAL SECRETS.';
+    b.textContent = 'MOCK TAP — NO HARDWARE';
     b.classList.add('on');
-    document.title = 'Ragewarden -- MOCK TAP (NOT SECURE)';
+    document.title = 'Ragewarden — MOCK TAP';
 }
 
 function renderRequest(req) {
-    el('action').textContent = req.action || 'reveal';
+    const key = String(req.action || 'reveal').toLowerCase();
+    const meta = ACTION_META[key] || { verb: req.action || 'Reveal', glyph: 'eye' };
+    el('action').textContent = key;
+    el('headline').textContent = meta.verb;
+    const icoHost = el('action-icon');
+    icoHost.replaceChildren(icon(meta.glyph, 18));
     el('item').textContent = req.cipherName || req.cipherId || '--';
     el('destination').textContent = req.destination;
+
     const p = el('protection');
     if (req.rage) {
-        p.textContent = 'hardware-encrypted (your tap derives the key)';
         p.className = 'hard';
-        el('authorize').textContent = 'Tap your key to decrypt';
+        p.replaceChildren(icon('pqShield', 15), document.createTextNode('Passkey'));
     } else {
-        p.textContent = 'NOT hardware-encrypted -- the tap only authorizes release';
         p.className = 'soft';
-        el('authorize').textContent = 'Tap your key to authorize release';
+        p.replaceChildren(icon('unprotected', 15), document.createTextNode('Password only'));
     }
-    el('headline').textContent = `Authorize ${req.action || 'reveal'}`;
+    el('authorize').replaceChildren(icon('passkey', 15), document.createTextNode('Touch passkey'));
 }
 
 async function finishOk(plaintext, receipts) {
     settled = true;
-    await send({
-        kind: 'tap.complete',
-        requestId,
-        plaintext,
-        receipts,
-    });
+    await send({ kind: 'tap.complete', requestId, plaintext, receipts });
     plaintext.username = '';
     plaintext.password = '';
     window.close();
@@ -84,44 +105,40 @@ async function finishErr(code, message) {
     } catch {}
 }
 
-function tapLine() {
-    return backendIsMock()
-        ? 'Fabricating a MOCK tap (no device involved)...'
-        : 'Waiting for your security key...';
-}
-
 async function onAuthorize() {
     el('authorize').disabled = true;
     el('cancel').disabled = true;
-    setStatus(tapLine());
+    const bundle = await preloadUnlockBundle();
+    setStatus(bundle.hw.backendIsMock() ? 'Running mock tap…' : 'Touch passkey…');
     try {
-        const session = await loadSession();
-        if (!session) throw new Error('Ragewarden is locked -- unlock it from the toolbar first');
-        const out = await unlockCipherField({
+        const [session] = await Promise.all([
+            bundle.sessionPromise.then(s => s || bundle.storage.loadSession()),
+            bundle.wasmPromise,
+            bundle.invPromise,
+        ]);
+        if (!session) throw new Error('Vault locked. Unlock from toolbar.');
+        const out = await bundle.unlock.unlockCipherField({
             session,
             cipher: request.cipher,
             fieldName: request.fieldName || 'password',
-            relayCredentials: async () => relayCredentialsFromRegistry(
-                await registryEntries(await initWasm(), session)),
+            stanzaSummary: request.stanzaSummary || null,
+            relayCredentials: async () => bundle.relay.relayCredentialsFromRegistry(
+                await bundle.inventory.registryEntries(await bundle.crypto.init(), session)),
             action: request.action,
             destination: request.destination,
             origin: request.origin,
             cipherId: request.cipherId,
         });
-        const plaintext = {
-            username: request.username || '',
-            password: out.value,
-        };
-        await finishOk(plaintext, out.receipts);
+        await finishOk({ username: request.username || '', password: out.value }, out.receipts);
     } catch (err) {
         const message = (err && err.message) || String(err);
-        if (isUserDecline(err)) {
-            setStatus('Cancelled at the authenticator. Nothing was released.', true);
-            await finishErr('tap_declined', 'user declined at the authenticator');
+        if (bundle.unlock.isUserDecline(err)) {
+            setStatus('Cancelled. Nothing released.', true);
+            await finishErr('tap_declined', 'declined');
             closeSoon();
             return;
         }
-        const code = nonRetryableCode(err);
+        const code = nonRetryableCode(err, bundle.unlock.NoHardwareError);
         setStatus(message, true);
         if (code) {
             await finishErr(code, message);
@@ -139,8 +156,8 @@ async function onAuthorize() {
 
 const NON_RETRYABLE = new Set(['no_hardware', 'no_identity_available', 'no_matching_identity']);
 
-function nonRetryableCode(err) {
-    if (err instanceof NoHardwareError) return 'no_hardware';
+function nonRetryableCode(err, NoHardwareErrorCtor) {
+    if (NoHardwareErrorCtor && err instanceof NoHardwareErrorCtor) return 'no_hardware';
     const code = err && err.code;
     if (NON_RETRYABLE.has(code)) return code;
     if (/none on this device|matched any stanza/.test(String((err && err.message) || ''))) {
@@ -162,7 +179,7 @@ function offerEnrolment() {
     const b = document.createElement('button');
     b.id = 'enrol';
     b.type = 'button';
-    b.textContent = 'Enrol a passkey';
+    b.textContent = 'Enroll passkey';
     b.addEventListener('click', () => {
         const url = api.runtime.getURL('popup/index.html');
         if (api.tabs && api.tabs.create) api.tabs.create({ url });
@@ -173,44 +190,42 @@ function offerEnrolment() {
 }
 
 async function main() {
-    renderMockBanner();
+    renderMockBanner(BUILD_FLAGS.forceMockTap === true);
     const params = new URLSearchParams(location.search);
     requestId = params.get('req');
     if (!requestId) {
-        setStatus('missing request id', true);
+        setStatus('Missing request.', true);
         return;
     }
+    const bundleWarm = preloadUnlockBundle();
     let claim;
     try {
         claim = await send({ kind: 'tap.claim', requestId });
     } catch (e) {
-        setStatus(`could not reach the extension worker: ${(e && e.message) || e}`, true);
+        setStatus(`Worker unreachable: ${(e && e.message) || e}`, true);
         return;
     }
     if (!claim || !claim.ok) {
-        setStatus((claim && claim.error) || 'this authorization request is no longer valid', true);
+        setStatus((claim && claim.error) || 'Request expired.', true);
         return;
     }
     request = claim.request;
-    // The hostname is now the one fact in this window that decides whether to
-    // tap, so a request that cannot name one is not authorizable. Every real
-    // caller carries it (background.js derives it from the sender's origin);
-    // rendering "--" in its place would ask the user to authorize "some page".
     if (!request.destination) {
-        setStatus(
-            'this authorization request names no destination -- refusing to authorize it',
-            true,
-        );
+        setStatus('Missing origin. Refused.', true);
         return;
     }
     renderRequest(request);
     el('authorize').disabled = false;
+    try { performance.mark('rw:tap:ready'); } catch {}
     el('authorize').addEventListener('click', onAuthorize);
     el('authorize').focus();
     el('cancel').addEventListener('click', async () => {
-        if (!settled) await finishErr('tap_cancelled', 'user cancelled in the Ragewarden prompt');
+        if (!settled) await finishErr('tap_cancelled', 'cancelled');
         window.close();
     });
+    bundleWarm.then(({ hw }) => {
+        if (hw.backendIsMock()) renderMockBanner(true);
+    }).catch(() => {});
 }
 
 window.addEventListener('pagehide', () => {
@@ -221,7 +236,7 @@ window.addEventListener('pagehide', () => {
             kind: 'tap.fail',
             requestId,
             code: 'tap_cancelled',
-            error: 'authorization window closed',
+            error: 'closed',
         });
     } catch {}
 });

@@ -6,10 +6,13 @@ export async function init() {
     if (wasmInitPromise) return wasmInitPromise;
 
     wasmInitPromise = (async () => {
-        const url = new URL('../wasm/ragemanifest.js', import.meta.url);
-        const mod = await import(url.href);
+        const jsUrl = new URL('../wasm/ragemanifest.js', import.meta.url);
+        const wasmUrl = new URL('../wasm/ragemanifest_bg.wasm', import.meta.url);
+        const wasmRespPromise = typeof fetch === 'function' ? fetch(wasmUrl).catch(() => null) : null;
+        const mod = await import(jsUrl.href);
         if (typeof mod.default === 'function') {
-            await mod.default();
+            const resp = wasmRespPromise ? await wasmRespPromise : null;
+            await mod.default(resp && resp.ok ? { module_or_path: resp } : { module_or_path: wasmUrl });
         }
         wasmModule = mod;
         return mod;
@@ -33,4 +36,8 @@ export async function moduleTag() {
 
 export function isReady() {
     return wasmModule !== null;
+}
+
+export function syncModule() {
+    return wasmModule;
 }

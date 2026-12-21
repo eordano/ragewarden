@@ -1,7 +1,5 @@
 package ragewarden.ragedroid.ui.screens
 
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,7 +21,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -46,11 +43,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.collections.immutable.ImmutableList
@@ -76,6 +71,7 @@ import ragewarden.ragedroid.ui.components.AppBar
 import ragewarden.ragedroid.ui.components.ButtonSize
 import ragewarden.ragedroid.ui.components.ButtonVariant
 import ragewarden.ragedroid.ui.components.Field
+import ragewarden.ragedroid.ui.components.ProtectFieldRow
 import ragewarden.ragedroid.ui.components.FolderOption
 import ragewarden.ragedroid.ui.components.IconBtn
 import ragewarden.ragedroid.ui.components.MoveToFolderSheet
@@ -504,7 +500,7 @@ fun AddItemScreen(
                         }
                     }
                     Field(label = stringResource(R.string.notes)) {
-                        MultilineInput(value = notes, onValueChange = { notes = it }, placeholder = "", mono = false, minLines = 3)
+                        TextInput(value = notes, onValueChange = { notes = it }, minLines = 3, textStyle = NotePlainStyle)
                     }
                     if (protect) {
                         ProtectFieldRow(label = stringResource(R.string.protect_the_notes), checked = protectNotes, onChange = { protectNotes = it })
@@ -558,12 +554,12 @@ fun AddItemScreen(
                         label = stringResource(R.string.note),
                         hint = stringResource(R.string.plaintext_encrypted_under_your_recipients_no),
                     ) {
-                        MultilineInput(
+                        TextInput(
                             value = notes,
                             onValueChange = { notes = it },
                             placeholder = stringResource(R.string.anything_that_should_never_be_in),
-                            mono = false,
                             minLines = 8,
+                            textStyle = NotePlainStyle,
                         )
                     }
                 }
@@ -630,12 +626,13 @@ fun AddItemScreen(
                         label = stringResource(R.string.private_key),
                         hint = stringResource(R.string.paste_an_openssh_private_key_its),
                     ) {
-                        MultilineInput(
+                        TextInput(
                             value = sshPriv,
                             onValueChange = { sshPriv = it },
                             placeholder = stringResource(R.string.paste_an_openssh_private_key),
                             mono = true,
                             minLines = 5,
+                            textStyle = NoteMonoStyle,
                         )
                     }
                     Field(label = stringResource(R.string.passphrase), hint = stringResource(R.string.stored_only_when_the_key_is)) {
@@ -797,7 +794,7 @@ private fun ProtectSwitch(on: Boolean) {
             modifier = Modifier
                 .offset(x = knobOffset, y = 2.dp)
                 .size(20.dp)
-                .background(Color(0xFFFAF6EE), RoundedCornerShape(10.dp)),
+                .background(c.onFilled, RoundedCornerShape(10.dp)),
         )
     }
 }
@@ -919,7 +916,7 @@ private fun UnopenableSaveDialog(
                 // Precise about *why*: a paper identity enrolled here is in the
                 // set and is still not something this screen can promise a
                 // reveal from -- IdentityResolver deliberately refuses it outside
-                // Settings -> Recover from phrase.
+                // Settings -> Import recovery phrase.
                 text = androidx.compose.ui.res.pluralStringResource(R.plurals.no_recipient_unlocks_here, targets.size, targets.size, names),
                 style = RageType.body.copy(fontSize = 14.sp, lineHeight = 20.sp),
                 color = c.fgPrimary,
@@ -997,7 +994,7 @@ private fun RecipientChip(name: String, kind: RecipientKind, local: Boolean) {
         RecipientKind.YubiKey -> c.accent
         RecipientKind.Fido2 -> c.info
         RecipientKind.PasskeyPrf -> c.info
-        RecipientKind.StrongBox -> c.success
+        RecipientKind.DevicePq -> c.success
         RecipientKind.Recovery -> c.warning
         RecipientKind.Software -> c.fgSecondary
     }
@@ -1024,44 +1021,6 @@ private fun RecipientChip(name: String, kind: RecipientKind, local: Boolean) {
                 fontWeight = FontWeight.Medium,
             ),
             color = if (local) c.fgEmphasis else c.fgSecondary,
-        )
-    }
-}
-
-@Composable
-private fun MultilineInput(
-    value: String,
-    onValueChange: (String) -> Unit,
-    placeholder: String,
-    mono: Boolean,
-    minLines: Int,
-) {
-    val c = rageColors
-    val style = if (mono) NoteMonoStyle.copy(color = c.fgPrimary) else NotePlainStyle.copy(color = c.fgPrimary)
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(c.surfaceSunken, RoundedCornerShape(8.dp))
-            .border(1.dp, c.border, RoundedCornerShape(8.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-    ) {
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            textStyle = style,
-            cursorBrush = SolidColor(c.accent),
-            visualTransformation = VisualTransformation.None,
-            minLines = minLines,
-            modifier = Modifier.fillMaxWidth(),
-            decorationBox = { inner ->
-                if (value.isEmpty()) {
-                    Text(
-                        text = placeholder,
-                        style = style.copy(color = c.fgSecondary),
-                    )
-                }
-                inner()
-            },
         )
     }
 }
@@ -1155,19 +1114,4 @@ internal fun typedFields(
     if (nonEmpty.isEmpty()) return TypedFields(itemKind, emptyMap(), emptyMap(), uiString(R.string.not_saved_has_nothing_to_save, uiString(kind.label)))
     val secrets = if (protect) nonEmpty.filterKeys { it in ragewarden.ragedroid.data.ItemFields.defaultProtected(itemKind) } else emptyMap()
     return TypedFields(itemKind, nonEmpty - secrets.keys - "passphrase", secrets)
-}
-
-/** "Also keep this field behind the tap" for one more field of a protected login. */
-@Composable
-private fun ProtectFieldRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .toggleable(value = checked, role = androidx.compose.ui.semantics.Role.Checkbox, onValueChange = onChange),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        androidx.compose.material3.Checkbox(checked = checked, onCheckedChange = null)
-        Text(text = label, style = RageType.caption, color = rageColors.fgPrimary, modifier = Modifier.padding(start = 12.dp))
-    }
 }

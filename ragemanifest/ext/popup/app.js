@@ -1,48 +1,155 @@
-/**
- * The Ragewarden popup.
- *
- * Everything on screen here comes from `window.RagewardenVault` (the glue in
- * ../glue/), including the decrypted item list (`items()`, `folders()`). There is no sample data in this
- * directory and no code path that substitutes a placeholder when a bridge call
- * fails: a failure is shown as a failure.
- *
- * design/ is the visual prototype and is not shipped. Its tokens
- * (colors_and_type.css + fonts) are, and that is the whole of the relationship.
- */
 
 import {
-    banner, button, clear, createToaster, errorText, eyebrow, field, h,
-    initials, relTime, row, sheet, textInput,
+    auditDrawer, banner, button, clear, createToaster, errorText, field, h,
+    icon, iconButton, initials, pairingBridge, relTime, row, sectionHeading,
+    sheet, textInput,
 } from './ui.js';
 import { writeClipboard } from '../glue/clipboard.js';
 import { siteMatchesOrigin } from '../glue/origin-match.js';
 import { pickDistinct } from './random.js';
 import { requestServerPermission } from '../glue/host-permission.js';
 import { ITEM_KINDS, fieldLabel, isTypedKind, primaryField } from '../glue/item-types.js';
+import { qrSvg } from '../glue/qr.js';
+import { PAIR_SESSION_TTL_MS, encodePubkeyFrames, shortSas } from '../glue/pairing.js';
 
+const PQ_ALG = 'mlkem1024x25519-sha512';
 const screenEl = document.getElementById('screen');
 const toast = createToaster(document.getElementById('toasts'));
+
+const EXPANDED_PREF_KEY = 'ragewarden.expanded';
+
+function isInToolbarPopup() {
+    try {
+        if (typeof chrome !== 'undefined' && chrome.extension && typeof chrome.extension.getViews === 'function') {
+            return chrome.extension.getViews({ type: 'popup' }).includes(window);
+        }
+    } catch {}
+    return false;
+}
+
+function readInitialExpanded() {
+    try {
+        const q = new URLSearchParams(location.search).get('expanded');
+        if (q === '1') return true;
+        if (q === '0') return false;
+    } catch {}
+    if (isInToolbarPopup()) return false;
+    try {
+        const saved = localStorage.getItem(EXPANDED_PREF_KEY);
+        if (saved === '0') return false;
+        if (saved === '1') return true;
+    } catch {}
+    return true;
+}
+
+function applyExpandedAttr(on) {
+    try {
+        document.documentElement.dataset.expanded = on ? '1' : '0';
+    } catch {}
+}
+
+let pendingDeepLink = (() => {
+    try {
+        const p = new URLSearchParams(location.search);
+        const route = p.get('route');
+        const id = p.get('id');
+        const pair = p.get('pair');
+        if (!route && !pair) return null;
+        return { route, id, pair };
+    } catch {
+        return null;
+    }
+})();
 
 const app = {
     route: 'boot',
     payload: null,
     unlocked: false,
+    expanded: readInitialExpanded(),
     init: { phase: 'starting', error: null, result: null },
     query: '',
     folder: null,
 };
+applyExpandedAttr(app.expanded);
+
+function setExpanded(on) {
+    app.expanded = !!on;
+    applyExpandedAttr(app.expanded);
+    try { localStorage.setItem(EXPANDED_PREF_KEY, app.expanded ? '1' : '0'); } catch {}
+    render();
+}
+
+function buildExpandedUrl(opts = {}) {
+    const base = (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function')
+        ? chrome.runtime.getURL('popup/index.html')
+        : `${location.origin}${location.pathname}`;
+    const u = new URL(base);
+    u.searchParams.set('expanded', '1');
+    const route = opts.route ?? (app.route && app.route !== 'boot' && app.route !== 'lock' ? app.route : 'vault');
+    if (route && route !== 'vault') u.searchParams.set('route', route);
+    const id = opts.id ?? (app.payload && app.payload.id ? app.payload.id : null);
+    if (id) u.searchParams.set('id', String(id));
+    if (opts.pair) u.searchParams.set('pair', String(opts.pair));
+    return u.toString();
+}
+
+async function openExpandedView(opts = {}) {
+    if (!isInToolbarPopup()) {
+        setExpanded(!app.expanded);
+        return;
+    }
+    const url = buildExpandedUrl(opts);
+    try {
+        if (typeof chrome !== 'undefined' && chrome.tabs && typeof chrome.tabs.create === 'function') {
+            let existing = [];
+            try {
+                existing = chrome.extension.getViews({ type: 'tab' })
+                    .filter(v => v !== window && v.location.pathname === location.pathname);
+            } catch {}
+            for (const view of existing) {
+                const tab = await new Promise(r => {
+                    try { view.chrome.tabs.getCurrent(t => r(t || null)); } catch { r(null); }
+                });
+                if (!tab) continue;
+                await chrome.tabs.update(tab.id, { url, active: true });
+                try { await chrome.windows.update(tab.windowId, { focused: true }); } catch {}
+                window.close();
+                return;
+            }
+            await chrome.tabs.create({ url, active: true });
+            window.close();
+            return;
+        }
+    } catch (err) {
+        toast.error(`Expand: ${errorText(err)}`);
+    }
+    setExpanded(!app.expanded);
+}
+
+function expandActionButton(opts = {}) {
+    const inPopup = isInToolbarPopup();
+    const glyph = (!inPopup && app.expanded) ? 'collapse' : 'expand';
+    const label = inPopup
+        ? 'Open expanded view'
+        : (app.expanded ? 'Compact view' : 'Expanded view');
+    return iconButton(glyph, label, () => openExpandedView(opts), { testId: 'expand-btn' });
+}
+
+const routeCleanups = new Set();
+function onCleanup(fn) { routeCleanups.add(fn); }
+function runCleanups() {
+    for (const fn of routeCleanups) { try { fn(); } catch {} }
+    routeCleanups.clear();
+}
 
 function bridge() {
     return (typeof window !== 'undefined' && window.RagewardenVault) || null;
 }
 
-/** Fail-closed accessor: a missing bridge method is an error, never a no-op. */
 function need(name) {
     const b = bridge();
     const fn = b && b[name];
-    if (typeof fn !== 'function') {
-        throw new Error(`the vault bridge does not expose ${name}() -- this build is incomplete`);
-    }
+    if (typeof fn !== 'function') throw new Error(`Missing bridge: ${name}`);
     return fn.bind(b);
 }
 
@@ -56,6 +163,8 @@ async function guard(label, promise) {
 }
 
 function go(route, payload = null) {
+    runCleanups();
+    if (route !== app.route) toast.clear();
     app.route = route;
     app.payload = payload;
     render();
@@ -75,54 +184,32 @@ function itemById(id) {
 
 function appBar(title, subtitle, opts = {}) {
     return h('div', { class: 'appbar' },
-        opts.back ? button('‹', opts.back, { variant: 'icon', title: 'Back' }) : null,
+        opts.back ? iconButton('back', 'Back', opts.back) : null,
         h('div', { class: 'appbar-titles' },
             h('div', { class: 'appbar-title', text: title }),
             subtitle ? h('div', { class: 'appbar-sub', text: subtitle }) : null),
         h('div', { class: 'appbar-actions' }, ...(opts.actions || [])));
 }
 
-function body(...kids) {
-    return h('div', { class: 'body' }, ...kids);
-}
+function body(...kids) { return h('div', { class: 'body' }, ...kids); }
+function footer(...kids) { return h('div', { class: 'footer' }, ...kids); }
 
-function footer(...kids) {
-    return h('div', { class: 'footer' }, ...kids);
-}
-
-/* ── master-password gate ───────────────────────────────────────────────── */
-
-/**
- * Resolve true only after the server has confirmed the password. Every other
- * path -- cancel, missing bridge method, network failure, wrong password --
- * resolves false. There is no branch that resolves true without a completed
- * `verifyMasterPassword` call.
- */
 function requireMasterPassword({ title, body: prose, action = 'Confirm' }) {
     return new Promise((resolve) => {
         const input = textInput({ type: 'password', placeholder: 'Master password', mono: true });
         const status = h('div', { class: 'hint hint-danger' });
         let settled = false;
-        const finish = (value) => {
-            if (settled) return;
-            settled = true;
-            resolve(value);
-        };
+        const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
 
         const confirmBtn = button(action, async () => {
             status.textContent = '';
             let verify;
-            try {
-                verify = need('verifyMasterPassword');
-            } catch (err) {
-                status.textContent = errorText(err);
-                return;
-            }
+            try { verify = need('verifyMasterPassword'); }
+            catch (err) { status.textContent = errorText(err); return; }
             confirmBtn.disabled = true;
-            confirmBtn.textContent = 'Checking...';
+            confirmBtn.textContent = 'Checking…';
             try {
-                const ok = await verify(input.value);
-                if (ok !== true) throw new Error('wrong master password');
+                if (await verify(input.value) !== true) throw new Error('Wrong password');
                 finish(true);
                 s.close();
             } catch (err) {
@@ -135,12 +222,11 @@ function requireMasterPassword({ title, body: prose, action = 'Confirm' }) {
         input.addEventListener('keydown', e => { if (e.key === 'Enter') confirmBtn.click(); });
 
         const s = sheet({
-            title: title || 'Confirm with your master password',
-            body: h('div', {},
+            title: title || 'Confirm password',
+            body: h('div', { class: 'stack' },
                 prose ? h('p', { class: 'prose', text: prose }) : null,
                 field('Master password', input),
-                status,
-                h('div', { class: 'hint', text: 'Checked on this device; no network needed.' })),
+                status),
             actions: [
                 button('Cancel', () => { finish(false); s.close(); }, { variant: 'ghost' }),
                 confirmBtn,
@@ -152,24 +238,10 @@ function requireMasterPassword({ title, body: prose, action = 'Confirm' }) {
     });
 }
 
-/**
- * A plain yes/no, with no password and no network.
- *
- * `requireMasterPassword` is a round trip to the Bitwarden server, so it is
- * reserved for the one action that destroys data there and cannot be undone:
- * deleting an item. It used to guard signing out, removing a recipient, and
- * *leaving the paper-recovery screen* -- a screen whose entire purpose is to
- * work when the server is unreachable, so the gate could trap the user on it.
- * Everything that needs a "did you mean that?" and nothing more uses this.
- */
 function confirmAction({ title, body: prose, action = 'Confirm', variant = 'danger' }) {
     return new Promise((resolve) => {
         let settled = false;
-        const finish = (value) => {
-            if (settled) return;
-            settled = true;
-            resolve(value);
-        };
+        const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
         const s = sheet({
             title,
             body: h('div', {}, prose ? h('p', { class: 'prose', text: prose }) : null),
@@ -183,44 +255,460 @@ function confirmAction({ title, body: prose, action = 'Confirm', variant = 'dang
     });
 }
 
-/* ── screens ────────────────────────────────────────────────────────────── */
+async function withLossCheck(label, run) {
+    try {
+        return await run(false);
+    } catch (err) {
+        if (!err || err.code !== 'would_drop') {
+            toast.error(`${label}: ${errorText(err)}`);
+            throw err;
+        }
+        const names = Array.isArray(err.lost) && err.lost.length ? err.lost.join(', ') : 'other keys';
+        const ok = await confirmAction({
+            title: 'Keys would lose access',
+            body: `Drops access for ${names}.`,
+            action: 'Save anyway',
+        });
+        if (!ok) throw err;
+        return guard(label, run(true));
+    }
+}
+
+const PAIR_POLL_INTERVAL_MS = 2500;
+
+function openPairingSheet({ initialTab = 'show', pendingKey = null } = {}) {
+    let tab = pendingKey ? 'pair' : initialTab;
+    let sheetClosed = false;
+    let pollTimer = null;
+    let activeShowToken = 0;
+    let activePayload = null;
+    const content = h('div', { class: 'stack' });
+    const tabShow = h('button', { class: 'tab', type: 'button', onclick: () => setTab('show') }, 'Show QR');
+    const tabPair = h('button', { class: 'tab', type: 'button', onclick: () => setTab('pair') }, 'Pair another');
+
+    function stopPolling() {
+        activeShowToken += 1;
+        if (pollTimer !== null) {
+            clearTimeout(pollTimer);
+            pollTimer = null;
+        }
+        if (activePayload) {
+            activePayload.nonce = null;
+            activePayload = null;
+        }
+    }
+
+    function setTab(next) {
+        stopPolling();
+        tab = next;
+        tabShow.className = `tab${tab === 'show' ? ' tab-on' : ''}`;
+        tabPair.className = `tab${tab === 'pair' ? ' tab-on' : ''}`;
+        clear(content);
+        if (tab === 'show') renderShowQr();
+        else renderPairOther();
+    }
+
+    function renderPairedInOneScan(matched) {
+        clear(content);
+        const deviceName = matched.deviceName || matched.entryId || 'Other device';
+        const shortFp = matched.shortFingerprint || '';
+        const readableCount = allItems().filter(i => i && i.rage && i.decryptable).length;
+        const audit = auditDrawer([
+            ['Device', deviceName],
+            ['ID', matched.entryId],
+            ['Kind', matched.kind || 'Device'],
+            ['Short fingerprint', shortFp],
+            ['Fingerprint', matched.fingerprint],
+            ['Algorithm', PQ_ALG],
+        ]);
+        const detailText = readableCount === 0
+            ? `${deviceName} (${shortFp}) · Paired — ready to sync`
+            : `${deviceName} (${shortFp}) is now trusted.`;
+        const actions = [];
+        if (readableCount > 0) {
+            const syncBtn = button('Sync items back', async () => {
+                syncBtn.disabled = true;
+                syncBtn.textContent = 'Syncing…';
+                try {
+                    const res = await guard('Sync', need('pairAndSync')(matched.fingerprint, { sync: true }));
+                    toast.ok(res.synced > 0 ? `Paired · ${res.synced} synced.` : 'Paired — ready to sync.');
+                    s.close();
+                    render();
+                } catch {
+                    syncBtn.disabled = false;
+                    syncBtn.textContent = 'Sync items back';
+                }
+            }, { variant: 'primary', icon: 'check', full: true });
+            actions.push(syncBtn);
+        } else {
+            bridge()?.refresh?.().catch(() => {});
+        }
+        content.appendChild(h('div', { class: 'stack' },
+            pairingBridge({ leftLabel: 'This browser', rightLabel: deviceName, sas: matched.sas || '' }),
+            banner('success', 'Paired in 1 scan!', detailText),
+            h('div', { class: 'row-between' },
+                h('span', { class: 'hint mono', text: shortFp }),
+                audit.toggle),
+            audit.panel,
+            ...actions));
+    }
+
+    async function renderShowQr() {
+        const token = ++activeShowToken;
+        content.appendChild(h('div', { class: 'muted', text: 'Loading…' }));
+        let p;
+        try {
+            p = await need('ownPairingPayload')();
+        } catch (err) {
+            if (sheetClosed || tab !== 'show' || token !== activeShowToken) return;
+            clear(content);
+            content.appendChild(banner('warning', 'Not ready', errorText(err)));
+            return;
+        }
+        if (sheetClosed || tab !== 'show' || token !== activeShowToken) {
+            if (p) p.nonce = null;
+            return;
+        }
+        activePayload = p;
+        clear(content);
+        const audit = auditDrawer([
+            ['ID', p.entryId],
+            ['Fingerprint', p.fingerprint],
+            ['Algorithm', PQ_ALG],
+            ['KDF', bridge()?.kdfInfo?.() || ''],
+        ]);
+        const waitingHost = h('div', { class: 'stack' });
+        if (p.nonce) {
+            waitingHost.appendChild(h('div', {
+                class: 'hint',
+                text: 'Scan with another device to pair both ways in 1 scan.',
+            }));
+        }
+        content.appendChild(h('div', { class: 'qr-stage' },
+            h('div', { class: 'qr-box' }, qrSvg(p.uri, { size: 176, label: 'Device pairing QR' })),
+            row(h('span', { class: 'sas-code mono', text: p.sas }), audit.toggle),
+            audit.panel,
+            button('Copy code', async () => {
+                try {
+                    await writeClipboard(p.copyUri || p.uri);
+                    toast.ok('Pairing code copied.');
+                } catch (err) { toast.error(`Copy: ${errorText(err)}`); }
+            }, { icon: 'copy', full: true })),
+            waitingHost);
+
+        if (p.nonce) {
+            const startedAt = performance.now();
+            const showExpired = () => {
+                stopPolling();
+                if (sheetClosed || tab !== 'show') return;
+                clear(waitingHost);
+                waitingHost.appendChild(banner(
+                    'warning',
+                    'QR pairing code expired',
+                    'Generate a fresh code to pair in 1 scan.',
+                    { label: 'Refresh QR', onClick: () => setTab('show') },
+                ));
+            };
+            const scheduleNext = () => {
+                if (sheetClosed || tab !== 'show' || token !== activeShowToken || !p.nonce) return;
+                const elapsed = performance.now() - startedAt;
+                if (elapsed >= PAIR_SESSION_TTL_MS) {
+                    showExpired();
+                    return;
+                }
+                const delay = Math.min(PAIR_POLL_INTERVAL_MS, Math.max(0, PAIR_SESSION_TTL_MS - elapsed));
+                pollTimer = setTimeout(runPoll, delay);
+            };
+            const runPoll = async () => {
+                pollTimer = null;
+                if (sheetClosed || tab !== 'show' || token !== activeShowToken || !p.nonce) return;
+                if (performance.now() - startedAt >= PAIR_SESSION_TTL_MS) {
+                    showExpired();
+                    return;
+                }
+                let matched = null;
+                try {
+                    const pollFn = need('pollPairingAck');
+                    matched = await pollFn({
+                        targetId: p.entryId,
+                        targetFp: p.fingerprint,
+                        nonce: p.nonce,
+                    });
+                } catch {
+                    // Transient network/offline error — retry until TTL.
+                }
+                if (sheetClosed || tab !== 'show' || token !== activeShowToken || !p.nonce) return;
+                if (matched) {
+                    stopPolling();
+                    renderPairedInOneScan(matched);
+                    return;
+                }
+                if (performance.now() - startedAt >= PAIR_SESSION_TTL_MS) {
+                    showExpired();
+                    return;
+                }
+                scheduleNext();
+            };
+            scheduleNext();
+        }
+
+        bridge()?.pendingKeys?.().then((keys) => {
+            if (sheetClosed || tab !== 'show' || token !== activeShowToken || !keys || keys.length === 0) return;
+            const first = keys[0];
+            clear(waitingHost);
+            waitingHost.appendChild(h('div', { class: 'stack' },
+                banner('info', `${first.displayName || first.id} is waiting`, 'Pair now to sync items both ways.'),
+                button('Pair & Sync waiting device', () => {
+                    pendingKey = first;
+                    setTab('pair');
+                }, { variant: 'primary', icon: 'check', full: true })));
+        }).catch(() => {});
+    }
+
+    function renderVerifiedBridge(host, info) {
+        clear(host);
+        const audit = auditDrawer([
+            ['Device', info.deviceName],
+            ['ID', info.entryId],
+            ['Kind', info.kind || 'Device'],
+            ['Short fingerprint', info.shortFingerprint || ''],
+            ['Fingerprint', info.fingerprint],
+            ['Algorithm', PQ_ALG],
+        ]);
+        const pairBtn = button('Pair & Sync', async () => {
+            pairBtn.disabled = true;
+            pairBtn.textContent = 'Syncing…';
+            try {
+                const res = await guard('Pair', need('pairAndSync')(info.fingerprint, {
+                    sync: true,
+                    targetId: info.entryId || null,
+                    nonce: info.nonce || null,
+                }));
+                if (res.ackPublished) {
+                    toast.ok(`Paired both ways · ${res.synced || 0} synced.`);
+                } else {
+                    toast.ok(res.synced > 0 ? `Paired · ${res.synced} synced.` : 'Paired.');
+                }
+                s.close();
+                render();
+            } catch {
+                pairBtn.disabled = false;
+                pairBtn.textContent = 'Pair & Sync';
+            }
+        }, { variant: 'primary', icon: 'check', full: true });
+        const blockBtn = button('Block', async () => {
+            if (!await confirmAction({
+                title: 'Block this device?',
+                body: `Revokes ${info.deviceName}. Change master password if unknown.`,
+                action: 'Block',
+            })) return;
+            try {
+                await guard('Block', need('rejectKey')(info.entryId));
+                toast.ok('Blocked.');
+                s.close();
+                render();
+            } catch {}
+        }, { variant: 'danger', icon: 'block' });
+
+        host.appendChild(h('div', { class: 'stack' },
+            pairingBridge({ leftLabel: 'This browser', rightLabel: info.deviceName, sas: info.sas }),
+            h('div', { class: 'row-between' },
+                h('span', { class: 'hint', text: 'Match code on both devices.' }),
+                audit.toggle),
+            audit.panel,
+            h('div', { class: 'row-actions' }, blockBtn, pairBtn)));
+    }
+
+    function renderPairOther() {
+        const uriInput = textInput({ mono: true, placeholder: 'rw-pair://v1?...' });
+        const verifiedHost = h('div', { class: 'stack' });
+        const pendingHost = h('div', { class: 'list-sub' });
+
+        const verifyBtn = button('Verify', async () => {
+            if (!uriInput.value.trim()) { toast.error('Paste pairing code.'); return; }
+            verifyBtn.disabled = true;
+            try {
+                const info = await need('verifyPairingCode')(uriInput.value);
+                renderVerifiedBridge(verifiedHost, info);
+            } catch (err) {
+                clear(verifiedHost);
+                verifiedHost.appendChild(banner('danger', 'Verification failed', errorText(err)));
+            } finally {
+                verifyBtn.disabled = false;
+            }
+        }, { variant: 'primary', full: true });
+
+        uriInput.addEventListener('keydown', e => { if (e.key === 'Enter') verifyBtn.click(); });
+
+        content.appendChild(field('Pairing code', uriInput));
+        content.appendChild(verifyBtn);
+        content.appendChild(verifiedHost);
+        content.appendChild(pendingHost);
+
+        if (pendingKey) {
+            shortSas(pendingKey.id, pendingKey.fingerprint).then((sas) => {
+                renderVerifiedBridge(verifiedHost, {
+                    entryId: pendingKey.id,
+                    fingerprint: pendingKey.fingerprint,
+                    shortFingerprint: pendingKey.shortFingerprint || '',
+                    deviceName: pendingKey.displayName || pendingKey.id,
+                    kind: pendingKey.kind,
+                    sas,
+                });
+            }).catch(() => {});
+        } else {
+            (bridge()?.refresh?.().catch(() => {}) ?? Promise.resolve())
+                .then(() => bridge()?.pendingKeys?.())
+                .then((keys) => {
+                    if (sheetClosed || tab !== 'pair' || !keys || keys.length === 0) return;
+                    clear(pendingHost);
+                    pendingHost.appendChild(sectionHeading('Waiting devices'));
+                    for (const k of keys) {
+                        pendingHost.appendChild(h('button', {
+                            class: 'vrow', type: 'button',
+                            onclick: async () => {
+                                const sas = await shortSas(k.id, k.fingerprint);
+                                renderVerifiedBridge(verifiedHost, {
+                                    entryId: k.id,
+                                    fingerprint: k.fingerprint,
+                                    shortFingerprint: k.shortFingerprint || '',
+                                    deviceName: k.displayName || k.id,
+                                    kind: k.kind,
+                                    sas,
+                                });
+                            },
+                        },
+                            h('span', { class: 'vrow-glyph tone-warning' }, icon('phone', 16)),
+                            h('div', { class: 'vrow-main' },
+                                h('div', { class: 'vrow-name', text: k.displayName || k.id }),
+                                h('div', { class: 'vrow-sub mono', text: k.shortFingerprint || '' })),
+                            h('span', { class: 'chev' }, icon('chev', 16))));
+                    }
+                }).catch(() => {});
+        }
+    }
+
+    const sheetActions = isInToolbarPopup()
+        ? [
+            button('Open in tab', () => {
+                stopPolling();
+                openExpandedView({ pair: tab });
+            }, { variant: 'ghost', icon: 'expand' }),
+            button('Close', () => s.close(), { variant: 'ghost', full: true }),
+        ]
+        : [button('Close', () => s.close(), { variant: 'ghost', full: true })];
+
+    const s = sheet({
+        title: 'Pair device',
+        body: h('div', { class: 'stack' },
+            h('div', { class: 'tabs', role: 'tablist' }, tabShow, tabPair),
+            content),
+        actions: sheetActions,
+        onClose: () => {
+            sheetClosed = true;
+            stopPolling();
+        },
+    });
+    onCleanup(() => {
+        sheetClosed = true;
+        stopPolling();
+    });
+    document.querySelector('.phone').appendChild(s.el);
+    setTab(tab);
+}
+
+function pendingKeysCard() {
+    const host = h('div', { class: 'pad-x', id: 'pending-keys' });
+    const b = bridge();
+    if (!b || typeof b.pendingKeys !== 'function') return host;
+    b.pendingKeys().then(async (keys) => {
+        clear(host);
+        for (const k of keys || []) {
+            const sas = await shortSas(k.id, k.fingerprint).catch(() => k.shortFingerprint || '');
+            const audit = auditDrawer([
+                ['ID', k.id],
+                ['Kind', k.kind],
+                ['Fingerprint', k.fingerprint],
+                ['Added', k.createdAt ? new Date(k.createdAt).toLocaleDateString() : ''],
+            ]);
+            const pairBtn = button('Pair & Sync', () => openPairingSheet({ pendingKey: k }),
+                { variant: 'primary', icon: 'check', compact: true });
+            const blockBtn = button('Block', async () => {
+                if (!await confirmAction({
+                    title: 'Block this key?',
+                    body: `Revokes ${k.displayName}. Change master password if unknown.`,
+                    action: 'Block',
+                })) return;
+                try {
+                    await guard('Block', need('rejectKey')(k.id));
+                    toast.ok('Blocked.');
+                    render();
+                } catch {}
+            }, { variant: 'danger', icon: 'block', compact: true });
+
+            host.appendChild(h('div', { class: 'pending-key', 'data-fingerprint': k.fingerprint },
+                pairingBridge({ leftLabel: 'This browser', rightLabel: k.displayName || k.id, sas }),
+                h('div', { class: 'row-between' },
+                    audit.toggle,
+                    h('div', { class: 'row-actions' }, blockBtn, pairBtn)),
+                audit.panel));
+        }
+    }).catch(() => {});
+    return host;
+}
+
+const CEREMONY_ICON = {
+    Fill: 'fill',
+    Copy: 'copy',
+    Reveal: 'eye',
+    Code: 'eye',
+};
+
+function ceremonyBlock(verb, item, destination) {
+    const mock = !!bridge()?.hardware?.isMock?.();
+    return h('div', { class: 'ceremony', role: 'status', 'aria-live': 'polite' },
+        h('div', { class: 'ceremony-head' },
+            h('span', { class: 'tone-info' }, icon(CEREMONY_ICON[verb] || 'eye', 16)),
+            h('span', { class: 'ceremony-verb', text: verb }),
+            h('span', { class: 'domain-pill', text: destination })),
+        h('div', { class: 'row-between' },
+            h('span', { class: 'small', text: item.name || '(unnamed)' }),
+            h('span', { class: `factor-badge${mock ? ' factor-badge-danger' : ''}` },
+                icon(mock ? 'block' : 'passkey', 14),
+                mock ? 'MOCK TAP' : 'Touch passkey')));
+}
 
 function bootScreen() {
     if (app.init.phase === 'failed' || app.init.phase === 'cancelled') {
         return h('div', { class: 'centered' },
             h('div', { class: 'brand', text: 'Ragewarden' }),
-            banner('danger', app.init.phase === 'cancelled' ? 'Sign-in cancelled' : 'Could not start',
-                app.init.error || 'unknown error'),
-            button('Try again', () => location.reload(), { variant: 'primary', full: true }));
+            banner('danger', app.init.phase === 'cancelled' ? 'Cancelled' : 'Startup failed',
+                app.init.error || 'Error'),
+            button('Retry', () => location.reload(), { variant: 'primary', full: true }));
     }
     return h('div', { class: 'centered' },
         h('div', { class: 'brand', text: 'Ragewarden' }),
-        h('div', { class: 'muted', text: 'Loading the vault...' }));
+        h('div', { class: 'muted', text: app.init.phase === 'sign-in-tab' ? 'Finish sign-in in tab.' : 'Loading…' }));
 }
 
 function lockScreen() {
     const email = app.init.result?.email || bridge()?.status?.().email || '';
-    const legacy = !!app.init.result?.legacy;
     const input = textInput({ type: 'password', placeholder: 'Master password', mono: true });
     const status = h('div', { class: 'hint hint-danger' });
 
     const unlock = button('Unlock', async () => {
         status.textContent = '';
         let doUnlock;
-        try {
-            doUnlock = need('unlock');
-        } catch (err) {
-            status.textContent = errorText(err);
-            return;
-        }
-        if (!input.value) { status.textContent = 'Enter your master password.'; return; }
+        try { doUnlock = need('unlock'); }
+        catch (err) { status.textContent = errorText(err); return; }
+        if (!input.value) { status.textContent = 'Enter password.'; return; }
         unlock.disabled = true;
-        unlock.textContent = 'Unlocking...';
+        unlock.textContent = 'Unlocking…';
         try {
             const r = await doUnlock(input.value);
             input.value = '';
             app.unlocked = true;
-            if (r && r.offline) toast.warn(`Unlocked, but the vault could not be fetched: ${r.offline}`);
+            if (r && r.offline) toast.warn(`Offline: ${r.offline}`);
             go('vault');
         } catch (err) {
             status.textContent = errorText(err);
@@ -233,18 +721,37 @@ function lockScreen() {
     input.addEventListener('keydown', e => { if (e.key === 'Enter') unlock.click(); });
 
     const mock = app.init.mockTap
-        ? banner('danger', 'MOCK TAP BUILD', app.init.backendLabel || 'This build can fabricate hardware taps.')
+        ? banner('danger', 'MOCK TAP', app.init.backendLabel || 'No hardware device.')
         : null;
+
+    const passkeyHost = h('div', {});
+    bridge()?.passkeyUnlockAvailable?.().then((ok) => {
+        if (!ok) return;
+        const viaPasskey = button('Unlock with passkey', async () => {
+            status.textContent = '';
+            viaPasskey.disabled = true;
+            viaPasskey.textContent = 'Touch passkey…';
+            try {
+                const r = await need('unlockWithPasskey')();
+                app.unlocked = true;
+                if (r && r.offline) toast.warn(`Offline: ${r.offline}`);
+                go('vault');
+            } catch (err) {
+                status.textContent = errorText(err);
+                viaPasskey.disabled = false;
+                viaPasskey.textContent = 'Unlock with passkey';
+            }
+        }, { variant: 'primary', icon: 'passkey', full: true });
+        passkeyHost.appendChild(viaPasskey);
+    }).catch(() => {});
 
     const node = h('div', { class: 'centered' },
         mock,
         h('div', { class: 'brand', text: 'Ragewarden' }),
-        h('div', { class: 'muted', text: email ? `Locked · ${email}` : 'Locked' }),
+        h('div', { class: 'muted', text: email || 'Locked' }),
+        passkeyHost,
         field('Master password', input),
         status,
-        legacy
-            ? h('div', { class: 'hint', text: 'This one unlock is checked with your server; later unlocks work offline.' })
-            : h('div', { class: 'hint', text: 'Unlocks on this device; no network needed.' }),
         unlock,
         button('Sign out', async () => {
             try {
@@ -256,25 +763,11 @@ function lockScreen() {
     return node;
 }
 
-/**
- * What the next tap authorizes, on screen before the authenticator is asked:
- * the action, the item and where the secret goes. A mock build says so on the
- * same line.
- */
-function ceremonyBlock(action, item, destination) {
-    const mock = !!bridge()?.hardware?.isMock?.();
-    return h('div', { class: 'ceremony', role: 'status', 'aria-live': 'polite' },
-        h('div', { class: 'ceremony-action', text: `${action} ${item.name || '(unnamed)'}` }),
-        h('div', { class: 'ceremony-dest mono', text: `to ${destination}` }),
-        h('div', { class: 'muted', text: `${mock ? 'MOCK TAP -- no device is touched. ' : ''}`
-            + 'Tap your key to authorize exactly this.' }));
-}
-
 function vaultScreen() {
     const items = allItems();
     const unprotected = items.filter(i => !i.rage);
 
-    const search = textInput({ placeholder: 'Search name, username, site', value: app.query });
+    const search = textInput({ placeholder: 'Search vault', value: app.query, ariaLabel: 'Search vault' });
     search.addEventListener('input', () => {
         app.query = search.value;
         const list = document.getElementById('vault-list');
@@ -291,17 +784,18 @@ function vaultScreen() {
                 .some(v => typeof v === 'string' && v.toLowerCase().includes(qq));
         });
         if (rows.length === 0) {
-            host.appendChild(h('div', { class: 'empty', text: items.length === 0
-                ? 'This vault has no items yet.'
-                : 'No items match.' }));
+            host.appendChild(h('div', {
+                class: 'empty',
+                text: items.length === 0 ? 'No items yet.' : 'No matches.',
+            }));
             return;
         }
         const scoped = !qq && !app.folder && app.tabOrigin
             ? rows.filter(it => siteMatchesOrigin(it.site, app.tabOrigin)) : [];
         if (scoped.length > 0) {
-            host.appendChild(eyebrow(`For this site · ${app.tabHost}`));
+            host.appendChild(sectionHeading(app.tabHost));
             for (const it of scoped) host.appendChild(vaultRow(it));
-            host.appendChild(eyebrow('All items'));
+            host.appendChild(sectionHeading('All items'));
         }
         for (const it of rows) if (!scoped.includes(it)) host.appendChild(vaultRow(it));
     }
@@ -322,42 +816,67 @@ function vaultScreen() {
 
     const chips = h('div', { class: 'chips' },
         chip('All', app.folder === null, () => { app.folder = null; render(); }),
-        ...folders().map(f => chip(`${f.name} (${f.count})`, app.folder === f.name,
+        ...folders().map(f => chip(typeof f.count === 'number' ? `${f.name} (${f.count})` : f.name, app.folder === f.name,
             () => { app.folder = f.name; render(); })));
 
     return h('div', { class: 'col' },
-        appBar('Vault', `${items.length} item${items.length === 1 ? '' : 's'} · ${items.length - unprotected.length} protected`, {
+        appBar('Vault', null, {
             actions: [
-                button('↻', async () => {
+                iconButton('qr', 'Pair device', () => openPairingSheet(), { testId: 'pair-btn' }),
+                iconButton('refresh', 'Sync', async () => {
                     try {
-                        await guard('Refresh', need('refresh')());
-                        toast.ok('Synced');
+                        await guard('Sync', need('refresh')());
+                        toast.ok('Synced.');
                         render();
                     } catch {}
-                }, { variant: 'icon', title: 'Refresh from server' }),
-                button('+', () => go('edit', { create: true }), { variant: 'icon', title: 'Add item' }),
-                button('⚙', () => go('settings'), { variant: 'icon', title: 'Settings' }),
+                }),
+                iconButton('plus', 'Add item', () => go('edit', { create: true })),
+                expandActionButton(),
+                iconButton('settings', 'Settings', () => go('settings')),
             ],
         }),
         app.init.hostPermissionMissing
-            ? h('div', { class: 'pad-x' }, banner('warning',
-                'Ragewarden cannot reach your server',
-                `Allow access to ${app.init.hostPermissionMissing} so the vault can sync.`,
-                { label: 'Allow', onClick: () => {
-                    requestServerPermission(app.init.hostPermissionMissing)
-                        .then(() => location.reload())
-                        .catch(err => toast.error(errorText(err)));
-                } }))
+            ? h('div', { class: 'pad-x' }, banner('warning', 'Grant server access', app.init.hostPermissionMissing, {
+                label: 'Allow',
+                onClick: () => requestServerPermission(app.init.hostPermissionMissing)
+                    .then(() => location.reload())
+                    .catch(err => toast.error(errorText(err))),
+            }))
             : null,
-        h('div', { class: 'pad-x' }, search),
+        offlineBanner(),
+        pendingKeysCard(),
+        h('div', { class: 'pad-x' },
+            h('div', { class: 'search-wrap' }, icon('search', 15), search)),
         chips,
         unprotected.length > 0
             ? h('div', { class: 'pad-x' }, banner('warning',
-                `${unprotected.length} item${unprotected.length === 1 ? '' : 's'} not hardware-protected`,
-                'Re-wrap them to your enrolled recipients.',
+                `${unprotected.length} unprotected`, null,
                 { label: 'Protect', onClick: () => go('bulk', { from: 'vault' }) }))
             : null,
         body(list));
+}
+
+function offlineBanner() {
+    const st = bridge()?.offline?.status();
+    if (!st) return null;
+    const parts = [];
+    if (st.offline) {
+        parts.push(banner('info', 'Offline', st.pending ? `${st.pending} queued.` : 'Saved snapshot.'));
+    } else if (st.pending) {
+        parts.push(banner('info', 'Syncing', `${st.pending} queued.`));
+    }
+    if (st.conflicts) {
+        parts.push(banner('warning', `${st.conflicts} conflict${st.conflicts === 1 ? '' : 's'}`,
+            st.keptInHistory ? 'Saved in history.' : 'Server copy kept.',
+            {
+                label: 'Dismiss',
+                onClick: async () => {
+                    try { await bridge().offline.discardConflicts(); } catch {}
+                    render();
+                },
+            }));
+    }
+    return parts.length ? h('div', { class: 'pad-x' }, ...parts) : null;
 }
 
 function chip(label, active, onClick) {
@@ -366,35 +885,67 @@ function chip(label, active, onClick) {
     }, label);
 }
 
-// Only unprotected items carry a tag. Badging every row RAGE or plain made the
-// exception -- the item the server can still read -- no louder than the rule.
+function openLockedDevicePrompt(it) {
+    const s = sheet({
+        title: it.name || 'Locked item',
+        body: h('div', { class: 'stack' },
+            banner('info', 'On another device', 'Pair this browser or import paper phrase.')),
+        actions: [
+            button('Import phrase', () => { s.close(); go('recovery-use'); }, { variant: 'ghost' }),
+            button('Pair device', () => { s.close(); openPairingSheet({ initialTab: 'show' }); },
+                { variant: 'primary', icon: 'qr', full: true }),
+        ],
+    });
+    document.querySelector('.phone').appendChild(s.el);
+}
+
 function vaultRow(it) {
+    const lockedElsewhere = it.rage && it.decryptable === false;
+    const glyph = !it.rage
+        ? h('span', { class: 'vrow-glyph tone-warning', title: 'Password only' }, icon('unprotected', 16))
+        : lockedElsewhere
+        ? h('span', {
+            class: 'vrow-glyph tone-muted',
+            title: 'Locked on another device',
+            onclick: (e) => { e.stopPropagation(); openLockedDevicePrompt(it); },
+        }, icon('deviceLock', 16))
+        : h('span', { class: 'vrow-glyph tone-success', title: 'Protected' }, icon('pqShield', 16));
+
     return h('button', { class: 'vrow', type: 'button', onclick: () => go('detail', it.id) },
         h('div', { class: 'avatar', text: initials(it.name) }),
         h('div', { class: 'vrow-main' },
             h('div', { class: 'vrow-name', text: it.name || '(unnamed)' }),
             h('div', { class: 'vrow-sub', text: [it.username, it.site].filter(Boolean).join(' · ')
                 || ((ITEM_KINDS[it.kind] && ITEM_KINDS[it.kind].label) || it.kind || '') })),
-        it.rage ? null : h('span', { class: 'tag', text: 'plain' }),
-        it.legacyWrap ? h('span', { class: 'tag', text: 're-save' }) : null);
+        glyph);
 }
 
 function detailScreen(id) {
     const item = itemById(id);
+    const notHere = !!(item && item.rage && item.decryptable === false);
     if (!item) {
         return h('div', { class: 'col' },
             appBar('Item', null, { back: () => go('vault') }),
-            body(banner('danger', 'Gone', 'This item is no longer in the vault snapshot.')));
+            body(banner('danger', 'Not found', null)));
     }
 
-    const stoppers = [];
-    const stopAll = () => { for (const stop of stoppers) stop(); };
+    const itemAudit = auditDrawer(async () => {
+        const rows = [
+            ['Algorithm', item.rage ? PQ_ALG : 'Master password'],
+            ['Recipients', String(item.recipientCount || 0)],
+            ['Fields', (item.protectedFields || []).join(', ') || primaryField(item.kind)],
+        ];
+        if (item.rage) {
+            try {
+                const stanzas = await need('stanzaSummary')(item.id);
+                if (Array.isArray(stanzas) && stanzas.length) {
+                    rows.push(['Stanzas', stanzas.map(s => s.tag || s).join(', ')]);
+                }
+            } catch {}
+        }
+        return rows;
+    }, 'Item crypto details');
 
-    /*
-     * One secret field: Reveal, Copy (and Autofill for a login's password) each
-     * run their own ceremony for exactly this field, and a revealed value hides
-     * itself. A card or an SSH key has several of these on one screen.
-     */
     function secretField(fieldName, label, opts = {}) {
         const secretHost = h('div', { class: 'secret-host' });
         let tickTimer = null;
@@ -402,6 +953,7 @@ function detailScreen(id) {
         function stopTicker() {
             if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
         }
+        onCleanup(stopTicker);
 
         function idleSecret() {
             stopTicker();
@@ -412,7 +964,7 @@ function detailScreen(id) {
 
         async function doReveal() {
             clear(secretHost);
-            secretHost.appendChild(ceremonyBlock('Reveal', item, 'this screen'));
+            secretHost.appendChild(ceremonyBlock('Reveal', item, 'This screen'));
             let value;
             try {
                 value = await need('revealPassword')(item.id, fieldName);
@@ -421,8 +973,9 @@ function detailScreen(id) {
                 idleSecret();
                 return;
             }
+            if (opts.onRevealed) opts.onRevealed(value);
             let left = 10;
-            const countdown = h('span', { class: 'mono dim', text: `hides in ${left}s` });
+            const countdown = h('span', { class: 'mono dim', text: `${left}s` });
             const shown = h('div', { class: 'secret-value mono', text: value });
             clear(secretHost);
             secretHost.appendChild(h('div', { class: 'secret-open' },
@@ -431,21 +984,21 @@ function detailScreen(id) {
                     button('Copy', async () => {
                         try {
                             await need('copySecret')(value);
-                            toast.ok('Copied. The clipboard is cleared in 30 seconds.');
+                            toast.ok('Copied · clears in 30s.');
                         } catch (err) { toast.error(`Copy: ${errorText(err)}`); }
-                    }, {}),
-                    button('Hide', () => { value = ''; idleSecret(); }, { variant: 'ghost' }),
+                    }, { icon: 'copy', compact: true }),
+                    button('Hide', () => { value = ''; idleSecret(); }, { variant: 'ghost', compact: true }),
                     countdown)));
             tickTimer = setInterval(() => {
                 left -= 1;
-                countdown.textContent = `hides in ${left}s`;
+                countdown.textContent = `${left}s`;
                 if (left <= 0) { value = ''; idleSecret(); }
             }, 1000);
         }
 
         async function doCopy() {
             clear(secretHost);
-            secretHost.appendChild(ceremonyBlock('Copy', item, 'the clipboard'));
+            secretHost.appendChild(ceremonyBlock('Copy', item, 'Clipboard'));
             let res;
             try {
                 res = await need('copyPassword')(item.id, fieldName);
@@ -454,59 +1007,52 @@ function detailScreen(id) {
                 idleSecret();
                 return;
             }
-            toast.ok(`Copied ${res && res.chars ? `${res.chars} characters` : `the ${label.toLowerCase()}`} to the clipboard.`);
+            toast.ok('Copied · clears in 30s.');
             const clearAt = (res && res.clearAt) || (Date.now() + 30_000);
-            const label = h('span', { class: 'mono dim' });
+            const timerLabel = h('span', { class: 'mono dim' });
             const paint = () => {
                 const left = Math.max(0, Math.round((clearAt - Date.now()) / 1000));
-                label.textContent = left > 0 ? `clipboard cleared in ${left}s` : 'clipboard cleared';
+                timerLabel.textContent = left > 0 ? `Clears in ${left}s` : 'Cleared';
                 if (left <= 0) idleSecret();
             };
             clear(secretHost);
             secretHost.appendChild(h('div', { class: 'secret-open' },
-                h('div', { class: 'muted', text: `The ${label.toLowerCase()} is on your clipboard. It was never rendered here.` }),
-                row(button('Clear now', async () => {
+                row(button('Clear', async () => {
                     stopTicker();
                     await bridge()?.clearClipboard?.();
-                    toast.info('Clipboard overwritten.');
+                    toast.info('Clipboard cleared.');
                     idleSecret();
-                }, {}), label)));
+                }, { compact: true }), timerLabel)));
             paint();
             tickTimer = setInterval(paint, 1000);
         }
 
         async function doAutofill() {
             let tab = null;
-            try {
-                tab = await activeTab();
-            } catch (err) {
-                toast.error(`Autofill: ${errorText(err)}`);
-                return;
-            }
+            try { tab = await activeTab(); }
+            catch (err) { toast.error(`Fill: ${errorText(err)}`); return; }
             let origin = '';
             try { origin = new URL(tab && tab.url).origin; } catch { origin = ''; }
             if (!tab || !origin || origin === 'null') {
-                toast.error('Autofill: the active tab has no web origin to fill.');
+                toast.error('Fill: no web page.');
                 return;
             }
+            const host = new URL(origin).host;
             if (!siteMatchesOrigin(item.site, origin)) {
                 const ok = await confirmAction({
-                    title: 'Fill into a different site?',
-                    body: item.site
-                        ? `"${item.name}" is saved for ${item.site}. The active tab is ${origin}. `
-                          + 'Filling it there sends this password to a site it was not saved for.'
-                        : `"${item.name}" has no site saved. The active tab is ${origin}.`,
-                    action: `Fill ${new URL(origin).host}`,
+                    title: `Fill ${host}?`,
+                    body: item.site ? `Saved for ${item.site}.` : 'No site saved.',
+                    action: `Fill ${host}`,
                 });
                 if (!ok) return;
             }
             clear(secretHost);
-            secretHost.appendChild(ceremonyBlock('Autofill', item, origin));
+            secretHost.appendChild(ceremonyBlock('Fill', item, host));
             let value;
             try {
                 value = await need('autofillPassword')(item.id, origin);
             } catch (err) {
-                toast.error(`Autofill: ${errorText(err)}`);
+                toast.error(`Fill: ${errorText(err)}`);
                 idleSecret();
                 return;
             }
@@ -517,10 +1063,10 @@ function detailScreen(id) {
                     username: item.username || '',
                     password: value,
                 });
-                if (!resp || !resp.ok) throw new Error((resp && resp.error) || 'the page did not accept the fill');
-                toast.ok(`Filled ${resp.host || origin}.`);
+                if (!resp || !resp.ok) throw new Error((resp && resp.error) || 'Page refused fill');
+                toast.ok(`Filled ${resp.host || host}.`);
             } catch (err) {
-                toast.error(`Autofill: ${errorText(err)}`);
+                toast.error(`Fill: ${errorText(err)}`);
             } finally {
                 value = '';
                 idleSecret();
@@ -528,31 +1074,28 @@ function detailScreen(id) {
         }
 
         idleSecret();
-        stoppers.push(stopTicker);
         return field(label, h('div', { 'data-field': fieldName },
             secretHost,
             row(
-                opts.autofill ? button('Autofill', doAutofill, { variant: 'primary' }) : null,
-                button('Copy', doCopy),
-                button('Reveal', doReveal),
-                item.protectedFields.includes(fieldName) ? h('span', { class: 'tag', text: 'protected' }) : null)));
+                opts.autofill ? button('Fill', doAutofill, { variant: 'primary', icon: 'fill', disabled: notHere }) : null,
+                button('Copy', doCopy, { icon: 'copy', disabled: notHere }),
+                button('Reveal', doReveal, { icon: 'eye', disabled: notHere }))));
     }
 
     function plainReadout(label, value, opts = {}) {
         return field(label, h('div', { class: 'readout' },
             h('span', { class: opts.wrap ? 'mono wrap' : 'mono', text: value }),
-            button('Copy', async () => {
+            iconButton('copy', `Copy ${label}`, async () => {
                 try {
                     await writeClipboard(value);
-                    toast.ok(`${label} copied.`);
+                    toast.ok('Copied.');
                 } catch (err) { toast.error(`Copy: ${errorText(err)}`); }
-            }, { variant: 'ghost' })));
+            })));
     }
 
-    /* A card, identity or SSH key: descriptive fields read with no tap, secrets behind a ceremony. */
     function typedFields() {
         const spec = ITEM_KINDS[item.kind];
-        const host = h('div', { class: 'col' });
+        const host = h('div', { class: 'stack' });
         const plainHosts = new Map();
         for (const f of spec.fields) {
             if (f.secret || item.protectedFields.includes(f.name)) {
@@ -566,13 +1109,14 @@ function detailScreen(id) {
         need('itemDetails')(item.id).then((values) => {
             for (const f of spec.fields) {
                 const slot = plainHosts.get(f.name);
-                if (slot && values && values[f.name]) slot.appendChild(plainReadout(f.label, values[f.name], { wrap: !!f.multiline }));
+                if (slot && values && values[f.name]) {
+                    slot.appendChild(plainReadout(f.label, values[f.name], { wrap: !!f.multiline }));
+                }
             }
         }).catch(err => toast.error(`Details: ${errorText(err)}`));
         return host;
     }
 
-    /* Protected fields this screen does not lay out itself (written by another client). */
     function otherProtected(shown) {
         return item.protectedFields
             .filter(n => !shown.includes(n))
@@ -588,22 +1132,26 @@ function detailScreen(id) {
         if (totpTimer) { clearInterval(totpTimer); totpTimer = null; }
         clear(totpHost);
     };
+    onCleanup(idleTotp);
+
     async function doTotp() {
         idleTotp();
-        totpHost.appendChild(ceremonyBlock('Show the TOTP code of', item, 'this screen'));
+        totpHost.appendChild(ceremonyBlock('Code', item, 'This screen'));
         let res;
-        try {
-            res = await need('totpCode')(item.id);
-        } catch (err) {
-            toast.error(`TOTP: ${errorText(err)}`);
-            idleTotp();
-            return;
-        }
+        try { res = await need('totpCode')(item.id); }
+        catch (err) { toast.error(`TOTP: ${errorText(err)}`); idleTotp(); return; }
+        showTotp(res);
+    }
+    function showTotp(res) {
+        idleTotp();
+        totpRow.style.display = '';
         let left = Math.max(1, Math.round(res.secondsRemaining || 0));
         const countdown = h('span', { class: 'mono dim', text: `${left}s` });
         clear(totpHost);
         totpHost.appendChild(h('div', { class: 'secret-open' },
-            h('div', { class: 'secret-value mono totp-code', text: res.code }), countdown));
+            h('div', { class: 'row-between' },
+                h('div', { class: 'secret-value mono totp-code', text: res.code }),
+                countdown)));
         totpTimer = setInterval(() => {
             left -= 1;
             countdown.textContent = `${left}s`;
@@ -611,71 +1159,56 @@ function detailScreen(id) {
         }, 1000);
     }
 
+    const hasTotpField = item.hasTotp || (item.protectedFields || []).includes('totp');
+    const totpRow = field('TOTP', h('div', {},
+        totpHost,
+        hasTotpField ? row(button('Code', doTotp, { variant: 'primary', icon: 'eye', disabled: notHere })) : null));
+    if (!hasTotpField) totpRow.style.display = 'none';
+
+    async function totpFromRevealed(value) {
+        const v = String(value || '').trim();
+        if (!looksLikeTotpSeed(v)) return;
+        try {
+            const wasm = await bridge().crypto.init();
+            const r = wasm.wasm_totp_generate(v);
+            showTotp({ code: r.code, secondsRemaining: r.secondsRemaining ?? r.seconds_remaining });
+        } catch {}
+    }
+
     return h('div', { class: 'col' },
         appBar(item.name || '(unnamed)', item.site || item.folder || '', {
-            back: () => { stopAll(); idleTotp(); go('vault'); },
-            // stopAll here too: leaving via Edit used to leave the reveal
-            // countdown ticking against a detached node, so a later render
-            // could be clobbered by a timer belonging to a screen that is gone.
-            actions: [button('✎', () => { stopAll(); go('edit', { id: item.id }); },
-                { variant: 'icon', title: 'Edit' })],
+            back: () => go('vault'),
+            actions: [
+                itemAudit.toggle,
+                iconButton('edit', 'Edit', () => go('edit', { id: item.id })),
+            ],
         }),
         body(
-            item.legacyWrap
-                ? banner('warning', 'Older wrapping',
-                    'This item was wrapped before every secret got its own salt. Re-save it to wrap '
-                    + 'it again in the current format (one tap to open it, one to write it).',
-                    { label: 'Re-save', onClick: async () => {
-                        try {
-                            await guard('Re-save', need('rotateCipher')(item.id));
-                            toast.ok('Re-saved in the current format.');
-                            render();
-                        } catch {}
-                    } })
+            itemAudit.panel,
+            notHere
+                ? banner('warning', 'On another device', `${item.recipientCount || 1} key(s) elsewhere.`,
+                    { label: 'Pair', onClick: () => openPairingSheet({ initialTab: 'show' }) })
+                : !item.rage
+                ? banner('warning', 'Password only', null,
+                    { label: 'Protect', onClick: () => go('bulk', { only: item.id, from: 'detail' }) })
                 : null,
-            item.rage
-                ? banner('success', 'Hardware-protected', 'Each use needs a fresh tap on an enrolled authenticator.')
-                : banner('warning', 'Not hardware-protected',
-                    'The server can read this item. Protect it to wrap it in the rage layer.',
-                    { label: 'Protect', onClick: () => go('bulk', { only: item.id, from: 'detail' }) }),
-            item.username
-                ? field('Username', h('div', { class: 'readout' },
-                    h('span', { class: 'mono', text: item.username }),
-                    button('Copy', async () => {
-                        try {
-                            await writeClipboard(item.username);
-                            toast.ok('Username copied.');
-                        } catch (err) { toast.error(`Copy: ${errorText(err)}`); }
-                    }, { variant: 'ghost' })))
-                : null,
+            item.username ? plainReadout('Username', item.username) : null,
             ...(isTypedKind(item.kind)
                 ? [typedFields(), ...otherProtected(ITEM_KINDS[item.kind].fields.map(f => f.name))]
-                // A note's body is its secret (how rageterm stores one), so it
-                // reads, fills and yields a TOTP code like a login's password.
                 : [
-                    secretField(primaryField(item.kind), 'Password', { autofill: true }),
+                    secretField(primaryField(item.kind), 'Password',
+                        { autofill: true, onRevealed: hasTotpField ? null : totpFromRevealed }),
                     ...otherProtected([primaryField(item.kind), 'totp']),
-                    field('One-time code', h('div', {},
-                        totpHost,
-                        row(button('Show TOTP code', doTotp, { variant: item.hasTotp ? 'primary' : 'secondary' })))),
+                    totpRow,
                 ]),
-            item.site
-                ? field('Site', h('div', { class: 'readout' },
-                    h('span', { class: 'mono', text: item.site }),
-                    button('Copy', async () => {
-                        try {
-                            await writeClipboard(item.site);
-                            toast.ok('Site copied.');
-                        } catch (err) { toast.error(`Copy: ${errorText(err)}`); }
-                    }, { variant: 'ghost' })))
-                : null,
-            eyebrow('History'),
+            item.site ? plainReadout('Site', item.site) : null,
+            sectionHeading('History'),
             historyHost,
             h('div', { class: 'spacer' }),
-            button('Delete item', async () => {
+            button('Delete', async () => {
                 if (!await requireMasterPassword({
-                    title: 'Delete this item?',
-                    body: `"${item.name}" will be removed from the Bitwarden server. This cannot be undone.`,
+                    title: `Delete "${item.name}"?`,
+                    body: 'Permanent on server.',
                     action: 'Delete',
                 })) return;
                 try {
@@ -688,31 +1221,20 @@ function detailScreen(id) {
 
 async function loadHistory(id, host) {
     clear(host);
-    host.appendChild(h('div', { class: 'muted', text: 'Loading...' }));
     const b = bridge();
-    if (!b || !b.history || typeof b.history.load !== 'function') {
-        clear(host);
-        host.appendChild(h('div', { class: 'muted', text: 'History is unavailable in this build.' }));
-        return;
-    }
+    if (!b || !b.history || typeof b.history.load !== 'function') return;
     let entries = [];
-    try {
-        entries = await b.history.load(id);
-    } catch (err) {
-        clear(host);
-        host.appendChild(banner('danger', 'History failed', errorText(err)));
-        return;
-    }
+    try { entries = await b.history.load(id); }
+    catch (err) { host.appendChild(banner('danger', 'History failed', errorText(err))); return; }
     clear(host);
     if (!Array.isArray(entries) || entries.length === 0) {
-        host.appendChild(h('div', { class: 'muted', text: 'No earlier revisions recorded.' }));
+        host.appendChild(h('div', { class: 'muted', text: 'None.' }));
         return;
     }
     for (const e of entries.slice(0, 20)) {
-        const tags = Array.isArray(e.stanzaTags) && e.stanzaTags.length ? ` · ${e.stanzaTags.join(', ')}` : '';
         host.appendChild(h('div', { class: 'srow', 'data-history': e.deleted ? 'deletion' : 'revision' },
             h('span', { class: 'mono dim', text: relTime(e.recordedAt) }),
-            h('span', { text: `${e.deleted ? 'deleted' : 'earlier secret'}${tags}` })));
+            h('span', { text: e.deleted ? 'Deleted' : 'Revision' })));
     }
 }
 
@@ -722,13 +1244,13 @@ function editScreen(payload) {
     if (!creating && !existing) {
         return h('div', { class: 'col' },
             appBar('Edit', null, { back: () => go('vault') }),
-            body(banner('danger', 'Gone', 'That item is no longer in the vault snapshot.')));
+            body(banner('danger', 'Not found', null)));
     }
 
     const name = textInput({ value: existing ? existing.name : '', placeholder: 'GitHub' });
     const secret = h('textarea', {
         class: 'input mono textarea', rows: '4',
-        placeholder: creating ? 'the secret to protect' : 'leave blank to keep the stored secret',
+        placeholder: creating ? 'Secret' : 'Leave blank to keep',
     });
     const type = h('select', { class: 'input' },
         ...Object.entries(ITEM_KINDS).map(([k, spec]) => h('option', { value: k, text: spec.label })));
@@ -742,11 +1264,6 @@ function editScreen(payload) {
     const kind = () => type.value;
     const isLogin = () => kind() === 'login';
 
-    /*
-     * A card, identity or SSH key: one input per field and a Protect toggle.
-     * Protected and secret fields start blank (blank keeps what is stored);
-     * the rest are filled from the item with no tap.
-     */
     const typedInputs = new Map();
     function typedForm(k) {
         typedInputs.clear();
@@ -757,13 +1274,13 @@ function editScreen(payload) {
             const input = f.multiline
                 ? h('textarea', { class: 'input mono textarea', rows: '4' })
                 : textInput({ mono: !!f.secret });
-            input.placeholder = keep ? 'blank keeps the stored value' : '';
+            input.placeholder = keep ? 'Leave blank to keep' : '';
             const protect = h('input', { type: 'checkbox', checked: sealed, 'aria-label': `Protect ${f.label}` });
             typedInputs.set(f.name, { input, protect });
             return h('div', { class: 'field', 'data-edit-field': f.name },
-                h('span', { class: 'eyebrow', text: f.label }),
+                h('span', { class: 'field-label', text: f.label }),
                 input,
-                h('label', { class: 'row hint' }, protect, h('span', { text: 'Protect with your keys' })));
+                h('label', { class: 'row hint' }, protect, h('span', { text: 'Protect' })));
         });
         if (existing) {
             need('itemDetails')(existing.id).then((values) => {
@@ -775,21 +1292,11 @@ function editScreen(payload) {
         return rows;
     }
 
-    const generators = row(
-        button('Generate password', async () => {
-            try { secret.value = await need('generatePassword')({ length: 20 }); } catch (err) {
-                toast.error(`Generate: ${errorText(err)}`);
-            }
-        }, { variant: 'ghost' }),
-        button('Generate passphrase', async () => {
-            try { secret.value = await need('generatePassphrase')({ words: 6, separator: '-' }); } catch (err) {
-                toast.error(`Generate: ${errorText(err)}`);
-            }
-        }, { variant: 'ghost' }));
+    const generators = generatorControls(v => { secret.value = v; });
     const multiField = existing && !isTypedKind(existing.kind)
         && existing.protectedFields.some(n => n !== (existing.kind === 'note' ? 'notes' : 'password'));
 
-    const kindHost = h('div', { class: 'col' });
+    const kindHost = h('div', { class: 'stack' });
     function renderKind() {
         clear(kindHost);
         if (isTypedKind(kind())) {
@@ -801,16 +1308,11 @@ function editScreen(payload) {
             kindHost.appendChild(field('Site', site));
         }
         if (multiField) {
-            kindHost.appendChild(banner('info', 'Several protected fields',
-                `This item protects ${existing.protectedFields.join(', ')}. It was written by another `
-                + 'client; a new secret here would replace them all, so this screen only renames it.'));
+            kindHost.appendChild(banner('info', 'Multi-field item', existing.protectedFields.join(', ')));
             return;
         }
         kindHost.appendChild(generators);
-        kindHost.appendChild(field('Secret', secret, creating
-            ? 'Stored wrapped. Reading it back always costs a hardware tap.'
-            : 'Blank keeps the stored secret and needs no tap. A new secret is wrapped to '
-              + 'your current recipients; the old one is kept in the item\'s history.'));
+        kindHost.appendChild(field('Secret', secret));
     }
     type.addEventListener('change', renderKind);
     renderKind();
@@ -825,28 +1327,24 @@ function editScreen(payload) {
             values[n] = input.value;
             if (box.checked) protect.push(n);
         }
-        const saved = await guard('Save', need('saveItem')(existing ? existing.id : null, {
+        const saved = await withLossCheck('Save', allowLost => need('saveItem')(existing ? existing.id : null, {
             kind: kind(), name: name.value.trim(), values, protect,
-            folderId: creating ? (folder.value || null) : null,
+            folderId: creating ? (folder.value || null) : null, allowLost,
         }));
         for (const { input } of typedInputs.values()) input.value = '';
         return saved;
     }
 
     const save = button(creating ? 'Create' : 'Save', async () => {
-        if (!name.value.trim()) { toast.error('Give the item a name.'); return; }
-        if (creating && !isTypedKind(kind()) && !secret.value) { toast.error('Enter the secret to store.'); return; }
+        if (!name.value.trim()) { toast.error('Name required.'); return; }
+        if (creating && !isTypedKind(kind()) && !secret.value) { toast.error('Secret required.'); return; }
         save.disabled = true;
-        save.textContent = 'Encrypting...';
+        save.textContent = 'Encrypting…';
         try {
+            let targetId;
             if (isTypedKind(kind())) {
                 const saved = await saveTyped();
-                const id = existing ? existing.id : (saved && (saved.id || saved.Id));
-                if (existing && folder.value !== (existing.folderId || '')) {
-                    await guard('Folder', need('setFolder')(existing.id, folder.value || null));
-                }
-                toast.ok(creating ? 'Created.' : 'Saved.');
-                go('detail', id);
+                targetId = existing ? existing.id : (saved && (saved.id || saved.Id));
             } else if (creating) {
                 const saved = await guard('Create', need('setCipher')(
                     name.value.trim(), secret.value, {
@@ -854,27 +1352,22 @@ function editScreen(payload) {
                         ...(isLogin() ? { username: username.value.trim(), site: site.value.trim() } : {}),
                     }));
                 secret.value = '';
-                const newId = saved && (saved.id || saved.Id);
-                if (newId && folder.value) await guard('Folder', need('setFolder')(newId, folder.value));
-                toast.ok('Created and wrapped.');
-                go('detail', newId);
+                targetId = saved && (saved.id || saved.Id);
             } else {
-                /*
-                 * Not trimmed and not coerced: a secret may legitimately begin
-                 * or end in whitespace, and only a genuinely empty box means
-                 * "keep it". `editCipher` takes null as "keep what is stored",
-                 * so a rename does not need the plaintext.
-                 */
                 const replacement = secret.value.length > 0 ? secret.value : null;
-                await guard('Save', need('editCipher')(existing.id, name.value.trim(), replacement,
-                    isLogin() ? { username: username.value.trim(), site: site.value.trim() } : {}));
-                if (folder.value !== (existing.folderId || '')) {
-                    await guard('Folder', need('setFolder')(existing.id, folder.value || null));
-                }
+                await withLossCheck('Save', allowLost => need('editCipher')(existing.id, name.value.trim(), replacement,
+                    { ...(isLogin() ? { username: username.value.trim(), site: site.value.trim() } : {}), allowLost }));
                 secret.value = '';
-                toast.ok(replacement === null ? 'Saved.' : 'Saved and re-wrapped.');
-                go('detail', existing.id);
+                targetId = existing.id;
             }
+            const nextFolder = folder.value || null;
+            if (existing && nextFolder !== (existing.folderId || null)) {
+                await guard('Folder', need('setFolder')(existing.id, nextFolder));
+            } else if (creating && !isTypedKind(kind()) && targetId && nextFolder) {
+                await guard('Folder', need('setFolder')(targetId, nextFolder));
+            }
+            toast.ok(creating ? 'Created.' : 'Saved.');
+            go('detail', targetId);
         } catch {
             save.disabled = false;
             save.textContent = creating ? 'Create' : 'Save';
@@ -890,30 +1383,98 @@ function editScreen(payload) {
             creating ? field('Type', type) : null,
             kindHost,
             field('Folder', folder),
-            eyebrow('Will be wrapped to'),
+            sectionHeading('Recipients'),
             coverage),
         footer(save));
 }
 
-/**
- * Name the devices a write would reach, and nothing else.
- *
- * This used to print "N recipient stanza(s) (policy: every default-encrypt
- * registry entry)" -- a count of age stanzas and the name of the policy that
- * produced it, neither of which is a thing the user owns -- and then a "Coverage
- * hole" banner claiming "Items written here will not open on that device". The
- * banner was wrong in the commonest case: an enrolled browser's own passkey is
- * always skipped as `no_local_authenticator` (wraps do not tap), while the
- * paired Software entry `enrollPasskey` publishes covers that device anyway. It
- * fired on every visit to New item, Edit item and Recipients, and offered no
- * action.
- *
- * Names come from the registry minus what policy skipped, which is the same
- * covered/dropped split the bulk-protect pips already draw.
- */
+function generatorControls(setValue) {
+    const store = bridge()?.generatorOptions;
+    let opts = {
+        password: { length: 20, lowercase: true, uppercase: true, digits: true, symbols: true },
+        passphrase: { words: 6, separator: '-', capitalize: false, includeNumber: false },
+    };
+    let last = null;
+    async function generate(kind) {
+        last = kind;
+        try {
+            setValue(kind === 'password'
+                ? await need('generatePassword')(opts.password)
+                : await need('generatePassphrase')(opts.passphrase));
+        } catch (err) {
+            toast.error(`Generate: ${errorText(err)}`);
+        }
+    }
+    function changed() {
+        store?.set(opts).catch(() => {});
+        if (last) generate(last);
+    }
+    const num = (min, max, get, set) => {
+        const el = h('input', { class: 'input', type: 'number', min: String(min), max: String(max), value: String(get()) });
+        el.addEventListener('change', () => {
+            const n = Math.round(Number(el.value));
+            if (!Number.isFinite(n)) { el.value = String(get()); return; }
+            set(Math.min(max, Math.max(min, n)));
+            el.value = String(get());
+            changed();
+        });
+        return el;
+    };
+    const check = (label, get, set, keepGuard) => {
+        const box = h('input', { type: 'checkbox', checked: get() });
+        box.addEventListener('change', () => {
+            if (keepGuard && !keepGuard(box.checked)) { box.checked = true; return; }
+            set(box.checked);
+            changed();
+        });
+        return h('label', { class: 'row hint' }, box, h('span', { text: label }));
+    };
+    const pw = () => opts.password;
+    const pp = () => opts.passphrase;
+    const keepOneClass = (on) => on || ['lowercase', 'uppercase', 'digits', 'symbols']
+        .filter(k => pw()[k]).length > 1;
+    const sep = h('input', { class: 'input mono', type: 'text', maxlength: '3', value: pp().separator });
+    sep.addEventListener('change', () => { pp().separator = sep.value; changed(); });
+
+    const panel = h('details', { class: 'generator-options' },
+        h('summary', { class: 'hint', text: 'Options' }));
+    function fill() {
+        while (panel.childNodes.length > 1) panel.lastChild.remove();
+        sep.value = pp().separator;
+        panel.append(
+            field('Length', num(8, 128, () => pw().length, v => { pw().length = v; })),
+            row(
+                check('a-z', () => pw().lowercase, v => { pw().lowercase = v; }, keepOneClass),
+                check('A-Z', () => pw().uppercase, v => { pw().uppercase = v; }, keepOneClass),
+                check('0-9', () => pw().digits, v => { pw().digits = v; }, keepOneClass),
+                check('!@#', () => pw().symbols, v => { pw().symbols = v; }, keepOneClass)),
+            field('Words', num(4, 24, () => pp().words, v => { pp().words = v; })),
+            field('Separator', sep),
+            row(
+                check('Caps', () => pp().capitalize, v => { pp().capitalize = v; }),
+                check('Digit', () => pp().includeNumber, v => { pp().includeNumber = v; })));
+    }
+    fill();
+    store?.get().then(o => { if (o) { opts = o; fill(); } }).catch(() => {});
+
+    return h('div', { class: 'generator' },
+        row(
+            button('Password', () => generate('password'), { variant: 'ghost', compact: true }),
+            button('Passphrase', () => generate('passphrase'), { variant: 'ghost', compact: true })),
+        panel);
+}
+
+export function looksLikeTotpSeed(value) {
+    const v = String(value || '').trim();
+    if (/^otpauth:\/\/totp\//i.test(v)) return true;
+    const compact = /^[A-Za-z2-7]{4}( [A-Za-z2-7]{4})+$/.test(v) ? v.replace(/ /g, '') : v;
+    return compact.length >= 16
+        && (/^[A-Z2-7]+=*$/.test(compact) || /^[a-z2-7]+=*$/.test(compact))
+        && /[2-7]/.test(compact);
+}
+
 async function renderCoverage(host) {
     clear(host);
-    host.appendChild(h('div', { class: 'muted', text: 'Checking the recipient policy...' }));
     let preview;
     let registry;
     try {
@@ -923,50 +1484,50 @@ async function renderCoverage(host) {
         ]);
     } catch (err) {
         clear(host);
-        host.appendChild(banner('danger', 'Recipient policy unavailable', errorText(err)));
+        host.appendChild(banner('danger', 'Policy error', errorText(err)));
         return;
     }
     clear(host);
     if (preview.recipients.length === 0) {
-        host.appendChild(h('div', { class: 'hint hint-danger', text:
-            'No recipients -- a save would produce something nothing can open. '
-            + 'Enrol a passkey or paper recovery first.' }));
+        host.appendChild(h('div', { class: 'hint hint-danger', text: 'Enroll a passkey first.' }));
         return;
     }
     const skipped = new Set(preview.skipped.map(s => String(s.id)));
     const names = registry
         .filter(e => !skipped.has(String(e.id)))
         .map(e => e.displayName || e.id);
-    host.appendChild(h('div', { class: 'hint', text: names.length > 0
-        ? names.join(', ')
-        : `${preview.recipients.length} recipient(s) held by this browser` }));
+    host.appendChild(h('div', {
+        class: 'hint',
+        text: names.length > 0 ? names.join(', ') : `${preview.recipients.length} local key(s)`,
+    }));
 }
 
 function settingsScreen() {
     const email = app.init.result?.email || bridge()?.status?.().email || '';
+    const inPopup = isInToolbarPopup();
     return h('div', { class: 'col' },
-        appBar('Settings', email, { back: () => go('vault') }),
+        appBar('Settings', email, {
+            back: () => go('vault'),
+            actions: [expandActionButton({ route: 'settings' })],
+        }),
         body(
-            navRow('Recipients', 'Who can open your protected items', () => go('recipients')),
-            navRow('Paper recovery', 'Create or use an offline recovery phrase', () => go('recovery')),
-            navRow('Folders', 'Organise the vault', () => go('folders')),
-            navRow('Bulk protect', 'Re-wrap unprotected items', () => go('bulk', { from: 'settings' })),
-            navRow('Audit log', 'What this extension did, locally', () => go('audit')),
+            navRow('qr', 'Pair device', 'QR sync', () => openPairingSheet()),
+            navRow('pqShield', 'Recipients', 'Devices & keys', () => go('recipients')),
+            navRow('paper', 'Paper backup', '24-word recovery key', () => go('recovery')),
+            navRow('settings', 'Folders', 'Organize items', () => go('folders')),
+            navRow('passkey', 'Bulk protect', 'Wrap plain items', () => go('bulk', { from: 'settings' })),
+            navRow('info', 'Audit log', 'Local activity', () => go('audit')),
+            inPopup
+                ? navRow('expand', 'Expanded mode', 'Open in full browser tab', () => openExpandedView({ route: 'settings' }))
+                : navRow(app.expanded ? 'collapse' : 'expand', app.expanded ? 'Compact layout' : 'Expanded layout', 'Toggle workspace width', () => setExpanded(!app.expanded)),
             h('div', { class: 'spacer' }),
             button('Lock', async () => {
                 try { await need('lock')(); } catch (err) { toast.error(`Lock: ${errorText(err)}`); }
                 app.unlocked = false;
                 go('lock');
-            }, { variant: 'secondary', full: true }),
-            // Signing out destroys nothing but a session envelope, and demanding
-            // the master password for it meant you could not sign out of a
-            // server you could not reach -- the exact case where you want to.
+            }, { variant: 'secondary', icon: 'lock', full: true }),
             button('Sign out', async () => {
-                if (!await confirmAction({
-                    title: 'Sign out?',
-                    body: 'The stored session envelope is dropped. You will sign in to Bitwarden again.',
-                    action: 'Sign out',
-                })) return;
+                if (!await confirmAction({ title: 'Sign out?', action: 'Sign out' })) return;
                 try {
                     await guard('Sign out', need('logout')());
                     location.reload();
@@ -974,333 +1535,511 @@ function settingsScreen() {
             }, { variant: 'danger', full: true })));
 }
 
-function navRow(title, sub, onClick) {
+function navRow(glyph, title, sub, onClick) {
     return h('button', { class: 'navrow', type: 'button', onclick: onClick },
+        h('span', { class: 'navrow-ico' }, icon(glyph, 16)),
         h('div', { class: 'navrow-main' },
             h('div', { class: 'navrow-title', text: title }),
             h('div', { class: 'navrow-sub', text: sub })),
-        h('span', { class: 'chev', text: '›' }));
+        h('span', { class: 'chev' }, icon('chev', 16)));
+}
+
+function openImportBackupPubkeySheet(onAdded) {
+    const labelInput = textInput({ value: 'Paper backup', placeholder: 'Label' });
+    const keyInput = h('textarea', {
+        class: 'input mono textarea', rows: '4',
+        placeholder: 'age1mlkem1024x255191... or rw-pub: frames',
+        autocomplete: 'off', spellcheck: 'false',
+    });
+    const status = h('div', { class: 'hint hint-danger' });
+    const addBtn = button('Add key', async () => {
+        status.textContent = '';
+        addBtn.disabled = true;
+        try {
+            await need('importBackupPublicKey')(keyInput.value, labelInput.value);
+            toast.ok('Backup key added.');
+            s.close();
+            onAdded?.();
+        } catch (err) {
+            status.textContent = errorText(err);
+            addBtn.disabled = false;
+        }
+    }, { variant: 'primary', full: true });
+
+    const s = sheet({
+        title: 'Add backup public key',
+        body: h('div', { class: 'stack' },
+            field('Label', labelInput),
+            field('Public key', keyInput, 'Write-only backup key. Never enter 24 words here.'),
+            status),
+        actions: [
+            button('Cancel', () => s.close(), { variant: 'ghost' }),
+            addBtn,
+        ],
+    });
+    document.querySelector('.phone').appendChild(s.el);
+    keyInput.focus();
+}
+
+function recipientGlyph(entry, isStale) {
+    if (isStale) return h('span', { class: 'tone-muted' }, icon('deviceLock', 16));
+    if (entry.kind === 'Recovery') return h('span', { class: 'tone-info' }, icon('paper', 16));
+    if (entry.kind === 'PasskeyPrf' || entry.kind === 'Fido2') return h('span', { class: 'tone-success' }, icon('passkey', 16));
+    return h('span', { class: 'tone-success' }, icon('pqShield', 16));
 }
 
 function recipientsScreen() {
     const host = h('div', { class: 'list-sub' });
     const coverage = h('div', { class: 'list-sub' });
-    reloadRecipients(host);
-    renderCoverage(coverage);
+    const refreshView = () => { reloadRecipients(host); renderCoverage(coverage); };
+    refreshView();
 
     return h('div', { class: 'col' },
-        appBar('Recipients', 'Cross-device registry', { back: () => go('settings') }),
+        appBar('Recipients', null, {
+            back: () => go('settings'),
+            actions: [iconButton('qr', 'Pair device', () => openPairingSheet())],
+        }),
         body(
-            eyebrow('Registry'),
             host,
-            eyebrow('What a write wraps to'),
+            sectionHeading('Active targets'),
             coverage,
             h('div', { class: 'spacer' }),
-            button('Enrol a passkey on this browser', async () => {
+            button('Enroll passkey', async () => {
                 try {
-                    const res = await guard('Enrol passkey', need('enrollPasskey')({}));
-                    toast.ok(`Enrolled ${res?.passkeyRecord?.label || 'passkey'}.`);
-                    reloadRecipients(host);
-                    renderCoverage(coverage);
+                    await guard('Enroll', need('enrollPasskey')({}));
+                    toast.ok('Passkey enrolled.');
+                    refreshView();
                 } catch {}
-            }, { variant: 'primary', full: true })));
+            }, { variant: 'primary', icon: 'passkey', full: true }),
+            button('Add backup public key', () => openImportBackupPubkeySheet(refreshView),
+                { variant: 'secondary', icon: 'paper', full: true })));
+}
+
+function openRecoveryPubkeySheet(entry) {
+    const pubkey = entry && entry.recoveryArmoredPubkey;
+    if (!pubkey) return;
+    const ctrl = pubkeyExportPanel(null, pubkey);
+    const s = sheet({
+        title: entry.displayName || 'Paper backup',
+        body: h('div', { class: 'stack' },
+            h('p', { class: 'hint', text: 'Public key only — scan or copy to add this backup to another vault.' }),
+            ctrl.el),
+        actions: [button('Close', () => s.close(), { variant: 'ghost', full: true })],
+        onClose: () => ctrl.stop(),
+    });
+    document.querySelector('.phone').appendChild(s.el);
 }
 
 async function reloadRecipients(host) {
     clear(host);
-    host.appendChild(h('div', { class: 'muted', text: 'Loading the registry...' }));
     let entries;
-    try {
-        entries = await need('listRecipients')();
-    } catch (err) {
-        clear(host);
-        host.appendChild(banner('danger', 'Registry unavailable', errorText(err)));
-        return;
-    }
+    try { entries = await need('listRecipients')(); }
+    catch (err) { host.appendChild(banner('danger', 'Registry error', errorText(err))); return; }
     clear(host);
     if (!entries.length) {
-        host.appendChild(h('div', { class: 'muted', text: 'No recipients published yet.' }));
+        host.appendChild(h('div', { class: 'muted', text: 'No recipients yet.' }));
         return;
     }
     let stale = new Set();
-    try {
-        stale = new Set((await need('staleBrowserRecipients')()).map(e => e.id));
-    } catch {}
+    try { stale = new Set((await need('staleBrowserRecipients')()).map(e => e.id)); } catch {}
     if (stale.size > 0) {
-        host.appendChild(banner('warning',
-            `${stale.size} browser recipient${stale.size === 1 ? '' : 's'} not held by this browser`,
-            'New items are still wrapped to them. If they belonged to an earlier install of this '
-            + 'browser, remove them; if another browser holds them, keep them.'));
+        host.appendChild(banner('warning', `${stale.size} key(s) not in this browser`, 'Remove old installs if unused.'));
     }
     for (const e of entries) {
-        host.appendChild(h('div', { class: 'srow srow-tall' },
-            h('div', { class: 'srow-main' },
-                h('div', { text: e.displayName || e.id }),
-                h('div', { class: 'mono dim', text: `${e.kind} · ${e.id}` }),
-                stale.has(String(e.id))
-                    ? h('div', { class: 'mono dim', text: 'no key for this on this browser' })
-                    : null,
-                // Only the exception is worth a line. "defaultEncrypt: on" was
-                // printed under every row and said nothing the list did not.
-                e.defaultEncrypt === false
-                    ? h('div', { class: 'mono dim', text: 'new items are NOT wrapped to this' })
-                    : null),
-            // No master password: this sheet's own body says the action does
-            // not break anything already stored, so the gate was contradicting
-            // the text next to it.
-            button('Remove', async () => {
-                if (!await confirmAction({
-                    title: 'Remove this recipient?',
-                    body: `${e.displayName || e.id} will stop being wrapped into new writes. `
-                        + 'Items already wrapped to it keep working.',
-                    action: 'Remove',
-                })) return;
-                try {
-                    await guard('Remove recipient', need('removeRecipient')(e.id));
-                    toast.ok('Removed.');
-                    reloadRecipients(host);
-                } catch {}
-            }, { variant: 'danger' })));
+        const isStale = stale.has(String(e.id));
+        const audit = auditDrawer([
+            ['ID', e.id],
+            ['Kind', e.kind],
+            ['Algorithm', PQ_ALG],
+            ['Default', e.defaultEncrypt === false ? 'Off' : 'On'],
+        ]);
+        const exportQrBtn = (e.kind === 'Recovery' && e.recoveryArmoredPubkey)
+            ? iconButton('qr', 'Export public QR', () => openRecoveryPubkeySheet(e), { testId: 'export-recovery-qr' })
+            : null;
+        host.appendChild(h('div', { class: 'stack' },
+            h('div', { class: 'srow' },
+                recipientGlyph(e, isStale),
+                h('div', { class: 'srow-main' },
+                    h('div', { text: e.displayName || e.id }),
+                    h('div', { class: 'mono dim small', text: e.kind })),
+                exportQrBtn,
+                audit.toggle,
+                button('Remove', async () => {
+                    if (!await confirmAction({
+                        title: 'Remove recipient?',
+                        body: `Stops wrapping new items to ${e.displayName || e.id}.`,
+                        action: 'Remove',
+                    })) return;
+                    try {
+                        await guard('Remove', need('removeRecipient')(e.id));
+                        toast.ok('Removed.');
+                        reloadRecipients(host);
+                    } catch {}
+                }, { variant: 'danger', compact: true })),
+            audit.panel));
     }
 }
-
-/* ── paper recovery ─────────────────────────────────────────────────────── */
 
 function recoveryScreen() {
     return h('div', { class: 'col' },
-        appBar('Paper recovery', null, { back: () => go('settings') }),
+        appBar('Paper backup', null, {
+            back: () => go('settings'),
+            actions: isInToolbarPopup() ? [expandActionButton({ route: 'recovery' })] : [],
+        }),
         body(
-            h('p', { class: 'prose', text:
-                'A recovery identity is an age key derived from a phrase. Written on paper and '
-                + 'kept offline, it opens your protected items when every enrolled device is gone.' }),
-            button('Create a recovery phrase', () => go('recovery-new'), { variant: 'primary', full: true }),
-            h('div', { class: 'spacer' }),
-            eyebrow('Already have a phrase?'),
-            button('Open an item with a phrase', () => go('recovery-use'), { variant: 'secondary', full: true })));
+            button('Create backup phrase', () => go('recovery-new'), { variant: 'primary', icon: 'paper', full: true }),
+            button('Import recovery phrase', () => go('recovery-use'), { variant: 'secondary', full: true }),
+            button('Check paper copy', () => go('recovery-use', { test: true }), { variant: 'ghost', full: true }),
+            button('Add backup public key', () => openImportBackupPubkeySheet(() => go('recipients')),
+                { variant: 'ghost', full: true })));
 }
 
 function recoveryNewScreen() {
-    const host = h('div', {});
-    const bar = h('div', {}, appBar('New recovery phrase', null, { back: () => go('recovery') }));
-    const start = button('Generate a phrase', async () => {
+    const host = h('div', { class: 'stack' });
+    const bar = h('div', {}, appBar('Paper backup', null, { back: () => go('recovery') }));
+    const start = button('Generate phrase', async () => {
         start.disabled = true;
-        start.textContent = 'Generating...';
+        start.textContent = 'Generating…';
         let res;
-        try {
-            res = await need('generateRecovery')();
-        } catch (err) {
-            toast.error(`Recovery phrase: ${errorText(err)}`);
+        try { res = await need('generateRecovery')(); }
+        catch (err) {
+            toast.error(`Generate: ${errorText(err)}`);
             start.disabled = false;
-            start.textContent = 'Generate a phrase';
+            start.textContent = 'Generate phrase';
             return;
         }
-        if (!res || typeof res.phrase !== 'string' || res.phrase.trim().length === 0) {
-            toast.error('The recovery generator returned no phrase.');
+        if (!res || typeof res.phrase !== 'string' || !res.phrase.trim()) {
+            toast.error('Generation failed.');
             start.disabled = false;
-            start.textContent = 'Generate a phrase';
+            start.textContent = 'Generate phrase';
             return;
         }
         clear(bar);
-        bar.appendChild(appBar('New recovery phrase', null, {}));
+        bar.appendChild(appBar('Paper backup', null, {}));
         clear(host);
         host.appendChild(phrasePanel(res));
     }, { variant: 'primary', full: true });
 
-    host.appendChild(h('div', {},
-        h('div', { class: 'hint', text:
-            'Generated in WASM. Nothing is published until you confirm three of the words; '
-            + 'then only the public key is.' }),
+    host.appendChild(h('div', { class: 'stack' },
+        banner('info', 'Offline backup', 'Confirm 3 words before publishing.'),
         start));
-
     return h('div', { class: 'col' }, bar, body(host));
 }
 
-/**
- * The words of a phrase that is not published yet. The recipient reaches the
- * registry only from the confirm handler, after three words match, so closing
- * the popup at any point before that leaves nothing behind.
- */
+function pubkeyExportPanel(phrase, initialPubkey) {
+    let activePubkey = initialPubkey;
+    let activePurpose = 'vault';
+    let activeIndex = 0;
+    let frames = [];
+    let frameSvgs = [];
+    let pillBtns = [];
+    let frameIdx = 0;
+    let playing = true;
+    let timer = null;
+
+    const qrBox = h('div', { class: 'qr-box' });
+    const pillsHost = h('div', { class: 'frame-pills' });
+    const playBtn = iconButton('pause', 'Pause', togglePlay);
+    const stepBtn = iconButton('step', 'Next frame', () => stepFrame(1));
+    const status = h('div', { class: 'hint hint-danger' });
+    const metaHost = h('div', {});
+
+    function stopTimer() {
+        if (timer) { clearInterval(timer); timer = null; }
+    }
+    onCleanup(stopTimer);
+
+    function startTimer() {
+        stopTimer();
+        if (!playing || frames.length <= 1) return;
+        timer = setInterval(() => stepFrame(1), 900);
+    }
+
+    function togglePlay() {
+        playing = !playing;
+        playBtn.replaceChildren(icon(playing ? 'pause' : 'play', 16));
+        playBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+        if (playing) startTimer(); else stopTimer();
+    }
+
+    function stepFrame(delta) {
+        if (!frames.length) return;
+        frameIdx = (frameIdx + delta + frames.length) % frames.length;
+        paintFrame();
+    }
+
+    function paintFrame() {
+        if (!frameSvgs.length) return;
+        qrBox.replaceChildren(frameSvgs[frameIdx]);
+        for (let idx = 0; idx < pillBtns.length; idx++) {
+            pillBtns[idx].classList.toggle('frame-pill-on', idx === frameIdx);
+        }
+    }
+
+    async function loadPubkey(pubkey, purpose, index) {
+        status.textContent = '';
+        activePubkey = pubkey;
+        activePurpose = purpose;
+        activeIndex = index;
+        try {
+            frames = await encodePubkeyFrames(pubkey, 3);
+            frameSvgs = frames.map((f, idx) => qrSvg(f, {
+                size: 184,
+                label: `Public key QR frame ${idx + 1} of ${frames.length}`,
+            }));
+            clear(pillsHost);
+            pillBtns = frames.map((_, idx) => {
+                const btn = h('button', {
+                    type: 'button',
+                    class: 'frame-pill',
+                    onclick: () => { frameIdx = idx; paintFrame(); },
+                    text: `${idx + 1} / ${frames.length}`,
+                });
+                pillsHost.appendChild(btn);
+                return btn;
+            });
+            frameIdx = 0;
+            paintFrame();
+            startTimer();
+            const audit = auditDrawer([
+                ['Algorithm', PQ_ALG],
+                ['Slot', `${activePurpose} #${activeIndex}`],
+                ['Prefix', `${activePubkey.slice(0, 28)}…`],
+            ]);
+            clear(metaHost);
+            metaHost.appendChild(h('div', { class: 'stack' },
+                h('div', { class: 'row-between' },
+                    h('span', { class: 'mono dim small', text: `${activePurpose} #${activeIndex}` }),
+                    audit.toggle),
+                audit.panel));
+        } catch (err) {
+            stopTimer();
+            status.textContent = errorText(err);
+        }
+    }
+
+    const purposeInput = textInput({ value: 'vault', placeholder: 'vault' });
+    const indexInput = h('input', { class: 'input mono', type: 'number', min: '0', max: '99', value: '0' });
+    const deriveBtn = button('Derive', async () => {
+        status.textContent = '';
+        deriveBtn.disabled = true;
+        try {
+            const p = purposeInput.value.trim() || 'vault';
+            const idx = Math.max(0, Math.round(Number(indexInput.value) || 0));
+            const res = await need('exportRecoveryPublicKey')(phrase, { purpose: p, index: idx });
+            await loadPubkey(res.armoredPubkey, res.purpose, res.index);
+            toast.ok(`Derived ${res.purpose} #${res.index}.`);
+        } catch (err) {
+            status.textContent = errorText(err);
+        } finally {
+            deriveBtn.disabled = false;
+        }
+    }, { compact: true });
+
+    const deriveDrawer = phrase
+        ? h('details', { class: 'drawer-details' },
+            h('summary', { text: 'Derive key' }),
+            field('Purpose', purposeInput),
+            field('Index', indexInput),
+            deriveBtn)
+        : null;
+
+    const panel = h('div', { class: 'stack' },
+        h('div', { class: 'qr-stage' },
+            qrBox,
+            row(pillsHost, playBtn, stepBtn)),
+        button('Copy public key', async () => {
+            try {
+                await writeClipboard(activePubkey);
+                toast.ok('Public key copied.');
+            } catch (err) { toast.error(`Copy: ${errorText(err)}`); }
+        }, { icon: 'copy', full: true }),
+        metaHost,
+        deriveDrawer,
+        status);
+
+    loadPubkey(initialPubkey, 'vault', 0);
+    return { el: panel, stop: stopTimer };
+}
+
 function phrasePanel(res) {
     const words = res.phrase.trim().split(/\s+/);
-    const grid = h('div', { class: 'phrase-grid' });
-    words.forEach((w, i) => {
-        grid.appendChild(h('div', { class: 'phrase-word' },
-            h('span', { class: 'phrase-idx', text: String(i + 1) }),
-            h('span', { class: 'mono', text: w })));
-    });
+    const panel = h('div', { class: 'stack' });
+    let exportCtrl = null;
 
-    const checkIdx = pickDistinct(words.length, Math.min(3, words.length));
-    const inputs = checkIdx.map(() => textInput({ mono: true, placeholder: 'word' }));
-    const status = h('div', { class: 'hint hint-danger' });
-    const panel = h('div', {});
+    const stopExport = () => { if (exportCtrl) { exportCtrl.stop(); exportCtrl = null; } };
+    onCleanup(stopExport);
 
-    const done = button('I have written it down', async () => {
-        const wrong = checkIdx.filter((idx, n) =>
-            inputs[n].value.trim().toLowerCase() !== words[idx].toLowerCase());
-        if (wrong.length > 0) {
-            status.textContent = `Word ${wrong.map(i => i + 1).join(', ')} does not match. `
-                + 'Check the copy you wrote down.';
-            return;
-        }
-        status.textContent = '';
-        done.disabled = true;
-        done.textContent = 'Publishing...';
-        let published;
-        try {
-            published = await need('publishRecovery')(res.armoredPubkey, 'Paper recovery');
-        } catch (err) {
-            toast.error(`Publish recovery: ${errorText(err)}`);
-            done.disabled = false;
-            done.textContent = 'I have written it down';
-            return;
-        }
-        clear(panel);
-        panel.appendChild(h('div', {},
-            banner('success', 'Recovery phrase published',
-                'New items are wrapped to it from now on. Earlier phrases stay valid recipients '
-                + 'until you remove them in Settings -> Recipients.'),
-            h('div', { class: 'hint', text: published && published.registryEntryId
-                ? `Registry entry: ${published.registryEntryId}` : '' }),
-            button('Test it now', () => go('recovery-use', { test: true }), { variant: 'primary', full: true }),
-            button('Done', () => go('settings'), { variant: 'ghost', full: true })));
-        toast.ok('Recovery phrase verified and published.');
-    }, { variant: 'primary', full: true });
-
-    const discard = button('Discard these words', async () => {
-        if (!await confirmAction({
-            title: 'Discard this phrase?',
-            body: 'Nothing has been published yet, so discarding leaves your vault unchanged.',
-            action: 'Discard',
-        })) return;
+    const discard = () => button('Discard', async () => {
+        if (!await confirmAction({ title: 'Discard phrase?', action: 'Discard' })) return;
         go('recovery');
     }, { variant: 'ghost', full: true });
 
-    panel.appendChild(h('div', {},
-        banner('warning', 'Write these down on paper',
-            'Do not copy, photograph or type them anywhere. They are published only after you '
-            + 'confirm three of them below.'),
-        eyebrow(`Recovery phrase · ${words.length} words`),
-        grid,
-        h('div', { class: 'spacer' }),
-        eyebrow('Confirm three words'),
-        ...checkIdx.map((idx, n) => field(`Word ${idx + 1}`, inputs[n])),
-        status,
-        done,
-        discard));
+    function showWords() {
+        stopExport();
+        const grid = h('div', { class: 'phrase-grid' });
+        words.forEach((w, i) => {
+            grid.appendChild(h('div', { class: 'phrase-word' },
+                h('span', { class: 'phrase-idx', text: String(i + 1) }),
+                h('span', { class: 'mono', text: w })));
+        });
+        const pubHost = h('div', {});
+        let pubOpen = false;
+        const pubToggle = button('Export key', () => {
+            pubOpen = !pubOpen;
+            if (pubOpen) {
+                exportCtrl = pubkeyExportPanel(res.phrase, res.armoredPubkey);
+                pubHost.replaceChildren(exportCtrl.el);
+            } else {
+                stopExport();
+                clear(pubHost);
+            }
+        }, { variant: 'secondary', icon: 'qr', full: true });
+
+        clear(panel);
+        panel.appendChild(h('div', { class: 'stack' },
+            banner('warning', 'Write on paper', 'Never copy or screenshot words.'),
+            grid,
+            pubToggle,
+            pubHost,
+            button('Saved on paper', showCheck, { variant: 'primary', full: true }),
+            discard()));
+    }
+
+    function showCheck() {
+        stopExport();
+        const checkIdx = pickDistinct(words.length, Math.min(3, words.length));
+        const inputs = checkIdx.map(() => textInput({ mono: true, placeholder: 'word' }));
+        const status = h('div', { class: 'hint hint-danger' });
+
+        const done = button('Confirm & publish', async () => {
+            const wrong = checkIdx.filter((idx, n) =>
+                inputs[n].value.trim().toLowerCase() !== words[idx].toLowerCase());
+            if (wrong.length > 0) {
+                status.textContent = `Word ${wrong.map(i => i + 1).join(', ')} mismatch.`;
+                return;
+            }
+            status.textContent = '';
+            done.disabled = true;
+            done.textContent = 'Publishing…';
+            try {
+                await need('publishRecovery')(res.armoredPubkey, 'Paper backup');
+            } catch (err) {
+                toast.error(`Publish: ${errorText(err)}`);
+                done.disabled = false;
+                done.textContent = 'Confirm & publish';
+                return;
+            }
+            clear(panel);
+            panel.appendChild(h('div', { class: 'stack' },
+                banner('success', 'Backup active', 'New items wrap to this key.'),
+                button('Check paper copy', () => go('recovery-use', { test: true }), { variant: 'primary', full: true }),
+                button('Done', () => go('settings'), { variant: 'ghost', full: true })));
+            toast.ok('Backup key published.');
+        }, { variant: 'primary', full: true });
+
+        for (const inp of inputs) inp.addEventListener('keydown', e => { if (e.key === 'Enter') done.click(); });
+        clear(panel);
+        panel.appendChild(h('div', { class: 'stack' },
+            sectionHeading('Verify 3 words'),
+            ...checkIdx.map((idx, n) => field(`Word ${idx + 1}`, inputs[n])),
+            status,
+            done,
+            button('Show words', showWords, { variant: 'ghost', full: true }),
+            discard()));
+        setTimeout(() => inputs[0]?.focus(), 0);
+    }
+
+    showWords();
     return panel;
 }
 
 function recoveryUseScreen(payload) {
-    const items = allItems().filter(i => i.rage);
-    const pick = h('select', { class: 'input' },
-        ...items.map(i => h('option', { value: i.id, text: i.name || i.id })));
-    const phrase = h('textarea', { class: 'input mono textarea', rows: '3', placeholder: 'your recovery phrase' });
+    const checking = !!(payload && payload.test);
+    const phrase = h('textarea', {
+        class: 'input mono textarea', rows: '3', placeholder: '24 words',
+        autocomplete: 'off', autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false',
+    });
+    const allowLost = h('input', { type: 'checkbox', id: 'import-allow-lost' });
     const out = h('div', {});
-    let hideTimer = null;
-    const hide = () => {
-        if (hideTimer) { clearInterval(hideTimer); hideTimer = null; }
-        clear(out);
-    };
-
-    const run = button('Open the item', async () => {
-        if (!pick.value) { toast.error('Pick an item.'); return; }
-        if (!phrase.value.trim()) { toast.error('Type your recovery phrase.'); return; }
+    const label = checking ? 'Check' : 'Import';
+    const run = button(label, async () => {
+        if (!phrase.value.trim()) { toast.error('Enter recovery phrase.'); return; }
         run.disabled = true;
-        run.textContent = 'Decrypting...';
-        hide();
+        clear(out);
         try {
-            let value = await need('recoverFromPhrase')(pick.value, phrase.value.trim());
-            phrase.value = '';
-            let left = 10;
-            const countdown = h('span', { class: 'mono dim', text: `hides in ${left}s` });
-            out.appendChild(h('div', { class: 'secret-open' },
-                h('div', { class: 'secret-value mono', text: value }),
-                row(
-                    button('Copy', async () => {
-                        try {
-                            await need('copySecret')(value);
-                            toast.ok('Copied. The clipboard is cleared in 30 seconds.');
-                        } catch (err) { toast.error(`Copy: ${errorText(err)}`); }
-                    }, {}),
-                    button('Hide', () => { value = ''; hide(); }, { variant: 'ghost' }),
-                    countdown)));
-            hideTimer = setInterval(() => {
-                left -= 1;
-                countdown.textContent = `hides in ${left}s`;
-                if (left <= 0) { value = ''; hide(); }
-            }, 1000);
+            if (checking) {
+                const r = await need('checkRecoveryPhrase')(phrase.value);
+                out.appendChild(r.matches
+                    ? banner('success', 'Match confirmed', r.entryName)
+                    : banner('danger', 'No match', 'Check spelling against paper.'));
+            } else {
+                const r = await need('importRecoveryPhrase')(phrase.value, ({ current, total }) => {
+                    run.textContent = `${current + 1} / ${total}…`;
+                }, { allowLost: allowLost.checked });
+                phrase.value = '';
+                const issues = (r.failed?.length || 0) + (r.wouldLoseKeys?.length || 0) + (r.changedElsewhere?.length || 0);
+                out.appendChild(banner(issues ? 'warning' : 'success',
+                    `${r.rewrapped} / ${r.total} ready`,
+                    r.failed?.length ? r.failed[0].error : (issues ? 'Some items skipped.' : null)));
+            }
         } catch (err) {
-            out.appendChild(banner('danger', 'Recovery failed', errorText(err)));
+            phrase.value = '';
+            out.appendChild(banner('danger', 'Failed', errorText(err)));
         } finally {
             run.disabled = false;
-            run.textContent = 'Open the item';
+            run.textContent = label;
         }
     }, { variant: 'primary', full: true });
 
     return h('div', { class: 'col' },
-        appBar(payload && payload.test ? 'Test your paper backup' : 'Recover with a phrase', null,
-            { back: () => { hide(); go('recovery'); } }),
+        appBar(checking ? 'Check copy' : 'Import phrase', null, { back: () => go('recovery') }),
         body(
-            payload && payload.test
-                ? banner('info', 'Type the phrase from your paper',
-                    'Opening any protected item proves the copy you wrote down works.')
-                : null,
-            items.length === 0
-                ? banner('warning', 'Nothing to recover', 'No hardware-protected items in this vault.')
-                : null,
-            field('Item', pick),
-            field('Recovery phrase', phrase, 'Never leaves this page; the age identity is derived in WASM.'),
+            field('Recovery phrase', phrase),
+            checking ? null : h('label', { class: 'check-row' }, allowLost, ' Allow dropping unreachable keys'),
             run,
             out));
 }
 
-/* ── folders ────────────────────────────────────────────────────────────── */
-
 function foldersScreen() {
-    const name = textInput({ placeholder: 'New folder name' });
+    const name = textInput({ placeholder: 'Folder name' });
     const list = h('div', { class: 'list-sub' });
     for (const f of folders()) {
         const rename = textInput({ value: f.name });
         list.appendChild(h('div', { class: 'srow srow-tall' },
             h('div', { class: 'srow-main' }, rename,
-                h('div', { class: 'mono dim', text: `${f.count} item(s)` })),
+                h('div', { class: 'mono dim small', text: `${f.count}` })),
             button('Rename', async () => {
-                if (!rename.value.trim()) { toast.error('Folder name required.'); return; }
+                if (!rename.value.trim()) { toast.error('Name required.'); return; }
                 try {
-                    await guard('Rename folder', need('renameFolder')(f.id, rename.value.trim()));
+                    await guard('Rename', need('renameFolder')(f.id, rename.value.trim()));
                     toast.ok('Renamed.');
                     render();
                 } catch {}
-            }, {}),
-            // Eight pixels from Rename, in the same row, and it was one
-            // unguarded tap. Say what survives it -- the folder is a label, not
-            // a container, and nothing in it is deleted.
+            }, { compact: true }),
             button('Delete', async () => {
                 if (!await confirmAction({
-                    title: `Delete the folder "${f.name}"?`,
-                    body: `The ${f.count} item(s) in it are not deleted -- they move to no folder `
-                        + 'and stay in the vault. Only the folder itself goes.',
-                    action: 'Delete folder',
+                    title: `Delete "${f.name}"?`,
+                    body: 'Items stay in vault.',
+                    action: 'Delete',
                 })) return;
                 try {
-                    await guard('Delete folder', need('deleteFolder')(f.id));
+                    await guard('Delete', need('deleteFolder')(f.id));
                     toast.ok('Deleted.');
                     render();
                 } catch {}
-            }, { variant: 'danger' })));
+            }, { variant: 'danger', compact: true })));
     }
-    if (folders().length === 0) {
-        list.appendChild(h('div', { class: 'muted', text: 'No folders.' }));
-    }
+    if (folders().length === 0) list.appendChild(h('div', { class: 'muted', text: 'No folders.' }));
 
     return h('div', { class: 'col' },
         appBar('Folders', null, { back: () => go('settings') }),
         body(
-            field('Create', name),
-            button('Create folder', async () => {
-                if (!name.value.trim()) { toast.error('Folder name required.'); return; }
+            field('New folder', name),
+            button('Create', async () => {
+                if (!name.value.trim()) { toast.error('Name required.'); return; }
                 try {
-                    await guard('Create folder', need('createFolder')(name.value.trim()));
+                    await guard('Create', need('createFolder')(name.value.trim()));
                     toast.ok('Created.');
                     render();
                 } catch {}
@@ -1309,16 +2048,6 @@ function foldersScreen() {
             list));
 }
 
-/* ── bulk protect ───────────────────────────────────────────────────────── */
-
-/**
- * Back out of bulk-protect to wherever the user actually came from.
- *
- * The back arrow used to be `go(only ? 'detail' : 'settings')`, which inferred
- * the origin from the payload and got it wrong for the commonest entrance: the
- * "Protect" banner on the vault screen passes no payload, so anyone who tapped
- * it was returned to a Settings screen they had never opened.
- */
 function bulkBack(payload) {
     const only = payload && payload.only;
     const from = payload && payload.from;
@@ -1336,8 +2065,6 @@ function bulkScreen(payload) {
     let coveredIds = null;
 
     (async () => {
-        clear(coverage);
-        coverage.appendChild(h('div', { class: 'muted', text: 'Reading the recipient policy...' }));
         try {
             const [preview, registry] = await Promise.all([
                 need('previewEncryptRecipients')(),
@@ -1351,11 +2078,11 @@ function bulkScreen(payload) {
                 coverage.appendChild(h('div', { class: 'srow' },
                     h('span', { class: `pip ${drop ? 'pip-off' : 'pip-on'}` }),
                     h('span', { class: 'srow-main', text: e.displayName || e.id }),
-                    h('span', { class: 'mono dim', text: drop ? drop.reason : 'covered' })));
+                    h('span', { class: 'mono dim', text: drop ? drop.reason : 'ready' })));
             }
         } catch (err) {
             clear(coverage);
-            coverage.appendChild(banner('danger', 'Recipient policy unavailable', errorText(err)));
+            coverage.appendChild(banner('danger', 'Policy error', errorText(err)));
         }
     })();
 
@@ -1364,22 +2091,24 @@ function bulkScreen(payload) {
         progress.appendChild(h('div', { class: 'srow' },
             h('span', { class: 'mono dim', text: `${(d.current ?? 0) + 1}/${d.total ?? '?'}` }),
             h('span', { class: 'srow-main', text: itemById(d.cipherId)?.name || d.cipherId || '' }),
-            h('span', { class: d.status === 'failed' ? 'mono danger' : 'mono dim',
-                text: d.status === 'failed' ? (d.error || 'failed') : d.status })));
+            h('span', {
+                class: d.status === 'failed' ? 'mono danger' : 'mono dim',
+                text: d.status === 'failed' ? (d.error || 'failed') : d.status,
+            })));
         progress.scrollTop = progress.scrollHeight;
     };
 
-    const run = button(`Protect ${targets.length} item${targets.length === 1 ? '' : 's'}`, async () => {
+    const run = button(`Protect ${targets.length}`, async () => {
         if (targets.length === 0) { toast.error('Nothing to protect.'); return; }
         run.disabled = true;
-        run.textContent = 'Working...';
+        run.textContent = 'Protecting…';
         clear(progress);
         window.addEventListener('ragewarden:bulk-progress', onProgress);
         try {
             const res = await need('bulkProtect')(coveredIds, targets.map(i => i.id));
             const failed = (res.failed || []).length;
             if (failed > 0) {
-                toast.warn(`${res.protected} protected, ${failed} failed. See the list.`);
+                toast.warn(`${res.protected} ok, ${failed} failed.`);
                 for (const f of res.failed) {
                     progress.appendChild(h('div', { class: 'srow' },
                         h('span', { class: 'mono danger', text: 'failed' }),
@@ -1387,64 +2116,43 @@ function bulkScreen(payload) {
                         h('span', { class: 'mono dim', text: f.error })));
                 }
             } else {
-                toast.ok(`${res.protected} item(s) re-wrapped to ${res.recipientsUsed} recipient(s).`);
-            }
-            if (Array.isArray(res.alsoWrappedTo) && res.alsoWrappedTo.length > 0) {
-                toast.info('Also wrapped to: '
-                    + res.alsoWrappedTo.map(r => r.displayName || r.id).join(', '));
+                toast.ok(`Protected ${res.protected}.`);
             }
             render();
         } catch (err) {
-            toast.error(`Bulk protect: ${errorText(err)}`);
+            toast.error(`Protect: ${errorText(err)}`);
         } finally {
             window.removeEventListener('ragewarden:bulk-progress', onProgress);
             run.disabled = false;
-            run.textContent = `Protect ${targets.length} item${targets.length === 1 ? '' : 's'}`;
+            run.textContent = `Protect ${targets.length}`;
         }
-    }, { variant: 'primary', full: true });
+    }, { variant: 'primary', icon: 'pqShield', full: true });
 
     return h('div', { class: 'col' },
-        appBar('Bulk protect', `${targets.length} target(s)`, { back: bulkBack(payload) }),
+        appBar('Bulk protect', `${targets.length}`, { back: bulkBack(payload) }),
         body(
-            banner('info', 'One tap for the whole batch',
-                'Your key is tapped once to open this browser\'s identity; every item is then '
-                + 're-wrapped with it. An item that identity cannot open asks for its own tap.'),
-            eyebrow('Coverage'),
+            sectionHeading('Recipients'),
             coverage,
-            eyebrow('Items'),
+            sectionHeading('Items'),
             h('div', { class: 'list-sub' },
                 ...targets.map(i => h('div', { class: 'srow' },
                     h('span', { class: 'srow-main', text: i.name || i.id }),
                     h('span', { class: 'mono dim', text: i.folder || '' })))),
-            eyebrow('Progress'),
             progress),
         footer(run));
 }
 
-/* ── audit ──────────────────────────────────────────────────────────────── */
-
 function auditScreen() {
     const list = h('div', { class: 'list-sub' });
     (async () => {
-        clear(list);
-        list.appendChild(h('div', { class: 'muted', text: 'Loading...' }));
         const b = bridge();
-        if (!b || !b.audit || typeof b.audit.tail !== 'function') {
-            clear(list);
-            list.appendChild(banner('danger', 'Unavailable', 'This build exposes no audit log.'));
-            return;
-        }
+        if (!b || !b.audit || typeof b.audit.tail !== 'function') return;
         let entries = [];
-        try {
-            entries = await b.audit.tail(200);
-        } catch (err) {
-            clear(list);
-            list.appendChild(banner('danger', 'Audit log failed', errorText(err)));
-            return;
-        }
+        try { entries = await b.audit.tail(200); }
+        catch (err) { list.appendChild(banner('danger', 'Audit error', errorText(err))); return; }
         clear(list);
         if (!entries.length) {
-            list.appendChild(h('div', { class: 'muted', text: 'Nothing recorded yet.' }));
+            list.appendChild(h('div', { class: 'muted', text: 'Empty.' }));
             return;
         }
         for (const e of entries) {
@@ -1455,21 +2163,15 @@ function auditScreen() {
         }
     })();
 
-    // No Clear button. It erased the record of everything this extension had
-    // done -- the one thing that would show a user an unexpected tap or an
-    // unexpected write -- on a single tap with no confirmation, and an audit log
-    // a stranger at your keyboard can wipe is not an audit log.
     return h('div', { class: 'col' },
-        appBar('Audit log', 'Local to this browser profile', { back: () => go('settings') }),
+        appBar('Audit log', null, { back: () => go('settings') }),
         body(list));
 }
-
-/* ── chrome plumbing ────────────────────────────────────────────────────── */
 
 function activeTab() {
     return new Promise((resolve, reject) => {
         if (typeof chrome === 'undefined' || !chrome.tabs || !chrome.tabs.query) {
-            reject(new Error('chrome.tabs is unavailable -- open the popup from the toolbar'));
+            reject(new Error('Open from toolbar'));
             return;
         }
         try {
@@ -1494,8 +2196,6 @@ function sendToTab(tabId, message) {
     });
 }
 
-/* ── router ─────────────────────────────────────────────────────────────── */
-
 const ROUTES = {
     boot: bootScreen,
     lock: lockScreen,
@@ -1513,6 +2213,7 @@ const ROUTES = {
 };
 
 function render() {
+    runCleanups();
     let node;
     try {
         const fn = ROUTES[app.route] || bootScreen;
@@ -1520,23 +2221,46 @@ function render() {
     } catch (err) {
         toast.error(errorText(err));
         node = h('div', { class: 'centered' },
-            banner('danger', 'This screen failed to render', errorText(err)),
-            button('Back to the vault', () => go('vault'), { variant: 'primary', full: true }));
+            banner('danger', 'Render error', errorText(err)),
+            button('Vault', () => go('vault'), { variant: 'primary', full: true }));
     }
     clear(screenEl);
     screenEl.appendChild(node);
+    if (app.route === 'vault') {
+        try { performance.mark('rw:render:vault'); } catch {}
+    }
 }
 
 function applyInit(state) {
     if (!state) return;
+    const prev = app.init;
+    const wasPreview = !!(prev && prev.preview);
     app.init = state;
     if (app.init.phase === 'ready') {
-        if (app.init.mockTap) {
-            toast.error(app.init.backendLabel || 'MOCK TAP BUILD -- no device is ever touched.');
+        if (app.init.mockTap && !state.preview) {
+            toast.error(app.init.backendLabel || 'MOCK TAP — no hardware.');
         }
         app.unlocked = !state.locked;
-        if (app.route === 'boot' || (!app.unlocked && app.route !== 'lock')) go(app.unlocked ? 'vault' : 'lock');
-        else render();
+        if (app.route === 'boot' || (!app.unlocked && app.route !== 'lock')) {
+            if (app.unlocked && pendingDeepLink) {
+                const dl = pendingDeepLink;
+                pendingDeepLink = null;
+                try {
+                    const clean = new URL(location.href);
+                    clean.searchParams.delete('route');
+                    clean.searchParams.delete('id');
+                    clean.searchParams.delete('pair');
+                    history.replaceState(null, '', clean.toString());
+                } catch {}
+                const target = (dl.route && ROUTES[dl.route]) ? dl.route : 'vault';
+                const payload = dl.id ? (target === 'detail' ? dl.id : { id: dl.id }) : null;
+                go(target, payload);
+                if (dl.pair) openPairingSheet({ initialTab: dl.pair === 'pair' ? 'pair' : 'show' });
+            } else {
+                go(app.unlocked ? 'vault' : 'lock');
+            }
+        }
+        else if (!wasPreview || state.locked || prev.hostPermissionMissing !== state.hostPermissionMissing) render();
     } else {
         go('boot');
     }
@@ -1548,12 +2272,6 @@ window.addEventListener('ragewarden:locked', () => {
     if (app.route !== 'lock') go('lock');
 });
 
-/*
- * The glue is a separate module script. If it happens to execute before this
- * one, its `ragewarden:init` event fires with no listener attached, so the
- * popup would sit on the boot screen forever. Poll the state it also parks on
- * `window.RagewardenInit` until it settles.
- */
 const initPoll = setInterval(() => {
     const state = window.RagewardenInit;
     if (!state) return;
@@ -1565,19 +2283,56 @@ const initPoll = setInterval(() => {
 }, 200);
 setTimeout(() => clearInterval(initPoll), 120_000);
 
+let offlineShown = '';
+window.addEventListener('ragewarden:offline-changed', (ev) => {
+    const d = ev.detail || {};
+    const key = `${!!d.offline}/${d.pending || 0}/${d.conflicts || 0}`;
+    if (key === offlineShown) return;
+    offlineShown = key;
+    if (app.route === 'vault') render();
+});
+
 window.addEventListener('ragewarden:vault-updated', () => {
     if (app.route === 'vault') render();
 });
 
-/*
- * The console, not the toaster.
- *
- * Every path the user can start already reports its own failure through
- * `guard()` or a local catch, so these handlers only ever caught internal
- * throws -- and turned each one into a sticky red toast of raw internal text
- * that named a function the user has never heard of and offered nothing to do
- * about it. A stack trace belongs where stack traces go.
- */
+const AUTO_SYNC_ROUTES = new Set(['vault', 'recipients']);
+const AUTO_SYNC_DEBOUNCE_MS = 4000;
+let autoSyncInFlight = false;
+let lastAutoSyncAt = 0;
+
+async function autoSyncIfUnlocked() {
+    if (!app.unlocked || autoSyncInFlight) return;
+    if (!AUTO_SYNC_ROUTES.has(app.route)) return;
+    if (document.querySelector('.sheet-backdrop')) return;
+    const now = Date.now();
+    if (now - lastAutoSyncAt < AUTO_SYNC_DEBOUNCE_MS) return;
+    const b = bridge();
+    if (!b || typeof b.refresh !== 'function') return;
+    autoSyncInFlight = true;
+    lastAutoSyncAt = now;
+    try {
+        await b.refresh();
+        if (AUTO_SYNC_ROUTES.has(app.route) && !document.querySelector('.sheet-backdrop')) {
+            render();
+        }
+    } catch {
+        // Offline or locked — keep current view untouched.
+    } finally {
+        autoSyncInFlight = false;
+    }
+}
+
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') autoSyncIfUnlocked();
+});
+window.addEventListener('focus', () => { autoSyncIfUnlocked(); });
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener((msg) => {
+        if (msg && msg.kind === 'vault.backgroundSynced') autoSyncIfUnlocked();
+    });
+}
+
 window.addEventListener('unhandledrejection', (ev) => {
     console.error('ragewarden popup: unhandled rejection', ev.reason);
 });
@@ -1585,9 +2340,7 @@ window.addEventListener('error', (ev) => {
     console.error('ragewarden popup: script error', ev.message, ev.error);
 });
 
-if (window.RagewardenInit) {
-    app.init = window.RagewardenInit;
-}
-render();
+if (window.RagewardenInit) applyInit(window.RagewardenInit);
+else render();
 
 export { app };

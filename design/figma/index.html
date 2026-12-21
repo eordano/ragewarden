@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ragewarden — Figma Design Extraction Hub</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+
+body.figma-canvas, .figma-header, .figma-section, .figma-row, .figma-pair,
+.figma-artboard-wrap, .figma-artboard-label, .figma-frame { box-sizing: border-box; }
+body.figma-canvas {
+  margin: 0;
+  padding: 48px;
+  background: #E5E3DF;
+  color: #1A1A1A;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  display: flex;
+  flex-direction: column;
+  gap: 56px;
+}
+.figma-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 24px;
+  border-bottom: 1px solid #C8C4BC;
+}
+.figma-header h1 {
+  margin: 0;
+  font-family: 'Source Serif 4', Georgia, serif;
+  font-size: 32px;
+  line-height: 40px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: #1A1A1A;
+}
+.figma-header p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: #5C564F;
+  max-width: 720px;
+}
+.figma-section {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.figma-section-title {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #5C564F;
+}
+.figma-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 32px;
+  align-items: flex-start;
+}
+.figma-pair {
+  display: flex;
+  gap: 20px;
+  align-items: flex-start;
+}
+.figma-artboard-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.figma-artboard-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  height: 16px;
+  line-height: 16px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #3D3934;
+}
+.figma-artboard-label > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.figma-artboard-size {
+  flex-shrink: 0;
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 11px;
+  font-weight: 500;
+  color: #706A63;
+}
+.figma-frame {
+  position: relative;
+  overflow: hidden;
+  border-radius: 14px;
+  border: none;
+  box-shadow: 0 0 0 1px rgba(20, 16, 12, 0.14), 0 8px 28px rgba(20, 16, 12, 0.12);
+}
+
+
+.hub-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 20px; }
+.hub-card {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 20px; border-radius: 14px; text-decoration: none;
+  background: #FAF6EE; border: 1px solid #D4CFC9; color: #1A1A1A;
+  box-shadow: 0 4px 14px rgba(20,16,12,0.06);
+}
+.hub-card:hover { border-color: #6E5A3C; }
+.hub-card-title { font-family: 'Source Serif 4', Georgia, serif; font-weight: 700; font-size: 18px; }
+.hub-card-desc { font-size: 13px; color: #645C55; line-height: 1.45; }
+.hub-card-file { font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; color: #6E5A3C; }
+.hub-steps {
+  background: #FAF6EE; border: 1px solid #D4CFC9; border-radius: 14px;
+  padding: 20px 24px; max-width: 780px; font-size: 13.5px; line-height: 1.6;
+}
+.hub-steps code {
+  font-family: ui-monospace, Menlo, monospace; font-size: 12px;
+  background: #ECE6DB; padding: 2px 6px; border-radius: 4px;
+}
+
+</style>
+</head>
+<body class="figma-canvas">
+  <header class="figma-header">
+    <h1>Ragewarden — Figma Design Extraction Hub</h1>
+    <p>Serve this folder locally and import each board into its own Figma page using the html.to.design plugin for full Auto Layout conversion.</p>
+  </header>
+  
+<div class="hub-steps">
+  <strong>Import into Figma (html.to.design + Variables):</strong>
+  <ol>
+    <li>Serve locally: <code>cd projects/ragewarden/design && python3 -m http.server 8765</code></li>
+    <li>In Figma, create pages <em>Tokens</em>, <em>Extension</em>, <em>Android</em>, and <em>Terminal</em>.</li>
+    <li>Run the <strong>html.to.design</strong> plugin on each page and import <code>http://localhost:8765/figma/tokens.html</code>, <code>ragemanifest.html</code>, <code>ragedroid.html</code>, and <code>rageterm.html</code> (Auto Layout enabled).</li>
+    <li>Import <code>tokens.json</code> (Tokens Studio) or <code>figma-variables.json</code> (Variables Import) for Light/Dark variable modes.</li>
+  </ol>
+</div>
+<div class="hub-grid">
+  <a class="hub-card" href="tokens.html">
+    <div class="hub-card-title">Design Tokens &amp; Primitives</div>
+    <div class="hub-card-desc">Light/Dark palette, folder colors, type scale, spacing, radii, and 27 extension SVG icons (Source Serif 4 inlined).</div>
+    <div class="hub-card-file">tokens.html</div>
+  </a>
+<a class="hub-card" href="ragemanifest.html">
+    <div class="hub-card-title">Browser Extension · ragemanifest (60 artboards)</div>
+    <div class="hub-card-desc">Live-captured DOM from popup (400×600), expanded tab (840×720), tap window, onboarding wizard, and in-page autofill. Pixel-diff verified (42 frames, max 0.002%).</div>
+    <div class="hub-card-file">ragemanifest.html</div>
+  </a>
+<a class="hub-card" href="ragedroid.html">
+    <div class="hub-card-title">Android App · Real Compose (56 artboards)</div>
+    <div class="hub-card-desc">Pixel-exact 411×891 dp @ 2× Retina captures rendered directly by Jetpack Compose via Roborazzi in Light &amp; Dark.</div>
+    <div class="hub-card-file">ragedroid.html</div>
+  </a>
+<a class="hub-card" href="ragedroid-editable.html">
+    <div class="hub-card-title">Android App · Editable Auto Layout (62 artboards)</div>
+    <div class="hub-card-desc">Token-linked HTML/CSS editable mirror of all Android screens for Figma Auto Layout iteration.</div>
+    <div class="hub-card-file">ragedroid-editable.html</div>
+  </a>
+<a class="hub-card" href="rageterm.html">
+    <div class="hub-card-title">Terminal TUI · rageterm (12 artboards)</div>
+    <div class="hub-card-desc">Cell-exact 80×24 ratatui TestBackend captures directly from rageterm/src/tui.rs (Light &amp; Dark).</div>
+    <div class="hub-card-file">rageterm.html</div>
+  </a>
+<a class="hub-card" href="tokens.json">
+    <div class="hub-card-title">W3C DTCG Design Tokens (JSON)</div>
+    <div class="hub-card-desc">Machine-readable colors, typography, spacing, radius, shadows, and motion tokens.</div>
+    <div class="hub-card-file">tokens.json</div>
+  </a>
+<a class="hub-card" href="figma-variables.json">
+    <div class="hub-card-title">Figma Variables Collection (JSON)</div>
+    <div class="hub-card-desc">Light/Dark variable modes ready for Figma Variables import.</div>
+    <div class="hub-card-file">figma-variables.json</div>
+  </a>
+</div>
+</body>
+</html>

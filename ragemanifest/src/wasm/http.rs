@@ -6,11 +6,46 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Request, RequestInit, Response};
 
-pub(crate) struct JsHttpClient;
+pub(crate) struct JsHttpClient {
+    reuse_sync: bool,
+}
+
+const SYNC_TTL_MS: f64 = 30_000.0;
+
+struct CachedSync {
+    key: String,
+    at: f64,
+    response: HttpResponse,
+}
+
+thread_local! {
+    static SYNC_CACHE: std::cell::RefCell<Option<CachedSync>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn invalidate_sync_cache() {
+    SYNC_CACHE.with(|c| *c.borrow_mut() = None);
+}
+
+fn sync_cache_key(url: &str, headers: &[(String, String)]) -> Option<String> {
+    if !url.contains("/sync?") && !url.ends_with("/sync") {
+        return None;
+    }
+    let auth = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    Some(format!("{url}\n{auth}"))
+}
 
 impl JsHttpClient {
     pub(crate) fn new() -> Self {
-        Self
+        Self { reuse_sync: false }
+    }
+
+    /// For read-only callers: a recent /sync is good enough.
+    pub(crate) fn reusing_sync() -> Self {
+        Self { reuse_sync: true }
     }
 }
 
@@ -24,6 +59,7 @@ impl HttpClient for JsHttpClient {
     ) -> Result<HttpResponse, HttpError> {
         let url = url.to_string();
         let headers = headers.to_vec();
+        invalidate_sync_cache();
         SendWrapper::new(do_request("POST", url, Some(body), headers)).await
     }
 
@@ -35,6 +71,7 @@ impl HttpClient for JsHttpClient {
     ) -> Result<HttpResponse, HttpError> {
         let url = url.to_string();
         let headers = headers.to_vec();
+        invalidate_sync_cache();
         SendWrapper::new(do_request("PUT", url, Some(body), headers)).await
     }
 
@@ -43,9 +80,30 @@ impl HttpClient for JsHttpClient {
         url: &str,
         headers: &[(String, String)],
     ) -> Result<HttpResponse, HttpError> {
+        let key = sync_cache_key(url, headers);
+        if let (true, Some(key)) = (self.reuse_sync, key.as_deref()) {
+            let now = js_sys::Date::now();
+            let hit = SYNC_CACHE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .filter(|e| e.key == key && now - e.at < SYNC_TTL_MS)
+                    .map(|e| e.response.clone())
+            });
+            if let Some(response) = hit {
+                return Ok(response);
+            }
+        }
         let url = url.to_string();
         let headers = headers.to_vec();
-        SendWrapper::new(do_request("GET", url, None, headers)).await
+        let at = js_sys::Date::now();
+        let response = SendWrapper::new(do_request("GET", url, None, headers)).await?;
+        if let Some(key) = key {
+            if response.status == 200 {
+                let entry = CachedSync { key, at, response: response.clone() };
+                SYNC_CACHE.with(|c| *c.borrow_mut() = Some(entry));
+            }
+        }
+        Ok(response)
     }
 
     async fn delete(
@@ -55,6 +113,7 @@ impl HttpClient for JsHttpClient {
     ) -> Result<HttpResponse, HttpError> {
         let url = url.to_string();
         let headers = headers.to_vec();
+        invalidate_sync_cache();
         SendWrapper::new(do_request("DELETE", url, None, headers)).await
     }
 }

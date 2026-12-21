@@ -106,9 +106,10 @@ fn confirm_words(expected_phrase: &str) -> Result<(), RecoveryError> {
     Ok(())
 }
 
-/// The phrase from the terminal (not echoed), or the first line of stdin when
-/// stdin is not a terminal, the same rule as the master password.
-pub fn recover_from_typed_phrase() -> Result<age::x25519::Identity, RecoveryError> {
+/// Read the 24-word recovery phrase securely from the terminal (not echoed), or
+/// the first line of stdin when stdin is not a terminal. Never pass a phrase as
+/// a CLI argument.
+pub fn read_phrase_secure() -> Result<zeroize::Zeroizing<String>, RecoveryError> {
     let typed = zeroize::Zeroizing::new(if io::stdin().is_terminal() {
         eprintln!("Type your 24-word recovery phrase (input is not echoed):");
         eprint!("> ");
@@ -119,10 +120,19 @@ pub fn recover_from_typed_phrase() -> Result<age::x25519::Identity, RecoveryErro
         io::BufRead::read_line(&mut io::stdin().lock(), &mut line)?;
         line
     });
-    Ok(recovery::from_phrase(typed.trim())?)
+    Ok(typed)
 }
 
-pub fn read_if_enrolled() -> Result<Option<age::x25519::Identity>, RecoveryError> {
+/// The phrase from the terminal (not echoed), or the first line of stdin when
+/// stdin is not a terminal, the same rule as the master password.
+pub fn recover_from_typed_phrase() -> Result<ragewarden_core::SoftwareIdentity, RecoveryError> {
+    let typed = read_phrase_secure()?;
+    Ok(ragewarden_core::SoftwareIdentity::from_hybrid_pq(
+        recovery::from_phrase(typed.trim())?,
+    ))
+}
+
+pub fn read_if_enrolled() -> Result<Option<ragewarden_core::SoftwareIdentity>, RecoveryError> {
     let path = config::recovery_path()?;
     if !path.exists() {
         return Ok(None);
@@ -130,7 +140,7 @@ pub fn read_if_enrolled() -> Result<Option<age::x25519::Identity>, RecoveryError
     Ok(Some(read_from_path(&path)?))
 }
 
-fn read_from_path(path: &Path) -> Result<age::x25519::Identity, RecoveryError> {
+fn read_from_path(path: &Path) -> Result<ragewarden_core::SoftwareIdentity, RecoveryError> {
     let bytes = std::fs::read_to_string(path)?;
     let line = bytes
         .lines()
@@ -139,19 +149,19 @@ fn read_from_path(path: &Path) -> Result<age::x25519::Identity, RecoveryError> {
             !t.is_empty() && !t.starts_with('#')
         })
         .ok_or_else(|| RecoveryError::Io(io::Error::new(io::ErrorKind::InvalidData, "empty")))?;
-    let id: age::x25519::Identity = line.parse().map_err(|e: &str| {
-        RecoveryError::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
-    })?;
-    Ok(id)
+    let secret = ragewarden_core::ArmoredAgeSecret::try_new(line.trim().to_string())
+        .map_err(|e| RecoveryError::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string())))?;
+    ragewarden_core::software_passphrase_identity(&secret)
+        .map_err(|e| RecoveryError::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string())))
 }
 
 pub struct RecoveryIdentity {
-    inner: age::x25519::Identity,
+    inner: ragewarden_core::SoftwareIdentity,
     label: String,
 }
 
 impl RecoveryIdentity {
-    pub fn new(inner: age::x25519::Identity, label: impl Into<String>) -> Self {
+    pub fn new(inner: ragewarden_core::SoftwareIdentity, label: impl Into<String>) -> Self {
         Self {
             inner,
             label: label.into(),
@@ -166,17 +176,13 @@ impl RecoveryIdentity {
 impl Identity for RecoveryIdentity {
     fn try_unwrap_stanza(
         &self,
-        _stanza: &Stanza,
+        stanza: &Stanza,
     ) -> Result<Option<ragewarden_core::FileKey>, IdentityError> {
-        Ok(None)
+        self.inner.try_unwrap_stanza(stanza)
     }
 
     fn display(&self) -> &str {
         &self.label
-    }
-
-    fn as_software_age_identity(&self) -> Option<&age::x25519::Identity> {
-        Some(&self.inner)
     }
 }
 

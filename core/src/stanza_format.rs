@@ -1,10 +1,10 @@
+use aes_gcm::{
+    Aes256Gcm, Tag,
+    aead::{Aead, AeadInOut, KeyInit, Payload},
+};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD_NO_PAD as B64, URL_SAFE_NO_PAD as B64URL},
-};
-use chacha20poly1305::{
-    ChaCha20Poly1305,
-    aead::{Aead, AeadInOut, KeyInit},
 };
 use hkdf::Hkdf;
 use p256::{
@@ -12,7 +12,8 @@ use p256::{
     elliptic_curve::sec1::ToSec1Point,
 };
 use rand_core::Rng;
-use sha2::Sha256;
+use sha2::{Sha256, Sha512};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 use zeroize::Zeroizing;
@@ -20,87 +21,49 @@ use zeroize::Zeroizing;
 use crate::identity::FileKey;
 use crate::stanza::Stanza;
 
-const BASE32_CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+pub const FILE_KEY_LEN: usize = 32;
+pub const WRAPPED_FILEKEY_LEN: usize = FILE_KEY_LEN + 16;
 
-pub const TAG_X25519: &str = "X25519";
+pub use crate::container::TAG_ARGON2ID_V2;
+pub use crate::hybrid_pq::TAG_MLKEM1024_X25519_SHA512;
 
-pub const TAG_SCRYPT: &str = "scrypt";
-
-/// Shared by two wire formats, told apart by argument shape: this crate's
-/// original X25519 PIV stanza (`[ephemeral_pub, recipient_tag]`, 43 + 6 base64
-/// characters; read-only now, see [`PivStanzaKind::X25519V1`]) and
-/// `age-plugin-yubikey`'s genuine P-256 stanza (`[recipient_tag,
-/// ephemeral_pub]`, 6 + 44 characters; [`PivStanzaKind::P256`]).
+/// P-256 PIV stanza (`[recipient_tag, ephemeral_pub]`, 6 + 44 base64 chars;
+/// [`PivStanzaKind::P256`]).
 pub const TAG_PIV_P256: &str = "piv-p256";
 
+/// X25519 PIV stanza (`[ephemeral_pub, recipient_tag]`, 43 + 6 base64 chars;
+/// [`PivStanzaKind::X25519V2`]), binding both ephemeral and recipient public keys
+/// into the HKDF-SHA512 salt.
 pub const TAG_PIV_X25519_V2: &str = "piv-x25519-v2";
 
 pub const TAG_FIDO2_HMAC: &str = "fido2-hmac";
 
 pub const TAG_WEBAUTHN_PRF_V1: &str = "webauthn-prf-v1";
 
-pub const TAG_RAGEDROID_KEYSTORE_V1: &str = "ragedroid-keystore-v1";
-
-pub const TAG_RAGEDROID_KEYSTORE_V2: &str = "ragedroid-keystore-v2";
-
 /// Every tag a ragewarden client can name a recipient by, for header
 /// inspection (`stanza_descriptor`-style code in the frontends).
 pub const RECIPIENT_TAGS: &[&str] = &[
-    TAG_X25519,
-    TAG_SCRYPT,
+    TAG_MLKEM1024_X25519_SHA512,
+    TAG_ARGON2ID_V2,
     TAG_PIV_P256,
     TAG_PIV_X25519_V2,
     TAG_FIDO2_HMAC,
     TAG_WEBAUTHN_PRF_V1,
-    TAG_RAGEDROID_KEYSTORE_V1,
-    TAG_RAGEDROID_KEYSTORE_V2,
 ];
 
-const HKDF_INFO_PIV_X25519_V1: &[u8] = TAG_PIV_P256.as_bytes();
 const HKDF_INFO_PIV_X25519_V2: &[u8] = TAG_PIV_X25519_V2.as_bytes();
 const HKDF_INFO_PIV_P256: &[u8] = TAG_PIV_P256.as_bytes();
 const HKDF_INFO_FIDO2_HMAC: &[u8] = TAG_FIDO2_HMAC.as_bytes();
 const HKDF_INFO_WEBAUTHN_PRF: &[u8] = TAG_WEBAUTHN_PRF_V1.as_bytes();
-const HKDF_INFO_RAGEDROID_KEYSTORE_V1: &[u8] = TAG_RAGEDROID_KEYSTORE_V1.as_bytes();
-const HKDF_INFO_RAGEDROID_KEYSTORE_V2: &[u8] = TAG_RAGEDROID_KEYSTORE_V2.as_bytes();
 
-const AD_PIV_X25519_V1: &[u8] = TAG_PIV_P256.as_bytes();
 const AD_PIV_X25519_V2: &[u8] = TAG_PIV_X25519_V2.as_bytes();
-/// `age-plugin-yubikey` seals with age's `aead_encrypt`: no associated data.
 const AD_PIV_P256: &[u8] = b"";
 const AD_FIDO2_HMAC: &[u8] = TAG_FIDO2_HMAC.as_bytes();
 const AD_WEBAUTHN_PRF: &[u8] = TAG_WEBAUTHN_PRF_V1.as_bytes();
-const AD_RAGEDROID_KEYSTORE_V1: &[u8] = TAG_RAGEDROID_KEYSTORE_V1.as_bytes();
-const AD_RAGEDROID_KEYSTORE_V2: &[u8] = TAG_RAGEDROID_KEYSTORE_V2.as_bytes();
-
-/// Which body-key derivation a writer uses for the ECDH stanzas. `V1` salts
-/// HKDF with the ephemeral public key only (the original `piv-p256` X25519
-/// and `ragedroid-keystore-v1` formats, still read everywhere); `V2` salts it
-/// with `ephemeral_pub || recipient_pub`, binding the key to the recipient the
-/// way age's own X25519 stanza does. Writers emit V2 only to a recipient whose
-/// registry entry says its readers understand it (`stanzaVersion: 2`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EcdhStanzaVersion {
-    V1,
-    V2,
-}
-
-impl EcdhStanzaVersion {
-    pub fn from_wire(v: u8) -> Result<Self, StanzaFormatError> {
-        match v {
-            1 => Ok(Self::V1),
-            2 => Ok(Self::V2),
-            other => Err(StanzaFormatError::Shape(format!(
-                "unknown stanza version {other}"
-            ))),
-        }
-    }
-}
 
 pub const WRAP_SALT_LEN: usize = 32;
 
-const PRF_ARGS_LEGACY: usize = 3;
-const PRF_ARGS_CURRENT: usize = 4;
+const PRF_ARGS_COUNT: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum StanzaFormatError {
@@ -117,19 +80,14 @@ pub enum StanzaFormatError {
     BodyLength { expected: usize, got: usize },
 }
 
-/// The three PIV stanza shapes this crate reads.
+/// The two PIV stanza shapes this crate reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PivStanzaKind {
-    /// `-> piv-p256 <x25519_ephemeral_pub> <recipient_tag>`, HKDF salt =
-    /// ephemeral pub, info and associated data `piv-p256`. Written before the
-    /// v2 formats; read only.
-    X25519V1,
-    /// `-> piv-x25519-v2 <x25519_ephemeral_pub> <recipient_tag>`, HKDF salt =
-    /// ephemeral pub || recipient pub.
+    /// `-> piv-x25519-v2 <x25519_ephemeral_pub> <recipient_tag>`, HKDF-SHA512
+    /// salt = ephemeral pub || recipient pub.
     X25519V2,
-    /// `age-plugin-yubikey`'s `-> piv-p256 <recipient_tag>
-    /// <p256_ephemeral_pub_compressed>`, HKDF salt = ephemeral pub ||
-    /// recipient pub, no associated data.
+    /// `-> piv-p256 <recipient_tag> <p256_ephemeral_pub_compressed>`,
+    /// HKDF-SHA512 salt = ephemeral pub || recipient pub, no associated data.
     P256,
 }
 
@@ -138,21 +96,30 @@ const B64_LEN_32: usize = 43;
 const B64_LEN_33: usize = 44;
 
 /// Classifies a PIV stanza by tag and argument shape, or `None` when it is
-/// not one this crate reads (another tag, or a `piv-p256` shape neither
-/// format produces).
+/// not one this crate reads.
 pub fn piv_stanza_kind(stanza: &Stanza) -> Option<PivStanzaKind> {
-    let lens: Vec<usize> = stanza.args.iter().map(String::len).collect();
-    match (stanza.tag.as_str(), lens.as_slice()) {
-        (TAG_PIV_X25519_V2, [B64_LEN_32, B64_LEN_4]) => Some(PivStanzaKind::X25519V2),
-        (TAG_PIV_P256, [B64_LEN_32, B64_LEN_4]) => Some(PivStanzaKind::X25519V1),
-        (TAG_PIV_P256, [B64_LEN_4, B64_LEN_33]) => Some(PivStanzaKind::P256),
+    if stanza.args.len() != 2 {
+        return None;
+    }
+    match (stanza.tag.as_str(), stanza.args[0].len(), stanza.args[1].len()) {
+        (TAG_PIV_X25519_V2, B64_LEN_32, B64_LEN_4) => Some(PivStanzaKind::X25519V2),
+        (TAG_PIV_P256, B64_LEN_4, B64_LEN_33) => Some(PivStanzaKind::P256),
         _ => None,
     }
 }
 
+/// True for the retired pre-v2 `piv-p256` X25519 stanza shape (`[43, 6]`),
+/// which did not bind the recipient public key into its HKDF salt.
+pub fn is_legacy_piv_x25519_v1(stanza: &Stanza) -> bool {
+    stanza.tag == TAG_PIV_P256
+        && stanza.args.len() == 2
+        && stanza.args[0].len() == B64_LEN_32
+        && stanza.args[1].len() == B64_LEN_4
+}
+
 /// The first four bytes of SHA-256 over the recipient's public key bytes (raw
-/// 32-byte X25519, or 33-byte compressed SEC1 P-256, matching
-/// `age-plugin-yubikey`) -- a matching hint, not a key.
+/// 32-byte X25519, or 33-byte compressed SEC1 P-256) -- a non-secret matching
+/// hint shared across Rust, JS (`native-proof.js`), and Kotlin clients.
 pub fn piv_recipient_tag(recipient_pubkey: &[u8]) -> [u8; 4] {
     use sha2::Digest;
     let h = Sha256::digest(recipient_pubkey);
@@ -161,51 +128,36 @@ pub fn piv_recipient_tag(recipient_pubkey: &[u8]) -> [u8; 4] {
     out
 }
 
+/// Wraps a 256-bit file key to an X25519 PIV slot (`piv-x25519-v2`,
+/// HKDF-SHA512 with salt `eph_pub || recipient_pub` + AES-256-GCM).
 pub fn encrypt_piv_x25519_stanza(
-    file_key: &[u8; 16],
+    file_key: &[u8; FILE_KEY_LEN],
     recipient_pubkey: &[u8; 32],
-    version: EcdhStanzaVersion,
 ) -> Stanza {
     let mut eph_seed = Zeroizing::new([0u8; 32]);
     rand::rng().fill_bytes(eph_seed.as_mut());
-    piv_x25519_stanza_from(file_key, recipient_pubkey, version, &eph_seed)
+    piv_x25519_stanza_from(file_key, recipient_pubkey, &eph_seed)
 }
 
 fn piv_x25519_stanza_from(
-    file_key: &[u8; 16],
+    file_key: &[u8; FILE_KEY_LEN],
     recipient_pubkey: &[u8; 32],
-    version: EcdhStanzaVersion,
     eph_seed: &[u8; 32],
 ) -> Stanza {
     let eph_secret = X25519Secret::from(*eph_seed);
     let eph_public = X25519Public::from(&eph_secret);
-    let shared = eph_secret.diffie_hellman(&X25519Public::from(*recipient_pubkey));
+    let shared = Zeroizing::new(
+        eph_secret
+            .diffie_hellman(&X25519Public::from(*recipient_pubkey))
+            .to_bytes(),
+    );
 
-    let (tag, body) = match version {
-        EcdhStanzaVersion::V1 => {
-            let body_key = hkdf_extract_expand(
-                Some(eph_public.as_bytes().as_slice()),
-                HKDF_INFO_PIV_X25519_V1,
-                shared.as_bytes(),
-            );
-            (
-                TAG_PIV_P256,
-                aead_encrypt_filekey(&body_key, AD_PIV_X25519_V1, file_key),
-            )
-        }
-        EcdhStanzaVersion::V2 => {
-            let salt = concat_salt(eph_public.as_bytes(), recipient_pubkey);
-            let body_key =
-                hkdf_extract_expand(Some(&salt), HKDF_INFO_PIV_X25519_V2, shared.as_bytes());
-            (
-                TAG_PIV_X25519_V2,
-                aead_encrypt_filekey(&body_key, AD_PIV_X25519_V2, file_key),
-            )
-        }
-    };
+    let salt = concat_salt(eph_public.as_bytes(), recipient_pubkey);
+    let body_key = hkdf_extract_expand(Some(&salt), HKDF_INFO_PIV_X25519_V2, &*shared);
+    let body = aead_encrypt_filekey(&body_key, AD_PIV_X25519_V2, file_key);
 
     Stanza {
-        tag: tag.to_string(),
+        tag: TAG_PIV_X25519_V2.to_string(),
         args: vec![
             B64.encode(eph_public.as_bytes()),
             B64.encode(piv_recipient_tag(recipient_pubkey)),
@@ -214,50 +166,38 @@ fn piv_x25519_stanza_from(
     }
 }
 
-/// The ephemeral X25519 public key of a `piv-p256` (v1) or `piv-x25519-v2`
-/// stanza: what the card's GENERAL AUTHENTICATE needs.
+/// The ephemeral X25519 public key of a `piv-x25519-v2` stanza: what the
+/// card's GENERAL AUTHENTICATE needs.
 pub fn piv_x25519_ephemeral_pub(stanza: &Stanza) -> Result<[u8; 32], StanzaFormatError> {
-    expect_piv_kind(stanza, &[PivStanzaKind::X25519V1, PivStanzaKind::X25519V2])?;
+    expect_piv_kind(stanza, &[PivStanzaKind::X25519V2])?;
     decode_fixed::<32>(&stanza.args[0], "ephemeral pub")
 }
 
 pub fn piv_x25519_recipient_tag(stanza: &Stanza) -> Result<[u8; 4], StanzaFormatError> {
-    expect_piv_kind(stanza, &[PivStanzaKind::X25519V1, PivStanzaKind::X25519V2])?;
+    expect_piv_kind(stanza, &[PivStanzaKind::X25519V2])?;
     decode_fixed::<4>(&stanza.args[1], "recipient tag")
 }
 
-/// Unwraps a `piv-p256` (v1) or `piv-x25519-v2` stanza given the ECDH share
-/// the card computed and the slot's own public key, which v2 binds into its
-/// HKDF salt: a v1 stanza ignores it and a v2 stanza without it is refused.
+/// Unwraps a `piv-x25519-v2` stanza given the ECDH share the card computed and
+/// the slot's own public key, which is bound into the HKDF salt.
 pub fn decrypt_piv_x25519_with_ecdh_share(
     stanza: &Stanza,
     ecdh_share: &[u8; 32],
-    recipient_pubkey: Option<&[u8; 32]>,
+    recipient_pubkey: &[u8; 32],
 ) -> Result<FileKey, StanzaFormatError> {
-    let kind = expect_piv_kind(stanza, &[PivStanzaKind::X25519V1, PivStanzaKind::X25519V2])?;
+    expect_piv_kind(stanza, &[PivStanzaKind::X25519V2])?;
     let eph_pub = decode_fixed::<32>(&stanza.args[0], "ephemeral pub")?;
-    match kind {
-        PivStanzaKind::X25519V1 => {
-            let body_key = hkdf_extract_expand(Some(&eph_pub), HKDF_INFO_PIV_X25519_V1, ecdh_share);
-            aead_decrypt_filekey(&body_key, AD_PIV_X25519_V1, &stanza.body)
-        }
-        _ => {
-            let recipient_pubkey = recipient_pubkey.ok_or_else(|| {
-                StanzaFormatError::Shape(
-                    "piv-x25519-v2 needs the slot public key to derive its body key".into(),
-                )
-            })?;
-            let salt = concat_salt(&eph_pub, recipient_pubkey);
-            let body_key = hkdf_extract_expand(Some(&salt), HKDF_INFO_PIV_X25519_V2, ecdh_share);
-            aead_decrypt_filekey(&body_key, AD_PIV_X25519_V2, &stanza.body)
-        }
+    if bool::from(ecdh_share.ct_eq(&[0u8; 32])) {
+        return Err(StanzaFormatError::AeadFailed);
     }
+    let salt = concat_salt(&eph_pub, recipient_pubkey);
+    let body_key = hkdf_extract_expand(Some(&salt), HKDF_INFO_PIV_X25519_V2, ecdh_share);
+    aead_decrypt_filekey(&body_key, AD_PIV_X25519_V2, &stanza.body)
 }
 
-/// Wraps a file key to a P-256 PIV slot in `age-plugin-yubikey`'s
-/// `piv-p256` format, byte-compatible with that plugin in both directions.
+/// Wraps a 256-bit file key to a P-256 PIV slot (`piv-p256`, HKDF-SHA512 + AES-256-GCM).
 pub fn encrypt_piv_ec_p256_stanza(
-    file_key: &[u8; 16],
+    file_key: &[u8; FILE_KEY_LEN],
     recipient_pubkey_sec1_compressed: &[u8],
 ) -> Result<Stanza, StanzaFormatError> {
     let eph = P256SecretKey::generate_from_rng(&mut rand::rng());
@@ -265,7 +205,7 @@ pub fn encrypt_piv_ec_p256_stanza(
 }
 
 fn piv_ec_p256_stanza_from(
-    file_key: &[u8; 16],
+    file_key: &[u8; FILE_KEY_LEN],
     recipient_pubkey_sec1_compressed: &[u8],
     eph: &P256SecretKey,
 ) -> Result<Stanza, StanzaFormatError> {
@@ -288,8 +228,8 @@ fn piv_ec_p256_stanza_from(
     })
 }
 
-/// The compressed SEC1 ephemeral point of an `age-plugin-yubikey` stanza,
-/// validated as a point on the curve.
+/// The compressed SEC1 ephemeral point of a P-256 PIV stanza, validated as a
+/// point on the curve.
 pub fn piv_ec_p256_ephemeral_pub(stanza: &Stanza) -> Result<[u8; 33], StanzaFormatError> {
     expect_piv_kind(stanza, &[PivStanzaKind::P256])?;
     let bytes = decode_fixed::<33>(&stanza.args[1], "ephemeral pub")?;
@@ -302,8 +242,8 @@ pub fn piv_ec_p256_recipient_tag(stanza: &Stanza) -> Result<[u8; 4], StanzaForma
     decode_fixed::<4>(&stanza.args[0], "recipient tag")
 }
 
-/// Unwraps an `age-plugin-yubikey` stanza given the P-256 ECDH share (the
-/// x-coordinate the card returns) and the slot's compressed public key.
+/// Unwraps a P-256 PIV stanza given the P-256 ECDH share (the x-coordinate the
+/// card returns) and the slot's compressed public key.
 pub fn decrypt_piv_ec_p256_with_ecdh_share(
     stanza: &Stanza,
     ecdh_share: &[u8; 32],
@@ -359,8 +299,12 @@ fn concat_salt(ephemeral: &[u8], recipient: &[u8]) -> Vec<u8> {
     salt
 }
 
+fn p256_diffie_hellman(eph: &P256SecretKey, peer: &P256PublicKey) -> p256::ecdh::SharedSecret {
+    p256::ecdh::diffie_hellman(eph.to_nonzero_scalar(), peer.as_affine())
+}
+
 pub fn encrypt_fido2_hmac_with_prf(
-    file_key: &[u8; 16],
+    file_key: &[u8; FILE_KEY_LEN],
     credential_id: &[u8],
     salt: &[u8; 32],
     rp_id: &str,
@@ -377,14 +321,14 @@ pub fn encrypt_fido2_hmac_with_prf(
 }
 
 fn fido2_hmac_stanza_from(
-    file_key: &[u8; 16],
+    file_key: &[u8; FILE_KEY_LEN],
     credential_id: &[u8],
     salt: &[u8; 32],
     rp_id: &str,
     prf_output: &[u8; 32],
     wrap_salt: &[u8; WRAP_SALT_LEN],
 ) -> Stanza {
-    let body_key = prf_body_key(salt, Some(wrap_salt), HKDF_INFO_FIDO2_HMAC, prf_output);
+    let body_key = prf_body_key(salt, wrap_salt, HKDF_INFO_FIDO2_HMAC, prf_output);
     let body = aead_encrypt_filekey(&body_key, AD_FIDO2_HMAC, file_key);
 
     Stanza {
@@ -403,9 +347,15 @@ pub fn decrypt_fido2_hmac_with_prf(
     stanza: &Stanza,
     prf_output: &[u8; 32],
 ) -> Result<FileKey, StanzaFormatError> {
+    if stanza.tag != TAG_FIDO2_HMAC {
+        return Err(StanzaFormatError::Shape(format!(
+            "expected tag {TAG_FIDO2_HMAC}, got {}",
+            stanza.tag
+        )));
+    }
     let salt = fido2_hmac_salt(stanza)?;
     let wrap_salt = fido2_hmac_wrap_salt(stanza)?;
-    let body_key = prf_body_key(&salt, wrap_salt.as_ref(), HKDF_INFO_FIDO2_HMAC, prf_output);
+    let body_key = prf_body_key(&salt, &wrap_salt, HKDF_INFO_FIDO2_HMAC, prf_output);
     aead_decrypt_filekey(&body_key, AD_FIDO2_HMAC, &stanza.body)
 }
 
@@ -432,20 +382,13 @@ pub fn fido2_hmac_rp_id(stanza: &Stanza) -> Result<&str, StanzaFormatError> {
     Ok(stanza.args[2].as_str())
 }
 
-pub fn fido2_hmac_wrap_salt(stanza: &Stanza) -> Result<Option<[u8; 32]>, StanzaFormatError> {
-    let n = check_prf_stanza_arity(stanza, TAG_FIDO2_HMAC)?;
-    if n == PRF_ARGS_LEGACY {
-        return Ok(None);
-    }
-    decode_wrap_salt_arg(&stanza.args[3]).map(Some)
-}
-
-pub fn fido2_hmac_is_legacy_wrap(stanza: &Stanza) -> Result<bool, StanzaFormatError> {
-    Ok(check_prf_stanza_arity(stanza, TAG_FIDO2_HMAC)? == PRF_ARGS_LEGACY)
+pub fn fido2_hmac_wrap_salt(stanza: &Stanza) -> Result<[u8; 32], StanzaFormatError> {
+    check_prf_stanza_arity(stanza, TAG_FIDO2_HMAC)?;
+    decode_wrap_salt_arg(&stanza.args[3])
 }
 
 pub fn encrypt_webauthn_prf_with_prf(
-    file_key: &[u8; 16],
+    file_key: &[u8; FILE_KEY_LEN],
     credential_id: &[u8],
     salt: &[u8; 32],
     rp_id: &str,
@@ -462,14 +405,14 @@ pub fn encrypt_webauthn_prf_with_prf(
 }
 
 fn webauthn_prf_stanza_from(
-    file_key: &[u8; 16],
+    file_key: &[u8; FILE_KEY_LEN],
     credential_id: &[u8],
     salt: &[u8; 32],
     rp_id: &str,
     prf_output: &[u8; 32],
     wrap_salt: &[u8; WRAP_SALT_LEN],
 ) -> Stanza {
-    let body_key = prf_body_key(salt, Some(wrap_salt), HKDF_INFO_WEBAUTHN_PRF, prf_output);
+    let body_key = prf_body_key(salt, wrap_salt, HKDF_INFO_WEBAUTHN_PRF, prf_output);
     let body = aead_encrypt_filekey(&body_key, AD_WEBAUTHN_PRF, file_key);
 
     Stanza {
@@ -488,14 +431,15 @@ pub fn decrypt_webauthn_prf_with_prf(
     stanza: &Stanza,
     prf_output: &[u8; 32],
 ) -> Result<FileKey, StanzaFormatError> {
+    if stanza.tag != TAG_WEBAUTHN_PRF_V1 {
+        return Err(StanzaFormatError::Shape(format!(
+            "expected tag {TAG_WEBAUTHN_PRF_V1}, got {}",
+            stanza.tag
+        )));
+    }
     let salt = webauthn_prf_salt(stanza)?;
     let wrap_salt = webauthn_prf_wrap_salt(stanza)?;
-    let body_key = prf_body_key(
-        &salt,
-        wrap_salt.as_ref(),
-        HKDF_INFO_WEBAUTHN_PRF,
-        prf_output,
-    );
+    let body_key = prf_body_key(&salt, &wrap_salt, HKDF_INFO_WEBAUTHN_PRF, prf_output);
     aead_decrypt_filekey(&body_key, AD_WEBAUTHN_PRF, &stanza.body)
 }
 
@@ -522,194 +466,35 @@ pub fn webauthn_prf_salt(stanza: &Stanza) -> Result<[u8; 32], StanzaFormatError>
     decode_salt_arg(&stanza.args[2], "salt")
 }
 
-pub fn webauthn_prf_wrap_salt(stanza: &Stanza) -> Result<Option<[u8; 32]>, StanzaFormatError> {
-    let n = check_prf_stanza_arity(stanza, TAG_WEBAUTHN_PRF_V1)?;
-    if n == PRF_ARGS_LEGACY {
-        return Ok(None);
-    }
-    decode_wrap_salt_arg(&stanza.args[3]).map(Some)
+pub fn webauthn_prf_wrap_salt(stanza: &Stanza) -> Result<[u8; 32], StanzaFormatError> {
+    check_prf_stanza_arity(stanza, TAG_WEBAUTHN_PRF_V1)?;
+    decode_wrap_salt_arg(&stanza.args[3])
 }
 
-pub fn webauthn_prf_is_legacy_wrap(stanza: &Stanza) -> Result<bool, StanzaFormatError> {
-    Ok(check_prf_stanza_arity(stanza, TAG_WEBAUTHN_PRF_V1)? == PRF_ARGS_LEGACY)
-}
-
-/// Whether `stanza` is a pre-`wrap_salt` (three-argument) PRF stanza.
-pub fn is_legacy_prf_wrap(stanza: &Stanza) -> bool {
-    match stanza.tag.as_str() {
-        TAG_WEBAUTHN_PRF_V1 => webauthn_prf_is_legacy_wrap(stanza).unwrap_or(false),
-        TAG_FIDO2_HMAC => fido2_hmac_is_legacy_wrap(stanza).unwrap_or(false),
-        _ => false,
-    }
+/// True when `stanza` is a PRF stanza (`fido2-hmac` or `webauthn-prf-v1`)
+/// whose argument count is not the required 4 arguments (with `wrap_salt`).
+pub fn is_malformed_prf_stanza(stanza: &Stanza) -> bool {
+    (stanza.tag == TAG_WEBAUTHN_PRF_V1 || stanza.tag == TAG_FIDO2_HMAC)
+        && stanza.args.len() != PRF_ARGS_COUNT
 }
 
 /// A 33-byte SEC1 point with the compressed tag (`0x02`/`0x03`) that lies on
 /// P-256. `from_sec1_bytes` alone also accepts the 33-byte compact encoding
-/// (`0x05`), which is not what any writer here or in `age-plugin-yubikey`
-/// produces.
+/// (`0x05`), which is not what any writer here produces.
 pub fn is_valid_p256_sec1_compressed(bytes: &[u8]) -> bool {
     bytes.len() == 33
         && matches!(bytes[0], 0x02 | 0x03)
         && P256PublicKey::from_sec1_bytes(bytes).is_ok()
 }
 
-pub fn encrypt_ragedroid_keystore_stanza(
-    file_key: &[u8; 16],
-    keystore_pubkey_sec1_compressed: &[u8],
-    key_handle: &str,
-    version: EcdhStanzaVersion,
-) -> Result<Stanza, StanzaFormatError> {
-    if keystore_pubkey_sec1_compressed.len() != 33 {
+fn check_prf_stanza_arity(stanza: &Stanza, tag: &str) -> Result<(), StanzaFormatError> {
+    let n = stanza.args.len();
+    if n != PRF_ARGS_COUNT {
         return Err(StanzaFormatError::Shape(format!(
-            "keystore pubkey must be 33 SEC1-compressed bytes, got {}",
-            keystore_pubkey_sec1_compressed.len()
-        )));
-    }
-    let recipient_pk =
-        P256PublicKey::from_sec1_bytes(keystore_pubkey_sec1_compressed).map_err(|_| {
-            StanzaFormatError::Shape(
-                "keystore pubkey is not a valid SEC1-compressed P-256 point".to_string(),
-            )
-        })?;
-
-    let eph = P256SecretKey::generate_from_rng(&mut rand::rng());
-    Ok(ragedroid_keystore_stanza_from(
-        file_key,
-        keystore_pubkey_sec1_compressed,
-        &recipient_pk,
-        key_handle,
-        version,
-        &eph,
-    ))
-}
-
-fn ragedroid_keystore_stanza_from(
-    file_key: &[u8; 16],
-    keystore_pubkey_sec1_compressed: &[u8],
-    recipient_pk: &P256PublicKey,
-    key_handle: &str,
-    version: EcdhStanzaVersion,
-    eph: &P256SecretKey,
-) -> Stanza {
-    let eph_public_point = eph.public_key().to_sec1_point(true);
-    let eph_pub_bytes = eph_public_point.as_bytes();
-    debug_assert_eq!(eph_pub_bytes.len(), 33, "p256 SEC1-compressed is 33 bytes");
-
-    let shared = p256_diffie_hellman(eph, recipient_pk);
-    let shared_bytes = shared.raw_secret_bytes();
-
-    let (tag, body) = match version {
-        EcdhStanzaVersion::V1 => {
-            let body_key = hkdf_extract_expand(
-                Some(eph_pub_bytes),
-                HKDF_INFO_RAGEDROID_KEYSTORE_V1,
-                shared_bytes.as_slice(),
-            );
-            (
-                TAG_RAGEDROID_KEYSTORE_V1,
-                aead_encrypt_filekey(&body_key, AD_RAGEDROID_KEYSTORE_V1, file_key),
-            )
-        }
-        EcdhStanzaVersion::V2 => {
-            let salt = concat_salt(eph_pub_bytes, keystore_pubkey_sec1_compressed);
-            let body_key = hkdf_extract_expand(
-                Some(&salt),
-                HKDF_INFO_RAGEDROID_KEYSTORE_V2,
-                shared_bytes.as_slice(),
-            );
-            (
-                TAG_RAGEDROID_KEYSTORE_V2,
-                aead_encrypt_filekey(&body_key, AD_RAGEDROID_KEYSTORE_V2, file_key),
-            )
-        }
-    };
-
-    Stanza {
-        tag: tag.to_string(),
-        args: vec![
-            base32_encode(key_handle.as_bytes()),
-            B64.encode(eph_pub_bytes),
-        ],
-        body,
-    }
-}
-
-fn p256_diffie_hellman(eph: &P256SecretKey, peer: &P256PublicKey) -> p256::ecdh::SharedSecret {
-    p256::ecdh::diffie_hellman(eph.to_nonzero_scalar(), peer.as_affine())
-}
-
-/// Unwraps a `ragedroid-keystore-v1` or `-v2` stanza given the P-256 ECDH
-/// share the Keystore computed. `keystore_pubkey` is the device key's own
-/// compressed public key, bound into the v2 HKDF salt; a v1 stanza ignores it,
-/// and a v2 stanza without it is refused.
-pub fn decrypt_ragedroid_keystore_with_ecdh_share(
-    stanza: &Stanza,
-    ecdh_share: &[u8; 32],
-    keystore_pubkey_sec1_compressed: Option<&[u8]>,
-) -> Result<FileKey, StanzaFormatError> {
-    let eph_pub = ragedroid_keystore_ephemeral_pub(stanza)?;
-    if stanza.tag == TAG_RAGEDROID_KEYSTORE_V1 {
-        let body_key =
-            hkdf_extract_expand(Some(&eph_pub), HKDF_INFO_RAGEDROID_KEYSTORE_V1, ecdh_share);
-        return aead_decrypt_filekey(&body_key, AD_RAGEDROID_KEYSTORE_V1, &stanza.body);
-    }
-    let recipient = keystore_pubkey_sec1_compressed.ok_or_else(|| {
-        StanzaFormatError::Shape(
-            "ragedroid-keystore-v2 needs the keystore public key to derive its body key".into(),
-        )
-    })?;
-    let salt = concat_salt(&eph_pub, recipient);
-    let body_key = hkdf_extract_expand(Some(&salt), HKDF_INFO_RAGEDROID_KEYSTORE_V2, ecdh_share);
-    aead_decrypt_filekey(&body_key, AD_RAGEDROID_KEYSTORE_V2, &stanza.body)
-}
-
-fn check_ragedroid_keystore_shape(stanza: &Stanza) -> Result<(), StanzaFormatError> {
-    if stanza.tag != TAG_RAGEDROID_KEYSTORE_V1 && stanza.tag != TAG_RAGEDROID_KEYSTORE_V2 {
-        return Err(StanzaFormatError::Shape(format!(
-            "expected tag ragedroid-keystore-v1 or -v2, got {}",
-            stanza.tag
-        )));
-    }
-    if stanza.args.len() != 2 {
-        return Err(StanzaFormatError::Shape(format!(
-            "{} stanza must have 2 args, got {}",
-            stanza.tag,
-            stanza.args.len()
+            "{tag} stanza must have {PRF_ARGS_COUNT} args (including wrap_salt), got {n}"
         )));
     }
     Ok(())
-}
-
-pub fn ragedroid_keystore_key_handle(stanza: &Stanza) -> Result<String, StanzaFormatError> {
-    check_ragedroid_keystore_shape(stanza)?;
-    let bytes = base32_decode(&stanza.args[0])
-        .map_err(|e| StanzaFormatError::Base64(format!("key handle base32: {e}")))?;
-    String::from_utf8(bytes).map_err(|e| StanzaFormatError::Shape(format!("key handle utf8: {e}")))
-}
-
-pub fn ragedroid_keystore_ephemeral_pub(stanza: &Stanza) -> Result<Vec<u8>, StanzaFormatError> {
-    check_ragedroid_keystore_shape(stanza)?;
-    let bytes = B64
-        .decode(stanza.args[1].as_bytes())
-        .map_err(|e| StanzaFormatError::Base64(format!("ephemeral pub: {e}")))?;
-    if bytes.len() != 33 {
-        return Err(StanzaFormatError::Shape(format!(
-            "ephemeral pub must be 33 SEC1-compressed bytes, got {}",
-            bytes.len()
-        )));
-    }
-    Ok(bytes)
-}
-
-fn check_prf_stanza_arity(stanza: &Stanza, tag: &str) -> Result<usize, StanzaFormatError> {
-    let n = stanza.args.len();
-    if n != PRF_ARGS_LEGACY && n != PRF_ARGS_CURRENT {
-        return Err(StanzaFormatError::Shape(format!(
-            "{tag} stanza must have {PRF_ARGS_CURRENT} args \
-             (or {PRF_ARGS_LEGACY} for the pre-wrap-salt format), got {n}"
-        )));
-    }
-    Ok(n)
 }
 
 fn decode_salt_arg(arg: &str, what: &str) -> Result<[u8; 32], StanzaFormatError> {
@@ -727,16 +512,14 @@ fn decode_salt_arg(arg: &str, what: &str) -> Result<[u8; 32], StanzaFormatError>
     Ok(out)
 }
 
-/// HMAC zero-pads a 32-byte key to its 64-byte block, so `prf_salt || 0^32`
-/// is the same HKDF-extract key as the legacy `prf_salt` alone: an all-zero
-/// wrap salt would silently select the shared legacy body key. No honest
-/// writer draws one from the CSPRNG, so it is refused.
+/// HMAC zero-pads keys shorter than its block size, so `prf_salt || 0^32`
+/// would collide with `prf_salt` alone; no honest writer draws an all-zero
+/// `wrap_salt` from the CSPRNG, so it is refused in constant time.
 fn decode_wrap_salt_arg(arg: &str) -> Result<[u8; 32], StanzaFormatError> {
-    use subtle::ConstantTimeEq;
     let wrap = decode_salt_arg(arg, "wrap salt")?;
     if bool::from(wrap.ct_eq(&[0u8; WRAP_SALT_LEN])) {
         return Err(StanzaFormatError::Shape(
-            "wrap salt is all zeros, which would select the legacy shared body key".into(),
+            "wrap salt is all zeros, which is forbidden".into(),
         ));
     }
     Ok(wrap)
@@ -750,41 +533,36 @@ fn fresh_wrap_salt() -> [u8; WRAP_SALT_LEN] {
 
 fn prf_body_key(
     prf_salt: &[u8; 32],
-    wrap_salt: Option<&[u8; WRAP_SALT_LEN]>,
+    wrap_salt: &[u8; WRAP_SALT_LEN],
     info: &[u8],
     prf_output: &[u8; 32],
 ) -> Zeroizing<[u8; 32]> {
-    match wrap_salt {
-        Some(wrap) => {
-            let mut salt = [0u8; 32 + WRAP_SALT_LEN];
-            salt[..32].copy_from_slice(prf_salt);
-            salt[32..].copy_from_slice(wrap);
-            hkdf_extract_expand(Some(&salt), info, prf_output)
-        }
-        None => hkdf_extract_expand(Some(prf_salt), info, prf_output),
-    }
+    let mut salt = [0u8; 32 + WRAP_SALT_LEN];
+    salt[..32].copy_from_slice(prf_salt);
+    salt[32..].copy_from_slice(wrap_salt);
+    hkdf_extract_expand(Some(&salt), info, prf_output)
 }
 
 fn hkdf_extract_expand(salt: Option<&[u8]>, info: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 32]> {
-    let hk = Hkdf::<Sha256>::new(salt, ikm);
+    let hk = Hkdf::<Sha512>::new(salt, ikm);
     let mut out = Zeroizing::new([0u8; 32]);
     hk.expand(info, out.as_mut())
-        .expect("32 bytes is well within HKDF expand bounds");
+        .expect("32 bytes is well within HKDF-SHA512 expand bounds");
     out
 }
 
-fn aead_encrypt_filekey(key: &[u8; 32], ad: &[u8], file_key: &[u8; 16]) -> Vec<u8> {
-    let cipher = ChaCha20Poly1305::new(key.into());
+fn aead_encrypt_filekey(key: &[u8; 32], ad: &[u8], file_key: &[u8; FILE_KEY_LEN]) -> Vec<u8> {
+    let cipher = Aes256Gcm::new(key.into());
     let nonce = [0u8; 12];
     cipher
         .encrypt(
             &nonce.into(),
-            chacha20poly1305::aead::Payload {
+            Payload {
                 msg: file_key,
                 aad: ad,
             },
         )
-        .expect("encrypt of 16 bytes always succeeds")
+        .expect("AES-256-GCM encrypt of 32 bytes always succeeds")
 }
 
 fn aead_decrypt_filekey(
@@ -792,67 +570,84 @@ fn aead_decrypt_filekey(
     ad: &[u8],
     body: &[u8],
 ) -> Result<FileKey, StanzaFormatError> {
-    if body.len() != 32 {
+    if body.len() != WRAPPED_FILEKEY_LEN {
         return Err(StanzaFormatError::BodyLength {
-            expected: 32,
+            expected: WRAPPED_FILEKEY_LEN,
             got: body.len(),
         });
     }
-    let cipher = ChaCha20Poly1305::new(key.into());
+    let cipher = Aes256Gcm::new(key.into());
     let nonce = [0u8; 12];
-    let (ct, tag) = body.split_at(16);
-    let mut out = Zeroizing::new([0u8; 16]);
+    let (ct, tag) = body.split_at(FILE_KEY_LEN);
+    let mut out = Zeroizing::new([0u8; FILE_KEY_LEN]);
     out.copy_from_slice(ct);
-    let tag = chacha20poly1305::Tag::try_from(tag).map_err(|_| StanzaFormatError::AeadFailed)?;
+    let tag = Tag::try_from(tag).map_err(|_| StanzaFormatError::AeadFailed)?;
     cipher
         .decrypt_inout_detached(&nonce.into(), ad, out.as_mut_slice().into(), &tag)
         .map_err(|_| StanzaFormatError::AeadFailed)?;
     Ok(out)
 }
 
-fn base32_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity((input.len() * 8).div_ceil(5));
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    for &b in input {
-        acc = (acc << 8) | b as u32;
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            out.push(BASE32_CHARSET[((acc >> bits) & 0x1f) as usize] as char);
+/// The recipient a header stanza names from borrowed `(tag, args)` slices, or
+/// `None` when it names none. Used by zero-allocation header scanners.
+pub fn stanza_descriptor_parts(tag: &str, args: &[&str]) -> Option<String> {
+    match tag {
+        TAG_MLKEM1024_X25519_SHA512 if args.len() == 2 => {
+            Some(format!("{TAG_MLKEM1024_X25519_SHA512}:{}", args[1]))
         }
+        TAG_ARGON2ID_V2 => Some(tag.to_string()),
+        TAG_PIV_X25519_V2
+            if args.len() == 2
+                && args[0].len() == B64_LEN_32
+                && args[1].len() == B64_LEN_4 =>
+        {
+            Some(format!("{TAG_PIV_X25519_V2}:{}", args[1]))
+        }
+        TAG_PIV_P256
+            if args.len() == 2
+                && args[0].len() == B64_LEN_4
+                && args[1].len() == B64_LEN_33 =>
+        {
+            Some(format!("{TAG_PIV_P256}:{}", args[0]))
+        }
+        TAG_FIDO2_HMAC if args.len() == PRF_ARGS_COUNT => {
+            Some(format!("{TAG_FIDO2_HMAC}:{}", args[0]))
+        }
+        TAG_WEBAUTHN_PRF_V1 if args.len() == PRF_ARGS_COUNT => {
+            Some(format!("{TAG_WEBAUTHN_PRF_V1}:{}", args[0]))
+        }
+        _ => None,
     }
-    if bits > 0 {
-        out.push(BASE32_CHARSET[((acc << (5 - bits)) & 0x1f) as usize] as char);
-    }
-    out
 }
 
-fn base32_decode(input: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((input.len() * 5).div_ceil(8));
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    for c in input.bytes() {
-        let v = match BASE32_CHARSET.iter().position(|&x| x == c) {
-            Some(p) => p as u32,
-            None => return Err(format!("invalid base32 char: {c:?}")),
-        };
-        acc = (acc << 5) | v;
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xff) as u8);
+/// The recipient a header stanza names, or `None` when it names none.
+pub fn stanza_descriptor(s: &Stanza) -> Option<String> {
+    let args = &s.args;
+    match s.tag.as_str() {
+        TAG_MLKEM1024_X25519_SHA512 if args.len() == 2 => {
+            Some(format!("{TAG_MLKEM1024_X25519_SHA512}:{}", args[1]))
         }
+        TAG_ARGON2ID_V2 => Some(s.tag.clone()),
+        TAG_PIV_P256 | TAG_PIV_X25519_V2 => match piv_stanza_kind(s)? {
+            PivStanzaKind::X25519V2 => Some(format!("{TAG_PIV_X25519_V2}:{}", args[1])),
+            PivStanzaKind::P256 => Some(format!("{TAG_PIV_P256}:{}", args[0])),
+        },
+        TAG_FIDO2_HMAC if args.len() == PRF_ARGS_COUNT => {
+            Some(format!("{TAG_FIDO2_HMAC}:{}", args[0]))
+        }
+        TAG_WEBAUTHN_PRF_V1 if args.len() == PRF_ARGS_COUNT => {
+            Some(format!("{TAG_WEBAUTHN_PRF_V1}:{}", args[0]))
+        }
+        _ => None,
     }
-    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn fixed_file_key() -> [u8; 16] {
-        let mut k = [0u8; 16];
+    fn fixed_file_key() -> [u8; 32] {
+        let mut k = [0u8; 32];
         for (i, b) in k.iter_mut().enumerate() {
             *b = i as u8;
         }
@@ -875,64 +670,33 @@ mod tests {
     }
 
     #[test]
-    fn piv_x25519_round_trip_both_versions() {
-        let file_key = fixed_file_key();
-        let (seed, recipient_pub) = x25519_keypair_from_seed(7);
-        for (version, tag, kind) in [
-            (EcdhStanzaVersion::V1, TAG_PIV_P256, PivStanzaKind::X25519V1),
-            (
-                EcdhStanzaVersion::V2,
-                TAG_PIV_X25519_V2,
-                PivStanzaKind::X25519V2,
-            ),
-        ] {
-            let stanza = encrypt_piv_x25519_stanza(&file_key, &recipient_pub, version);
-            assert_eq!(stanza.tag, tag);
-            assert_eq!(piv_stanza_kind(&stanza), Some(kind));
-            assert_eq!(
-                piv_x25519_recipient_tag(&stanza).unwrap(),
-                piv_recipient_tag(&recipient_pub)
-            );
-            let share = x25519_share(seed, &stanza);
-            let recovered =
-                decrypt_piv_x25519_with_ecdh_share(&stanza, &share, Some(&recipient_pub)).unwrap();
-            assert_eq!(&*recovered, &file_key);
-        }
-    }
-
-    #[test]
-    fn piv_x25519_v2_binds_the_recipient_public_key_and_v1_did_not() {
+    fn piv_x25519_v2_round_trip_and_recipient_binding() {
         let file_key = fixed_file_key();
         let (seed, recipient_pub) = x25519_keypair_from_seed(7);
         let (_, other_pub) = x25519_keypair_from_seed(8);
 
-        let v2 = encrypt_piv_x25519_stanza(&file_key, &recipient_pub, EcdhStanzaVersion::V2);
-        let share = x25519_share(seed, &v2);
+        let stanza = encrypt_piv_x25519_stanza(&file_key, &recipient_pub);
+        assert_eq!(stanza.tag, TAG_PIV_X25519_V2);
+        assert_eq!(stanza.body.len(), WRAPPED_FILEKEY_LEN);
+        assert_eq!(piv_stanza_kind(&stanza), Some(PivStanzaKind::X25519V2));
+        assert_eq!(
+            piv_x25519_recipient_tag(&stanza).unwrap(),
+            piv_recipient_tag(&recipient_pub)
+        );
+        let share = x25519_share(seed, &stanza);
+        let recovered =
+            decrypt_piv_x25519_with_ecdh_share(&stanza, &share, &recipient_pub).unwrap();
+        assert_eq!(&*recovered, &file_key);
+
         assert!(matches!(
-            decrypt_piv_x25519_with_ecdh_share(&v2, &share, Some(&other_pub)).unwrap_err(),
+            decrypt_piv_x25519_with_ecdh_share(&stanza, &share, &other_pub).unwrap_err(),
             StanzaFormatError::AeadFailed
         ));
 
-        let v1 = encrypt_piv_x25519_stanza(&file_key, &recipient_pub, EcdhStanzaVersion::V1);
-        let share = x25519_share(seed, &v1);
-        assert_eq!(
-            &*decrypt_piv_x25519_with_ecdh_share(&v1, &share, Some(&other_pub)).unwrap(),
-            &file_key,
-            "v1 never bound the recipient key; that is what v2 fixes",
-        );
-    }
-
-    #[test]
-    fn piv_x25519_wrong_share_fails() {
-        let file_key = fixed_file_key();
-        let (_, recipient_pub) = x25519_keypair_from_seed(7);
-        for version in [EcdhStanzaVersion::V1, EcdhStanzaVersion::V2] {
-            let stanza = encrypt_piv_x25519_stanza(&file_key, &recipient_pub, version);
-            let err =
-                decrypt_piv_x25519_with_ecdh_share(&stanza, &[0xff; 32], Some(&recipient_pub))
-                    .unwrap_err();
-            assert!(matches!(err, StanzaFormatError::AeadFailed));
-        }
+        assert!(matches!(
+            decrypt_piv_x25519_with_ecdh_share(&stanza, &[0xff; 32], &recipient_pub).unwrap_err(),
+            StanzaFormatError::AeadFailed
+        ));
     }
 
     fn p256_keypair() -> (p256::SecretKey, Vec<u8>) {
@@ -947,85 +711,51 @@ mod tests {
         shared.raw_secret_bytes().as_slice().try_into().unwrap()
     }
 
-    /// `age-plugin-yubikey` 0.5.1 `RecipientLine::wrap_file_key`
-    /// (src/format.rs), restated with age-core's own primitives so the check
-    /// does not lean on this module's helpers.
-    fn upstream_wrap(file_key: &[u8; 16], recipient_compressed: &[u8]) -> Stanza {
-        use p256::elliptic_curve::Generate;
-        let recipient = P256PublicKey::from_sec1_bytes(recipient_compressed).unwrap();
-        let esk = p256::ecdh::EphemeralSecret::generate_from_rng(&mut rand::rng());
-        let epk = esk.public_key().to_sec1_point(true);
-        let shared = esk.diffie_hellman(&recipient);
-        let mut salt = vec![];
-        salt.extend_from_slice(epk.as_bytes());
-        salt.extend_from_slice(recipient_compressed);
-        let enc_key = age_core::primitives::hkdf(&salt, b"piv-p256", shared.raw_secret_bytes());
-        use sha2::Digest;
-        let tag = &Sha256::digest(recipient_compressed)[..4];
-        Stanza {
-            tag: "piv-p256".into(),
-            args: vec![B64.encode(tag), B64.encode(epk.as_bytes())],
-            body: age_core::primitives::aead_encrypt(&enc_key, file_key),
-        }
-    }
-
-    fn upstream_unwrap(
-        stanza: &Stanza,
-        sk: &p256::SecretKey,
-        recipient_compressed: &[u8],
-    ) -> Vec<u8> {
-        let epk = B64.decode(&stanza.args[1]).unwrap();
-        let shared = p256_share(sk, &epk);
-        let mut salt = epk.clone();
-        salt.extend_from_slice(recipient_compressed);
-        let enc_key = age_core::primitives::hkdf(&salt, b"piv-p256", &shared);
-        age_core::primitives::aead_decrypt(&enc_key, 16, &stanza.body).unwrap()
-    }
-
     #[test]
-    fn piv_p256_reads_what_age_plugin_yubikey_writes() {
+    fn piv_p256_v2_round_trip_and_tamper_detection() {
         let file_key = fixed_file_key();
         let (sk, pk) = p256_keypair();
-        let stanza = upstream_wrap(&file_key, &pk);
+        let stanza = encrypt_piv_ec_p256_stanza(&file_key, &pk).unwrap();
+        assert_eq!(stanza.tag, TAG_PIV_P256);
+        assert_eq!(stanza.args[0].len(), 6);
+        assert_eq!(stanza.args[1].len(), 44);
+        assert_eq!(stanza.body.len(), WRAPPED_FILEKEY_LEN);
         assert_eq!(piv_stanza_kind(&stanza), Some(PivStanzaKind::P256));
         assert_eq!(
             piv_ec_p256_recipient_tag(&stanza).unwrap(),
             piv_recipient_tag(&pk)
         );
-        let share = p256_share(&sk, &piv_ec_p256_ephemeral_pub(&stanza).unwrap());
+
+        let eph = piv_ec_p256_ephemeral_pub(&stanza).unwrap();
+        let share = p256_share(&sk, &eph);
         let recovered = decrypt_piv_ec_p256_with_ecdh_share(&stanza, &share, &pk).unwrap();
         assert_eq!(&*recovered, &file_key);
+
+        let mut tampered = stanza.clone();
+        tampered.body[0] ^= 0x01;
+        assert!(matches!(
+            decrypt_piv_ec_p256_with_ecdh_share(&tampered, &share, &pk).unwrap_err(),
+            StanzaFormatError::AeadFailed
+        ));
+
+        let (_, other_pk) = p256_keypair();
+        assert!(matches!(
+            decrypt_piv_ec_p256_with_ecdh_share(&stanza, &share, &other_pk).unwrap_err(),
+            StanzaFormatError::AeadFailed
+        ));
     }
 
     #[test]
-    fn age_plugin_yubikey_reads_what_piv_p256_writes() {
-        let file_key = fixed_file_key();
-        let (sk, pk) = p256_keypair();
-        let stanza = encrypt_piv_ec_p256_stanza(&file_key, &pk).unwrap();
-        assert_eq!(stanza.tag, "piv-p256");
-        assert_eq!(stanza.args[0].len(), 6);
-        assert_eq!(stanza.args[1].len(), 44);
-        assert_eq!(upstream_unwrap(&stanza, &sk, &pk), file_key);
-    }
-
-    #[test]
-    fn the_two_piv_p256_shapes_never_cross() {
-        let file_key = fixed_file_key();
-        let (_, x_pub) = x25519_keypair_from_seed(3);
-        let (_, p_pub) = p256_keypair();
-        let legacy = encrypt_piv_x25519_stanza(&file_key, &x_pub, EcdhStanzaVersion::V1);
-        let upstream = encrypt_piv_ec_p256_stanza(&file_key, &p_pub).unwrap();
-        assert_eq!(legacy.tag, upstream.tag);
-        assert_eq!(piv_stanza_kind(&legacy), Some(PivStanzaKind::X25519V1));
-        assert_eq!(piv_stanza_kind(&upstream), Some(PivStanzaKind::P256));
-        assert!(piv_x25519_ephemeral_pub(&upstream).is_err());
-        assert!(piv_ec_p256_ephemeral_pub(&legacy).is_err());
-        let odd = Stanza {
+    fn legacy_piv_x25519_v1_shape_is_refused() {
+        let legacy_v1 = Stanza {
             tag: TAG_PIV_P256.into(),
-            args: vec!["AAAA".into()],
-            body: vec![0; 32],
+            args: vec!["A".repeat(B64_LEN_32), "B".repeat(B64_LEN_4)],
+            body: vec![0; WRAPPED_FILEKEY_LEN],
         };
-        assert_eq!(piv_stanza_kind(&odd), None);
+        assert!(is_legacy_piv_x25519_v1(&legacy_v1));
+        assert_eq!(piv_stanza_kind(&legacy_v1), None);
+        assert!(piv_x25519_ephemeral_pub(&legacy_v1).is_err());
+        assert!(piv_ec_p256_ephemeral_pub(&legacy_v1).is_err());
     }
 
     #[test]
@@ -1051,7 +781,8 @@ mod tests {
         let stanza =
             encrypt_fido2_hmac_with_prf(&file_key, credential_id, &salt, "ragewarden", &prf);
         assert_eq!(stanza.tag, "fido2-hmac");
-        assert_eq!(stanza.args.len(), PRF_ARGS_CURRENT);
+        assert_eq!(stanza.args.len(), PRF_ARGS_COUNT);
+        assert_eq!(stanza.body.len(), WRAPPED_FILEKEY_LEN);
 
         let recovered = decrypt_fido2_hmac_with_prf(&stanza, &prf).unwrap();
         assert_eq!(&*recovered, &file_key);
@@ -1087,7 +818,8 @@ mod tests {
         let stanza =
             encrypt_webauthn_prf_with_prf(&file_key, credential_id, &salt, "ragewarden", &prf);
         assert_eq!(stanza.tag, "webauthn-prf-v1");
-        assert_eq!(stanza.args.len(), PRF_ARGS_CURRENT);
+        assert_eq!(stanza.args.len(), PRF_ARGS_COUNT);
+        assert_eq!(stanza.body.len(), WRAPPED_FILEKEY_LEN);
 
         assert_eq!(webauthn_prf_credential_id(&stanza).unwrap(), credential_id);
         assert_eq!(webauthn_prf_rp_id(&stanza).unwrap(), "ragewarden");
@@ -1128,80 +860,21 @@ mod tests {
     }
 
     #[test]
-    fn ragedroid_keystore_round_trip_both_versions() {
-        let file_key = fixed_file_key();
-        let (sk, pk) = p256_keypair();
-        let key_handle = "alias-12345";
-        for (version, tag) in [
-            (EcdhStanzaVersion::V1, "ragedroid-keystore-v1"),
-            (EcdhStanzaVersion::V2, "ragedroid-keystore-v2"),
-        ] {
-            let stanza =
-                encrypt_ragedroid_keystore_stanza(&file_key, &pk, key_handle, version).unwrap();
-            assert_eq!(stanza.tag, tag);
-            assert_eq!(stanza.args.len(), 2);
-            assert_eq!(ragedroid_keystore_key_handle(&stanza).unwrap(), key_handle);
-            let share = p256_share(&sk, &ragedroid_keystore_ephemeral_pub(&stanza).unwrap());
-            let recovered =
-                decrypt_ragedroid_keystore_with_ecdh_share(&stanza, &share, Some(&pk)).unwrap();
-            assert_eq!(&*recovered, &file_key);
-        }
-    }
-
-    #[test]
-    fn ragedroid_keystore_v2_binds_the_recipient_public_key() {
-        let file_key = fixed_file_key();
-        let (sk, pk) = p256_keypair();
-        let (_, other) = p256_keypair();
-        let v2 =
-            encrypt_ragedroid_keystore_stanza(&file_key, &pk, "k", EcdhStanzaVersion::V2).unwrap();
-        let share = p256_share(&sk, &ragedroid_keystore_ephemeral_pub(&v2).unwrap());
-        assert!(matches!(
-            decrypt_ragedroid_keystore_with_ecdh_share(&v2, &share, Some(&other)).unwrap_err(),
-            StanzaFormatError::AeadFailed
-        ));
-        assert!(matches!(
-            decrypt_ragedroid_keystore_with_ecdh_share(&v2, &share, None).unwrap_err(),
-            StanzaFormatError::Shape(_)
-        ));
-
-        let v1 =
-            encrypt_ragedroid_keystore_stanza(&file_key, &pk, "k", EcdhStanzaVersion::V1).unwrap();
-        let share = p256_share(&sk, &ragedroid_keystore_ephemeral_pub(&v1).unwrap());
-        assert_eq!(
-            &*decrypt_ragedroid_keystore_with_ecdh_share(&v1, &share, None).unwrap(),
-            &file_key
-        );
-    }
-
-    #[test]
-    fn ragedroid_keystore_wrong_share_fails() {
-        let file_key = fixed_file_key();
-        let (_, pk) = p256_keypair();
-        for version in [EcdhStanzaVersion::V1, EcdhStanzaVersion::V2] {
-            let stanza =
-                encrypt_ragedroid_keystore_stanza(&file_key, &pk, "alias", version).unwrap();
-            let err = decrypt_ragedroid_keystore_with_ecdh_share(&stanza, &[0xee; 32], Some(&pk))
-                .unwrap_err();
-            assert!(matches!(err, StanzaFormatError::AeadFailed));
-        }
-    }
-
-    #[test]
     fn webauthn_prf_kat_body_bytes() {
-        let file_key = [
-            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
-            0x0e, 0x0f,
-        ];
+        let file_key = fixed_file_key();
         let salt = [0xab; 32];
+        let wrap_salt = [0x33; 32];
         let prf = [0x42; 32];
 
-        let body_key = hkdf_extract_expand(Some(&salt), HKDF_INFO_WEBAUTHN_PRF, &prf);
+        let body_key = prf_body_key(&salt, &wrap_salt, HKDF_INFO_WEBAUTHN_PRF, &prf);
         let body = aead_encrypt_filekey(&body_key, AD_WEBAUTHN_PRF, &file_key);
-
         let body2 = aead_encrypt_filekey(&body_key, AD_WEBAUTHN_PRF, &file_key);
         assert_eq!(body, body2);
-        assert_eq!(body.len(), 32, "ChaCha20-Poly1305(16-byte pt) = 32 bytes");
+        assert_eq!(
+            body.len(),
+            WRAPPED_FILEKEY_LEN,
+            "AES-256-GCM(32-byte pt) = 48 bytes"
+        );
 
         let stanza = Stanza {
             tag: TAG_WEBAUTHN_PRF_V1.to_string(),
@@ -1209,6 +882,7 @@ mod tests {
                 B64URL.encode(b"cred"),
                 "ragewarden".into(),
                 B64.encode(salt),
+                B64.encode(wrap_salt),
             ],
             body,
         };
@@ -1216,81 +890,12 @@ mod tests {
         assert_eq!(&*recovered, &file_key);
     }
 
-    #[test]
-    fn ragedroid_keystore_kat_body_bytes() {
-        use p256::SecretKey as P256Secret;
-        let file_key = fixed_file_key();
-        let pub_point = P256Secret::generate_from_rng(&mut rand::rng())
-            .public_key()
-            .to_sec1_point(true);
-        let stanza = encrypt_ragedroid_keystore_stanza(
-            &file_key,
-            pub_point.as_bytes(),
-            "k",
-            EcdhStanzaVersion::V2,
-        )
-        .unwrap();
-        assert_eq!(stanza.body.len(), 32);
-    }
-
     fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
         a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect()
     }
 
-    fn legacy_webauthn_prf_stanza(
-        file_key: &[u8; 16],
-        credential_id: &[u8],
-        salt: &[u8; 32],
-        rp_id: &str,
-        prf_output: &[u8; 32],
-    ) -> Stanza {
-        let body_key = prf_body_key(salt, None, HKDF_INFO_WEBAUTHN_PRF, prf_output);
-        Stanza {
-            tag: TAG_WEBAUTHN_PRF_V1.to_string(),
-            args: vec![
-                B64URL.encode(credential_id),
-                rp_id.to_string(),
-                B64.encode(salt),
-            ],
-            body: aead_encrypt_filekey(&body_key, AD_WEBAUTHN_PRF, file_key),
-        }
-    }
-
-    fn legacy_fido2_hmac_stanza(
-        file_key: &[u8; 16],
-        credential_id: &[u8],
-        salt: &[u8; 32],
-        rp_id: &str,
-        prf_output: &[u8; 32],
-    ) -> Stanza {
-        let body_key = prf_body_key(salt, None, HKDF_INFO_FIDO2_HMAC, prf_output);
-        Stanza {
-            tag: TAG_FIDO2_HMAC.to_string(),
-            args: vec![
-                B64URL.encode(credential_id),
-                B64.encode(salt),
-                rp_id.to_string(),
-            ],
-            body: aead_encrypt_filekey(&body_key, AD_FIDO2_HMAC, file_key),
-        }
-    }
-
-    const FK_A: [u8; 16] = [0x11; 16];
-    const FK_B: [u8; 16] = [0x22; 16];
-
-    #[test]
-    fn legacy_wrap_is_the_bug_this_module_fixes() {
-        let salt = [0xab; 32];
-        let prf = [0x42; 32];
-        let s1 = legacy_webauthn_prf_stanza(&FK_A, b"cred", &salt, "rp", &prf);
-        let s2 = legacy_webauthn_prf_stanza(&FK_B, b"cred", &salt, "rp", &prf);
-        assert_eq!(
-            xor(&s1.body[..16], &s2.body[..16]),
-            xor(&FK_A, &FK_B),
-            "the pre-wrap-salt derivation reused key+nonce; this test pins the old \
-             behaviour so the fix below is demonstrably a fix, not a no-op",
-        );
-    }
+    const FK_A: [u8; 32] = [0x11; 32];
+    const FK_B: [u8; 32] = [0x22; 32];
 
     #[test]
     fn webauthn_prf_two_secrets_to_one_recipient_do_not_reuse_keystream() {
@@ -1305,11 +910,11 @@ mod tests {
             "wrap salt must be freshly drawn per stanza",
         );
         assert_ne!(
-            xor(&s1.body[..16], &s2.body[..16]),
+            xor(&s1.body[..32], &s2.body[..32]),
             xor(&FK_A, &FK_B),
-            "xor(body1,body2) == xor(fk1,fk2) means one ChaCha20 keystream wrapped both",
+            "distinct wrap_salts must derive distinct AES-GCM keys",
         );
-        assert_ne!(&s1.body[16..], &s2.body[16..], "Poly1305 tags collided");
+        assert_ne!(&s1.body[32..], &s2.body[32..], "GCM tags collided");
 
         assert_eq!(&*decrypt_webauthn_prf_with_prf(&s1, &prf).unwrap(), &FK_A);
         assert_eq!(&*decrypt_webauthn_prf_with_prf(&s2, &prf).unwrap(), &FK_B);
@@ -1326,12 +931,8 @@ mod tests {
             fido2_hmac_wrap_salt(&s1).unwrap(),
             fido2_hmac_wrap_salt(&s2).unwrap(),
         );
-        assert_ne!(
-            xor(&s1.body[..16], &s2.body[..16]),
-            xor(&FK_A, &FK_B),
-            "xor(body1,body2) == xor(fk1,fk2) means one ChaCha20 keystream wrapped both",
-        );
-        assert_ne!(&s1.body[16..], &s2.body[16..], "Poly1305 tags collided");
+        assert_ne!(xor(&s1.body[..32], &s2.body[..32]), xor(&FK_A, &FK_B));
+        assert_ne!(&s1.body[32..], &s2.body[32..]);
 
         assert_eq!(&*decrypt_fido2_hmac_with_prf(&s1, &prf).unwrap(), &FK_A);
         assert_eq!(&*decrypt_fido2_hmac_with_prf(&s2, &prf).unwrap(), &FK_B);
@@ -1350,152 +951,74 @@ mod tests {
     }
 
     #[test]
-    fn piv_p256_two_secrets_to_one_recipient_do_not_reuse_keystream() {
+    fn piv_two_secrets_to_one_recipient_do_not_reuse_keystream() {
         let (_, recipient_pub) = x25519_keypair_from_seed(9);
-        for version in [EcdhStanzaVersion::V1, EcdhStanzaVersion::V2] {
-            let s1 = encrypt_piv_x25519_stanza(&FK_A, &recipient_pub, version);
-            let s2 = encrypt_piv_x25519_stanza(&FK_B, &recipient_pub, version);
-            assert_ne!(
-                piv_x25519_ephemeral_pub(&s1).unwrap(),
-                piv_x25519_ephemeral_pub(&s2).unwrap(),
-                "ephemeral key must be fresh per encryption",
-            );
-            assert_ne!(xor(&s1.body[..16], &s2.body[..16]), xor(&FK_A, &FK_B));
-        }
+        let s1 = encrypt_piv_x25519_stanza(&FK_A, &recipient_pub);
+        let s2 = encrypt_piv_x25519_stanza(&FK_B, &recipient_pub);
+        assert_ne!(
+            piv_x25519_ephemeral_pub(&s1).unwrap(),
+            piv_x25519_ephemeral_pub(&s2).unwrap(),
+            "ephemeral key must be fresh per encryption",
+        );
+        assert_ne!(xor(&s1.body[..32], &s2.body[..32]), xor(&FK_A, &FK_B));
+
         let (_, p_pub) = p256_keypair();
         let s1 = encrypt_piv_ec_p256_stanza(&FK_A, &p_pub).unwrap();
         let s2 = encrypt_piv_ec_p256_stanza(&FK_B, &p_pub).unwrap();
         assert_ne!(s1.args[1], s2.args[1]);
-        assert_ne!(xor(&s1.body[..16], &s2.body[..16]), xor(&FK_A, &FK_B));
-    }
-
-    #[test]
-    fn ragedroid_keystore_two_secrets_to_one_recipient_do_not_reuse_keystream() {
-        let (_, pk) = p256_keypair();
-        for version in [EcdhStanzaVersion::V1, EcdhStanzaVersion::V2] {
-            let s1 = encrypt_ragedroid_keystore_stanza(&FK_A, &pk, "k", version).unwrap();
-            let s2 = encrypt_ragedroid_keystore_stanza(&FK_B, &pk, "k", version).unwrap();
-            assert_ne!(
-                ragedroid_keystore_ephemeral_pub(&s1).unwrap(),
-                ragedroid_keystore_ephemeral_pub(&s2).unwrap(),
-                "ephemeral key must be fresh per encryption",
-            );
-            assert_ne!(xor(&s1.body[..16], &s2.body[..16]), xor(&FK_A, &FK_B));
-        }
-    }
-
-    #[test]
-    fn legacy_three_arg_stanzas_still_decrypt() {
-        let salt = [0x33; 32];
-        let prf = [0x44; 32];
-
-        let legacy_prf = legacy_webauthn_prf_stanza(&FK_A, b"cred", &salt, "rp", &prf);
-        assert_eq!(legacy_prf.args.len(), PRF_ARGS_LEGACY);
-        assert!(webauthn_prf_is_legacy_wrap(&legacy_prf).unwrap());
-        assert_eq!(webauthn_prf_wrap_salt(&legacy_prf).unwrap(), None);
-        assert_eq!(webauthn_prf_salt(&legacy_prf).unwrap(), salt);
-        assert_eq!(webauthn_prf_rp_id(&legacy_prf).unwrap(), "rp");
-        assert_eq!(
-            webauthn_prf_credential_id(&legacy_prf).unwrap(),
-            b"cred".to_vec()
-        );
-        assert_eq!(
-            &*decrypt_webauthn_prf_with_prf(&legacy_prf, &prf).unwrap(),
-            &FK_A
-        );
-
-        let legacy_fido = legacy_fido2_hmac_stanza(&FK_B, b"cred", &salt, "rp", &prf);
-        assert_eq!(legacy_fido.args.len(), PRF_ARGS_LEGACY);
-        assert!(fido2_hmac_is_legacy_wrap(&legacy_fido).unwrap());
-        assert_eq!(fido2_hmac_wrap_salt(&legacy_fido).unwrap(), None);
-        assert_eq!(fido2_hmac_salt(&legacy_fido).unwrap(), salt);
-        assert_eq!(fido2_hmac_rp_id(&legacy_fido).unwrap(), "rp");
-        assert_eq!(
-            &*decrypt_fido2_hmac_with_prf(&legacy_fido, &prf).unwrap(),
-            &FK_B
-        );
-    }
-
-    #[test]
-    fn freshly_written_stanzas_are_not_legacy() {
-        let salt = [0x55; 32];
-        let prf = [0x66; 32];
-        let a = encrypt_webauthn_prf_with_prf(&FK_A, b"c", &salt, "rp", &prf);
-        let b = encrypt_fido2_hmac_with_prf(&FK_A, b"c", &salt, "rp", &prf);
-        assert!(!webauthn_prf_is_legacy_wrap(&a).unwrap());
-        assert!(!fido2_hmac_is_legacy_wrap(&b).unwrap());
-        assert!(webauthn_prf_wrap_salt(&a).unwrap().is_some());
-        assert!(fido2_hmac_wrap_salt(&b).unwrap().is_some());
-    }
-
-    #[test]
-    fn stripping_the_wrap_salt_does_not_fall_back_to_the_legacy_key() {
-        let salt = [0x99; 32];
-        let prf = [0x88; 32];
-        let current = encrypt_webauthn_prf_with_prf(&FK_A, b"c", &salt, "rp", &prf);
-        let wrap = webauthn_prf_wrap_salt(&current).unwrap().unwrap();
-        let downgraded = Stanza {
-            args: current.args[..PRF_ARGS_LEGACY].to_vec(),
-            ..current.clone()
-        };
-        assert!(
-            decrypt_webauthn_prf_with_prf(&downgraded, &prf).is_err(),
-            "stripping the wrap salt must not silently fall back to the legacy key",
-        );
-        assert_eq!(
-            &*decrypt_webauthn_prf_with_prf(&current, &prf).unwrap(),
-            &FK_A
-        );
-        assert_eq!(webauthn_prf_wrap_salt(&current).unwrap().unwrap(), wrap);
-    }
-
-    #[test]
-    fn an_all_zero_wrap_salt_is_refused_because_it_is_the_legacy_key() {
-        let salt = [0x99; 32];
-        let prf = [0x88; 32];
-        assert_eq!(
-            *prf_body_key(
-                &salt,
-                Some(&[0u8; WRAP_SALT_LEN]),
-                HKDF_INFO_WEBAUTHN_PRF,
-                &prf
-            ),
-            *prf_body_key(&salt, None, HKDF_INFO_WEBAUTHN_PRF, &prf),
-            "the zero wrap salt collides with the legacy derivation",
-        );
-
-        let legacy = legacy_webauthn_prf_stanza(&FK_A, b"c", &salt, "rp", &prf);
-        let mut zero = legacy.clone();
-        zero.args.push(B64.encode([0u8; WRAP_SALT_LEN]));
-        assert!(webauthn_prf_wrap_salt(&zero).is_err());
-        assert!(decrypt_webauthn_prf_with_prf(&zero, &prf).is_err());
-
-        let legacy_fido = legacy_fido2_hmac_stanza(&FK_B, b"c", &salt, "rp", &prf);
-        let mut zero_fido = legacy_fido.clone();
-        zero_fido.args.push(B64.encode([0u8; WRAP_SALT_LEN]));
-        assert!(fido2_hmac_wrap_salt(&zero_fido).is_err());
-        assert!(decrypt_fido2_hmac_with_prf(&zero_fido, &prf).is_err());
+        assert_ne!(xor(&s1.body[..32], &s2.body[..32]), xor(&FK_A, &FK_B));
     }
 
     #[test]
     fn wrong_arity_prf_stanzas_are_rejected() {
-        let s = Stanza {
+        let salt = [0x33; 32];
+        let prf = [0x44; 32];
+
+        let three_arg_prf = Stanza {
             tag: TAG_WEBAUTHN_PRF_V1.into(),
-            args: vec!["a".into(), "b".into()],
-            body: vec![0u8; 32],
+            args: vec![B64URL.encode(b"cred"), "rp".into(), B64.encode(salt)],
+            body: vec![0u8; WRAPPED_FILEKEY_LEN],
         };
+        assert!(is_malformed_prf_stanza(&three_arg_prf));
         assert!(matches!(
-            webauthn_prf_salt(&s).unwrap_err(),
+            decrypt_webauthn_prf_with_prf(&three_arg_prf, &prf).unwrap_err(),
             StanzaFormatError::Shape(_)
         ));
-        let s5 = Stanza {
-            args: vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
-            ..s
+
+        let three_arg_fido = Stanza {
+            tag: TAG_FIDO2_HMAC.into(),
+            args: vec![B64URL.encode(b"cred"), B64.encode(salt), "rp".into()],
+            body: vec![0u8; WRAPPED_FILEKEY_LEN],
         };
+        assert!(is_malformed_prf_stanza(&three_arg_fido));
+        assert!(matches!(
+            decrypt_fido2_hmac_with_prf(&three_arg_fido, &prf).unwrap_err(),
+            StanzaFormatError::Shape(_)
+        ));
+
+        let s5 = Stanza {
+            tag: TAG_WEBAUTHN_PRF_V1.into(),
+            args: vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
+            body: vec![0u8; WRAPPED_FILEKEY_LEN],
+        };
+        assert!(is_malformed_prf_stanza(&s5));
         assert!(matches!(
             webauthn_prf_salt(&s5).unwrap_err(),
             StanzaFormatError::Shape(_)
         ));
+    }
+
+    #[test]
+    fn an_all_zero_wrap_salt_is_refused() {
+        let salt = [0x99; 32];
+        let prf = [0x88; 32];
+        let zero_prf = webauthn_prf_stanza_from(&FK_A, b"c", &salt, "rp", &prf, &[0u8; 32]);
+        assert!(webauthn_prf_wrap_salt(&zero_prf).is_err());
+        assert!(decrypt_webauthn_prf_with_prf(&zero_prf, &prf).is_err());
+
+        let zero_fido = fido2_hmac_stanza_from(&FK_B, b"c", &salt, "rp", &prf, &[0u8; 32]);
+        assert!(fido2_hmac_wrap_salt(&zero_fido).is_err());
+        assert!(decrypt_fido2_hmac_with_prf(&zero_fido, &prf).is_err());
     }
 
     fn stanza_json(s: &Stanza) -> serde_json::Value {
@@ -1504,14 +1027,12 @@ mod tests {
     }
 
     /// Byte-exact answers for every stanza writer from fixed keys, ephemerals
-    /// and salts, pinned in `tests/vectors/stanza_kat_v2.json` (with the
-    /// inputs, so another language can reproduce them). A change to any
-    /// derivation, argument order or encoding fails here instead of on a
-    /// user's device. `RAGEWARDEN_BLESS_VECTORS=1` rewrites the file.
+    /// and salts, pinned in `tests/vectors/stanza_kat_v2.json`.
+    /// `RAGEWARDEN_BLESS_VECTORS=1` rewrites the file.
     #[test]
     fn stanza_writers_match_the_pinned_known_answers() {
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-        let fk = [0x0fu8; 16];
+        let fk = [0x0fu8; FILE_KEY_LEN];
         let x_secret = [0x42u8; 32];
         let x_pub = *X25519Public::from(&X25519Secret::from(x_secret)).as_bytes();
         let x_eph = [0x17u8; 32];
@@ -1527,42 +1048,15 @@ mod tests {
         let prf_salt = [0x51u8; 32];
         let prf_output = [0x63u8; 32];
         let wrap_salt = [0x74u8; 32];
-        let recipient_pk = P256PublicKey::from_sec1_bytes(&p_pub).unwrap();
 
         let stanzas = [
             (
-                "piv_x25519_v1",
-                piv_x25519_stanza_from(&fk, &x_pub, EcdhStanzaVersion::V1, &x_eph),
-            ),
-            (
                 "piv_x25519_v2",
-                piv_x25519_stanza_from(&fk, &x_pub, EcdhStanzaVersion::V2, &x_eph),
+                piv_x25519_stanza_from(&fk, &x_pub, &x_eph),
             ),
             (
                 "piv_p256",
                 piv_ec_p256_stanza_from(&fk, &p_pub, &p_eph).unwrap(),
-            ),
-            (
-                "ragedroid_keystore_v1",
-                ragedroid_keystore_stanza_from(
-                    &fk,
-                    &p_pub,
-                    &recipient_pk,
-                    "kat-alias",
-                    EcdhStanzaVersion::V1,
-                    &p_eph,
-                ),
-            ),
-            (
-                "ragedroid_keystore_v2",
-                ragedroid_keystore_stanza_from(
-                    &fk,
-                    &p_pub,
-                    &recipient_pk,
-                    "kat-alias",
-                    EcdhStanzaVersion::V2,
-                    &p_eph,
-                ),
             ),
             (
                 "webauthn_prf_v1",
@@ -1595,9 +1089,7 @@ mod tests {
         };
         for (name, s) in &stanzas {
             let recovered = match *name {
-                "piv_x25519_v1" | "piv_x25519_v2" => {
-                    decrypt_piv_x25519_with_ecdh_share(s, &x_share(s), Some(&x_pub))
-                }
+                "piv_x25519_v2" => decrypt_piv_x25519_with_ecdh_share(s, &x_share(s), &x_pub),
                 "piv_p256" => decrypt_piv_ec_p256_with_ecdh_share(
                     s,
                     &p256_share(&p_secret, &piv_ec_p256_ephemeral_pub(s).unwrap()),
@@ -1605,17 +1097,13 @@ mod tests {
                 ),
                 "webauthn_prf_v1" => decrypt_webauthn_prf_with_prf(s, &prf_output),
                 "fido2_hmac" => decrypt_fido2_hmac_with_prf(s, &prf_output),
-                _ => decrypt_ragedroid_keystore_with_ecdh_share(
-                    s,
-                    &p256_share(&p_secret, &ragedroid_keystore_ephemeral_pub(s).unwrap()),
-                    Some(&p_pub),
-                ),
+                other => panic!("unexpected KAT case {other}"),
             };
             assert_eq!(*recovered.unwrap(), fk, "{name} does not round-trip");
         }
 
         let mut doc = serde_json::json!({
-            "comment": "Known answers for core::stanza_format writers. Inputs are fixed; outputs must match byte for byte. Regenerate only with RAGEWARDEN_BLESS_VECTORS=1 after a deliberate format change.",
+            "comment": "Known answers for core::stanza_format CNSA 2.0 writers (HKDF-SHA512 + AES-256-GCM + 32-byte FileKey). Inputs are fixed; outputs must match byte for byte. Regenerate only with RAGEWARDEN_BLESS_VECTORS=1 after a deliberate format change.",
             "inputs": {
                 "file_key_hex": hex(&fk),
                 "x25519_recipient_secret_hex": hex(&x_secret),
@@ -1624,7 +1112,6 @@ mod tests {
                 "p256_recipient_secret_hex": hex(&[0x21u8; 32]),
                 "p256_recipient_pub_hex": hex(&p_pub),
                 "p256_ephemeral_secret_hex": hex(&p_eph_bytes),
-                "keystore_key_handle": "kat-alias",
                 "prf_credential_id_hex": hex(cred),
                 "prf_rp_id": "kat.example",
                 "prf_salt_hex": hex(&prf_salt),
@@ -1651,8 +1138,26 @@ mod tests {
     }
 
     #[test]
-    fn base32_round_trip_known_vector() {
-        assert_eq!(base32_encode(b"foobar"), "MZXW6YTBOI");
-        assert_eq!(base32_decode("MZXW6YTBOI").unwrap(), b"foobar");
+    fn piv_x25519_all_zero_shared_secret_is_refused() {
+        let file_key = fixed_file_key();
+        let (_, recipient_pub) = x25519_keypair_from_seed(7);
+        let eph_pub = [0u8; 32];
+        let zero_share = [0u8; 32];
+
+        let v2_salt = concat_salt(&eph_pub, &recipient_pub);
+        let v2_key = hkdf_extract_expand(Some(&v2_salt), HKDF_INFO_PIV_X25519_V2, &zero_share);
+        let v2_stanza = Stanza {
+            tag: TAG_PIV_X25519_V2.to_string(),
+            args: vec![
+                B64.encode(eph_pub),
+                B64.encode(piv_recipient_tag(&recipient_pub)),
+            ],
+            body: aead_encrypt_filekey(&v2_key, AD_PIV_X25519_V2, &file_key),
+        };
+        assert!(matches!(
+            decrypt_piv_x25519_with_ecdh_share(&v2_stanza, &zero_share, &recipient_pub)
+                .unwrap_err(),
+            StanzaFormatError::AeadFailed
+        ));
     }
 }

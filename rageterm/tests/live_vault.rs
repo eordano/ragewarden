@@ -5,7 +5,8 @@ fn opted_in() -> bool {
 }
 
 fn server() -> String {
-    std::env::var("RAGEWARDEN_LIVE_SERVER").unwrap_or_else(|_| "https://vault.example.com".into())
+    std::env::var("RAGEWARDEN_LIVE_SERVER")
+        .unwrap_or_else(|_| "https://vault.bitwarden.com".into())
 }
 
 fn email() -> Option<String> {
@@ -85,10 +86,7 @@ fn live_recovery_round_trip() {
         let blob = ragewarden_core::AgeBlob::from_bytes(blob_armored.into_bytes());
 
         let id = ragewarden_core::recovery::from_mnemonic(&generated.mnemonic).expect("recover");
-        use age::secrecy::ExposeSecret;
-        let armored_secret = ragewarden_core::ArmoredAgeSecret::from_trusted(
-            id.to_string().expose_secret().to_string(),
-        );
+        let armored_secret = id.to_armored_secret();
         let sw = ragewarden_core::software_passphrase_identity(&armored_secret)
             .expect("software identity");
         let identities: Vec<Box<dyn ragewarden_core::Identity>> = vec![Box::new(sw)];

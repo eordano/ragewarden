@@ -18,33 +18,6 @@ async function attachVirtualAuthenticator(page: Page): Promise<{ cdp: CDPSession
   return { cdp, authenticatorId: result.authenticatorId };
 }
 
-/**
- * The SHIPPED write/read path, end to end, through the CDP virtual
- * authenticator: `RagewardenVault.setCipher` -> popup reboot ->
- * `RagewardenVault.revealPassword`.
- *
- * Both tests above drive `window.__ragewardenHarness`, which builds its own
- * passkey record and calls wasm directly. They prove the crypto. They do not
- * prove that the extension's own glue -- `enrollPasskey`'s registry entry,
- * `selectEncryptRecipients`, `unlockOnce`'s tap ceremony -- is wired to it, and
- * they count taps only inside the harness they installed themselves.
- *
- * So this asserts two things that must both hold, and neither alone is worth
- * anything:
- *
- *   - the plaintext comes back, and
- *   - a WebAuthn assertion was actually requested to get it.
- *
- * Then the same reveal is run with `navigator.credentials.get` refused, and it
- * must fail. Without that control, "the plaintext came back" is satisfied by a
- * cached copy, a plaintext write, or a software secret sitting unsealed on
- * disk -- the reveal succeeding tells you nothing about where the key came from.
- *
- * The refusal is a throwing wrapper installed via `addInitScript`, NOT
- * `WebAuthn.removeVirtualAuthenticator`: with the authenticator removed
- * `credentials.get` never settles and the test burns its whole timeout instead
- * of failing.
- */
 test('principles 0b-0d on the shipped glue: the browser opens what it writes, only by asking the authenticator, every time', async ({ context, popupUrl, vaultwardenUrl }) => {
   test.setTimeout(180_000);
 
@@ -70,14 +43,12 @@ test('principles 0b-0d on the shipped glue: the browser opens what it writes, on
   const password = `e2e-shipped-pw-${suffix}`;
 
   await page.goto(popupUrl);
-  // dismissProtectionWizard:false + click the PRIMARY button: this test needs
-  // the real `enrollPasskey`, not the skip path the other two take.
   await fillOnboarding(page, {
     server: vaultwardenUrl, email, password, mode: 'register',
     dismissProtectionWizard: false,
   });
   await page.waitForSelector('.ragewarden-onb-card h1', { state: 'visible' });
-  await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Set up Ragewarden protection');
+  await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Enroll passkey');
   await page.click('.ragewarden-onb-primary');
   await finishWizardWithPaper(page);
   await waitForBootstrap(page);
@@ -116,8 +87,6 @@ test('principles 0b-0d on the shipped glue: the browser opens what it writes, on
     await waitForBootstrap(page);
   };
 
-  // Reboot first: an in-memory secret from the write would make the reveal
-  // below prove nothing about what reached the server.
   await reboot();
   const cipherId = await listItem();
   expect(cipherId, 'the popup lists the item it just wrote').toBeTruthy();
@@ -194,7 +163,6 @@ test('principles 0b-0d on the shipped glue: the browser opens what it writes, on
   await page.close();
 });
 
-/** §0d -- the server's copy of the item carries a Type-2 EncString and never the plaintext. */
 async function assertServerHoldsNoPlaintext(server: string, token: string, cipherId: string, plaintext: string): Promise<void> {
   const res = await fetch(`${server}/api/sync`, {
     headers: {

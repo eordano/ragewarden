@@ -10,7 +10,6 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
@@ -370,11 +369,7 @@ impl App {
             Mode::Browse => "ragewarden".to_string(),
         };
         let header = Paragraph::new(header_text)
-            .style(
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )
+            .style(theme::HEADER)
             .block(Block::default().borders(Borders::ALL));
         f.render_widget(header, chunks[0]);
 
@@ -395,7 +390,7 @@ impl App {
         };
         let list = List::new(list_items)
             .block(Block::default().borders(Borders::ALL).title("items"))
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+            .highlight_style(theme::HIGHLIGHT)
             .highlight_symbol("> ");
         f.render_stateful_widget(list, chunks[1], &mut self.list_state);
 
@@ -410,6 +405,14 @@ impl App {
     }
 }
 
+mod theme {
+    use ratatui::style::{Color, Modifier, Style};
+
+    pub const HEADER: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    pub const HIGHLIGHT: Style = Style::new().add_modifier(Modifier::REVERSED);
+    pub const OVERLAY: Style = Style::new().fg(Color::Yellow);
+}
+
 fn draw_overlay(f: &mut Frame<'_>, pending: &Pending, area: Rect) {
     let w = area.width.clamp(20, 64);
     let h = 9u16.min(area.height);
@@ -418,7 +421,7 @@ fn draw_overlay(f: &mut Frame<'_>, pending: &Pending, area: Rect) {
     let popup = Rect::new(x, y, w, h);
     f.render_widget(Clear, popup);
     let p = Paragraph::new(overlay_text(pending))
-        .style(Style::default().fg(Color::Yellow))
+        .style(theme::OVERLAY)
         .block(Block::default().borders(Borders::ALL).title("Confirm"))
         .wrap(Wrap { trim: false });
     f.render_widget(p, popup);
@@ -626,5 +629,132 @@ mod tests {
             .collect();
         assert!(text.contains("[device]"));
         assert!(text.contains("[software]"));
+    }
+
+    #[test]
+    #[ignore]
+    fn export_figma_tui_frames() {
+        use ratatui::style::{Color, Modifier};
+
+        fn color_name(c: Color) -> &'static str {
+            match c {
+                Color::Cyan => "cyan",
+                Color::Yellow => "yellow",
+                Color::Green => "green",
+                Color::Red => "red",
+                Color::Blue => "blue",
+                Color::Magenta => "magenta",
+                Color::Gray | Color::DarkGray => "muted",
+                Color::White => "white",
+                Color::Black => "black",
+                _ => "",
+            }
+        }
+
+        fn capture(name: &str, app: &mut App) -> serde_json::Value {
+            let (cols, rows) = (80u16, 24u16);
+            let mut terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            let mut lines = Vec::with_capacity(rows as usize);
+            for y in 0..rows {
+                let mut runs = Vec::new();
+                let mut cur_fg = "";
+                let mut cur_bg = "";
+                let mut cur_bold = false;
+                let mut cur_rev = false;
+                let mut cur_text = String::new();
+                for x in 0..cols {
+                    let cell = &buf[(x, y)];
+                    let fg = color_name(cell.fg);
+                    let bg = color_name(cell.bg);
+                    let bold = cell.modifier.contains(Modifier::BOLD);
+                    let rev = cell.modifier.contains(Modifier::REVERSED);
+                    if !cur_text.is_empty()
+                        && (fg != cur_fg || bg != cur_bg || bold != cur_bold || rev != cur_rev)
+                    {
+                        runs.push(serde_json::json!({
+                            "t": cur_text, "fg": cur_fg, "bg": cur_bg, "b": cur_bold, "r": cur_rev
+                        }));
+                        cur_text = String::new();
+                    }
+                    cur_fg = fg;
+                    cur_bg = bg;
+                    cur_bold = bold;
+                    cur_rev = rev;
+                    cur_text.push_str(cell.symbol());
+                }
+                if !cur_text.is_empty() {
+                    runs.push(serde_json::json!({
+                        "t": cur_text, "fg": cur_fg, "bg": cur_bg, "b": cur_bold, "r": cur_rev
+                    }));
+                }
+                lines.push(runs);
+            }
+            serde_json::json!({ "name": name, "cols": cols, "rows": rows, "lines": lines })
+        }
+
+        let demo_items = || {
+            vec![
+                Item {
+                    name: "stripe-dashboard".into(),
+                    protection: Protection::Device(vec!["YubiKey 5C NFC".into()]),
+                },
+                Item {
+                    name: "github-prod".into(),
+                    protection: Protection::Device(vec!["YubiKey 5C NFC".into()]),
+                },
+                Item {
+                    name: "amex-corporate".into(),
+                    protection: Protection::Device(vec!["Pixel 10 Pro".into()]),
+                },
+                Item {
+                    name: "prod-ed25519".into(),
+                    protection: Protection::Device(vec!["YubiKey 5C NFC".into()]),
+                },
+                Item {
+                    name: "ci-deploy-token".into(),
+                    protection: Protection::Software,
+                },
+                Item {
+                    name: "legacy-forum".into(),
+                    protection: Protection::Unknown,
+                },
+            ]
+        };
+
+        let mut browse = App::new(demo_items());
+        let mut filter = App::new(demo_items());
+        filter.handle_key(key(KeyCode::Char('/')));
+        for c in "stripe".chars() {
+            filter.handle_key(key(KeyCode::Char(c)));
+        }
+        let mut confirm_hw = App::new(demo_items());
+        confirm_hw.handle_key(key(KeyCode::Char('c')));
+        let mut confirm_sw = App::new(demo_items());
+        for _ in 0..4 {
+            confirm_sw.handle_key(key(KeyCode::Char('j')));
+        }
+        confirm_sw.handle_key(key(KeyCode::Char('r')));
+        let mut exec_in = App::new(demo_items());
+        exec_in.handle_key(key(KeyCode::Char('x')));
+        for c in "curl -H @/dev/fd/3 https://api.stripe.com/v1".chars() {
+            exec_in.handle_key(key(KeyCode::Char(c)));
+        }
+        let mut empty = App::new(vec![]);
+
+        let frames = vec![
+            capture("Browse Vault", &mut browse),
+            capture("Filter / Search Active", &mut filter),
+            capture("Confirm Overlay · Hardware Tap", &mut confirm_hw),
+            capture("Confirm Overlay · Software Key", &mut confirm_sw),
+            capture("Exec Command Input (FD 3)", &mut exec_in),
+            capture("Empty Vault", &mut empty),
+        ];
+
+        let out = std::env::var("RAGETERM_FIGMA_OUT")
+            .unwrap_or_else(|_| "../design/figma/rageterm-frames.json".to_string());
+        std::fs::write(&out, serde_json::to_string_pretty(&frames).unwrap()).unwrap();
+        eprintln!("Wrote {} cell-exact 80x24 TUI frames to {out}", frames.len());
     }
 }

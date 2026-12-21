@@ -1,5 +1,5 @@
 {
-  "comment": "Known answers for core::stanza_format writers. Inputs are fixed; outputs must match byte for byte. Regenerate only with RAGEWARDEN_BLESS_VECTORS=1 after a deliberate format change.",
+  "comment": "Known answers for core::stanza_format CNSA 2.0 writers (HKDF-SHA512 + AES-256-GCM + 32-byte FileKey). Inputs are fixed; outputs must match byte for byte. Regenerate only with RAGEWARDEN_BLESS_VECTORS=1 after a deliberate format change.",
   "fido2_hmac": {
     "args": [
       "a2F0LWNyZWRlbnRpYWw",
@@ -7,12 +7,11 @@
       "kat.example",
       "dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHQ"
     ],
-    "body_hex": "e864596d53057d5aaf79e07242e08f4b9dd18614ce982a8dc5543c599cb16ee5",
+    "body_hex": "0d329ef57c82f99f7009adbc3858d2279627047f6f058053a05be3997602c1c938969e7b5c8281b758138c6cc5ed89f0",
     "tag": "fido2-hmac"
   },
   "inputs": {
-    "file_key_hex": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
-    "keystore_key_handle": "kat-alias",
+    "file_key_hex": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
     "p256_ephemeral_secret_hex": "3535353535353535353535353535353535353535353535353535353535353535",
     "p256_recipient_pub_hex": "03462dba1ae4fc1a968b4dacf20cdd6dbe1fae34aa971514a63d3405c3d1cfd383",
     "p256_recipient_secret_hex": "2121212121212121212121212121212121212121212121212121212121212121",
@@ -30,15 +29,7 @@
       "XS6IeA",
       "ArMQAmhzFvmQDMDOnmwie+ipgr4cPsVHpBreviKJ26r1"
     ],
-    "body_hex": "17e93012a2f33df9e360a489bcb1ca675ea1348e74e4decc45f51184e6d40ecc",
-    "tag": "piv-p256"
-  },
-  "piv_x25519_v1": {
-    "args": [
-      "8T/vPvqVmKKiP8dWv2iP6LvX9s+VKLuu87REJojwqzE",
-      "gtqzKg"
-    ],
-    "body_hex": "3534e1dd2cb9f2f9ac0686b86852cd10892223890529d790b151173585780011",
+    "body_hex": "1996c8ed9b716ff6afc173eb508ee1fda93b4b184e19c7f8e1276065e3fac0638dbb795f6089c46aae9e8de8d10fe6e0",
     "tag": "piv-p256"
   },
   "piv_x25519_v2": {
@@ -46,24 +37,8 @@
       "8T/vPvqVmKKiP8dWv2iP6LvX9s+VKLuu87REJojwqzE",
       "gtqzKg"
     ],
-    "body_hex": "26ceb6cee78f2240d4f7d758c6090df3b03344052b7054ade126ffb0008ade5b",
+    "body_hex": "5c644dab333b3d5374c3e958cf0db07fc61eaf2dd2ab84694dd933ca5410edd0265562a8a6931ff8e6df6bd22c297eb6",
     "tag": "piv-x25519-v2"
-  },
-  "ragedroid_keystore_v1": {
-    "args": [
-      "NNQXILLBNRUWC4Y",
-      "ArMQAmhzFvmQDMDOnmwie+ipgr4cPsVHpBreviKJ26r1"
-    ],
-    "body_hex": "b1ac9a7cd3be67b173964220e92d284951a503e40bb4f59d18eb2c78778d43d2",
-    "tag": "ragedroid-keystore-v1"
-  },
-  "ragedroid_keystore_v2": {
-    "args": [
-      "NNQXILLBNRUWC4Y",
-      "ArMQAmhzFvmQDMDOnmwie+ipgr4cPsVHpBreviKJ26r1"
-    ],
-    "body_hex": "c5ec1abff5e663cf30ede58b98317e0a4b2c252ac70e06b425c232bcb1221b68",
-    "tag": "ragedroid-keystore-v2"
   },
   "webauthn_prf_v1": {
     "args": [
@@ -72,7 +47,7 @@
       "UVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVE",
       "dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHQ"
     ],
-    "body_hex": "ce64462ce43ba3f7bbd8f12cb7fa18f0b4ce4a1f0fe67ebee779531943b7e206",
+    "body_hex": "be0d1b0e772b414e49fc2553011b516c76fac48400d30ef13c19ba38bb1bc270fac8dd8ee388505dc435c76d152713fd",
     "tag": "webauthn-prf-v1"
   }
 }

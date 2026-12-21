@@ -130,12 +130,12 @@ fn write_key_fields(out: &mut Vec<u8>, key: &PrivateKey) -> Result<(), AgentAddE
         }
         (Algorithm::Rsa { .. }, KeypairData::Rsa(rsa)) => {
             write_string(out, b"ssh-rsa");
-            write_string(out, rsa.public.n.as_bytes());
-            write_string(out, rsa.public.e.as_bytes());
-            write_string(out, rsa.private.d.as_bytes());
-            write_string(out, rsa.private.iqmp.as_bytes());
-            write_string(out, rsa.private.p.as_bytes());
-            write_string(out, rsa.private.q.as_bytes());
+            write_string(out, rsa.public().n().as_bytes());
+            write_string(out, rsa.public().e().as_bytes());
+            write_string(out, rsa.private().d().as_bytes());
+            write_string(out, rsa.private().iqmp().as_bytes());
+            write_string(out, rsa.private().p().as_bytes());
+            write_string(out, rsa.private().q().as_bytes());
         }
         (Algorithm::Ecdsa { curve }, KeypairData::Ecdsa(ec)) => {
             let (name, ident) = match curve {

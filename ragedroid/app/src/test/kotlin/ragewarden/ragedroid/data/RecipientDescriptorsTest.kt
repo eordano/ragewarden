@@ -1,81 +1,86 @@
 package ragewarden.ragedroid.data
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import ragewarden.ragedroid.model.RecipientKind
 import org.junit.Test
+import ragewarden.ragedroid.model.RecipientKind
+import java.io.File
 
 /**
  * Cross-language contract with `jni/src/lib.rs::rage_recipient_descriptors`.
  *
- * The `GOLDEN_*` lists below are the descriptor vectors the Rust producer
- * actually emits: each one is copied from the `assert_eq!` of the Rust test
- * named beside it, and those tests pin the *whole* vector -- order, contents and
- * length -- against a blob they encrypt with `ragewarden_core` for real. Feeding
- * `resolve()` anything else is how this file used to lie: it hand-wrote an input
- * containing two `"X25519"` entries at a time when the producer deduped
- * descriptors and could only ever emit one, so both halves of the "contract"
- * were green while disagreeing with each other.
- *
- * The copy is not left to good intentions: the Rust golden tests `include_str!`
- * this file and fail if a descriptor they emit is not a literal in it
- * (`assert_kotlin_goldens_agree`), so an encoding change cannot land on one side
- * alone. Keep the descriptor strings below as literals -- a computed one would be
- * invisible to that check.
- *
- * Anything asserted here must therefore be asserted by length as well as by
- * content. A `contains`-shaped assertion on either side is what let age's random
- * GREASE stanza ride along as a phantom recipient -- visible to users as
- * "RAGE · 2" on a single-recipient item, and non-reproducible because the grease
- * tag is fresh per encryption.
+ * The Rust golden tests `include_str!` this file and fail if a descriptor they
+ * emit is not a literal in it (`assert_kotlin_goldens_agree`). Keep the
+ * descriptor strings below as literals.
  */
 class RecipientDescriptorsTest {
 
     private companion object {
-        // Single source of truth for both halves of this file: the `forStored`
-        // tests derive these strings locally, the `resolve` tests consume them as
-        // they arrive from the producer. Drift in either direction is one edit
-        // away from being caught, instead of two literals that can disagree.
-        const val PIV = "piv-p256:S7Bvjg"
-        const val KEYSTORE = "ragedroid-keystore-v1:OJQWOZLXMFZGIZLOFVVWK6LTORXXEZJNMZUXQ5DVOJSQ"
+        const val PIV = "piv-x25519-v2:S7Bvjg"
+        const val PQ_1 = "mlkem1024x25519-sha512:pflh8w"
+        const val PQ_2 = "mlkem1024x25519-sha512:wexHgg"
         const val PASSKEY = "webauthn-prf-v1:dGVzdC1jcmVkZW50aWFs"
         const val FIDO2 = "fido2-hmac:dGVzdC1jcmVkZW50aWFs"
 
         /** From Rust `recipient_descriptors_are_stable_for_fixed_inputs`. */
-        val GOLDEN_MIXED = listOf("X25519", "X25519", PIV, KEYSTORE)
+        val GOLDEN_MIXED = listOf(PQ_1, PQ_2, PIV)
 
         /** From Rust `recipient_descriptors_name_the_real_recipients`. */
-        val GOLDEN_PASSKEY_AND_SOFTWARE = listOf("X25519", PASSKEY)
+        val GOLDEN_PASSKEY_AND_PQ = listOf(PQ_1, PASSKEY)
 
-        /** From Rust `grease_stanza_is_not_a_recipient`: one recipient, one entry. */
-        val GOLDEN_SINGLE_SOFTWARE = listOf("X25519")
+        /** From Rust `grease_stanza_is_not_a_recipient`. */
+        val GOLDEN_SINGLE_PQ = listOf(PQ_1)
 
-        /** From Rust `two_software_recipients_are_two_descriptors`. */
-        val GOLDEN_TWO_SOFTWARE = listOf("X25519", "X25519")
+        /** From Rust `two_pq_recipients_are_two_descriptors`. */
+        val GOLDEN_TWO_PQ = listOf(PQ_1, PQ_2)
 
         val ALL_GOLDEN = listOf(
             GOLDEN_MIXED,
-            GOLDEN_PASSKEY_AND_SOFTWARE,
-            GOLDEN_SINGLE_SOFTWARE,
-            GOLDEN_TWO_SOFTWARE,
+            GOLDEN_PASSKEY_AND_PQ,
+            GOLDEN_SINGLE_PQ,
+            GOLDEN_TWO_PQ,
         )
+
+        private fun loadPolicyVectorPubkey(entryId: String): String {
+            val candidates = listOf(
+                File("../core/tests/vectors/recipient_policy_v1.json"),
+                File("../../core/tests/vectors/recipient_policy_v1.json"),
+            )
+            val file = candidates.first { it.isFile }
+            val root = Json.parseToJsonElement(file.readText()).jsonObject
+            val entries = root["registry"]!!.jsonObject["entries"]!!.jsonArray
+            for (el in entries) {
+                val obj = el.jsonObject
+                if (obj["id"]?.jsonPrimitive?.content == entryId) {
+                    return obj["recoveryArmoredPubkey"]!!.jsonPrimitive.content
+                }
+            }
+            error("entry $entryId not found in recipient_policy_v1.json")
+        }
+
+        val PQ_1_PUBKEY: String by lazy { loadPolicyVectorPubkey("e-software") }
+        val PQ_2_PUBKEY: String by lazy { loadPolicyVectorPubkey("e-recovery") }
     }
 
     private fun stored(
         kind: RecipientKind,
+        id: String = "id-${kind.name}",
         pivPubkey: ByteArray? = null,
-        keystoreHandle: String? = null,
+        recoveryArmoredPubkey: String? = null,
         fido2CredentialId: ByteArray? = null,
         passkeyCredentialId: ByteArray? = null,
     ) = StoredRecipient(
-        id = "id-${kind.name}",
+        id = id,
         kind = kind,
         displayName = kind.name,
         createdAt = 0L,
         lastUsedAt = 0L,
         pivPubkey = pivPubkey,
-        keystoreHandle = keystoreHandle,
-        keystorePubkey = if (keystoreHandle != null) ByteArray(33).also { it[0] = 0x02 } else null,
+        recoveryArmoredPubkey = recoveryArmoredPubkey,
         fido2CredentialId = fido2CredentialId,
         fido2RpId = if (fido2CredentialId != null) "ragewarden" else null,
         passkeyCredentialId = passkeyCredentialId,
@@ -83,8 +88,16 @@ class RecipientDescriptorsTest {
     )
 
     private val yubi = stored(RecipientKind.YubiKey, pivPubkey = ByteArray(32) { 0x07.toByte() })
-    private val keystore =
-        stored(RecipientKind.StrongBox, keystoreHandle = "ragewarden-keystore-fixture")
+    private val devicePq = stored(
+        RecipientKind.DevicePq,
+        id = "id-device-pq",
+        recoveryArmoredPubkey = PQ_1_PUBKEY,
+    )
+    private val recoveryPq = stored(
+        RecipientKind.Recovery,
+        id = "id-recovery",
+        recoveryArmoredPubkey = PQ_2_PUBKEY,
+    )
 
     @Test
     fun piv_descriptor_matches_the_rust_golden_value() {
@@ -92,8 +105,9 @@ class RecipientDescriptorsTest {
     }
 
     @Test
-    fun keystore_descriptor_matches_the_rust_golden_value() {
-        assertEquals(listOf(KEYSTORE), RecipientDescriptors.forStored(keystore))
+    fun device_pq_and_recovery_descriptors_match_the_rust_golden_values() {
+        assertEquals(listOf(PQ_1), RecipientDescriptors.forStored(devicePq))
+        assertEquals(listOf(PQ_2), RecipientDescriptors.forStored(recoveryPq))
     }
 
     @Test
@@ -103,25 +117,18 @@ class RecipientDescriptorsTest {
     }
 
     @Test
-    fun software_and_recovery_recipients_are_deliberately_unmatchable() {
-        // An age X25519 stanza's only argument is the ephemeral share, so these
-        // genuinely cannot be identified from a header. Returning nothing is the
-        // honest result; inventing an id would be a fabricated attribution.
-        assertTrue(RecipientDescriptors.forStored(stored(RecipientKind.Recovery)).isEmpty())
-        assertTrue(RecipientDescriptors.forStored(stored(RecipientKind.Software)).isEmpty())
+    fun malformed_or_missing_pq_pubkey_yields_no_descriptor() {
+        assertTrue(RecipientDescriptors.forStored(stored(RecipientKind.DevicePq)).isEmpty())
+        assertTrue(
+            RecipientDescriptors.forStored(
+                stored(
+                    RecipientKind.Recovery,
+                    recoveryArmoredPubkey = "age1nukguzqzgkpd087j2ju3v54x9rdhzfq6gwms9cw35lvdwq3chpuq6xz32k",
+                ),
+            ).isEmpty(),
+        )
     }
 
-    /**
-     * The producer emits one descriptor per recipient stanza and nothing else, so
-     * every entry must land in exactly one bucket. If a future producer change
-     * reintroduces a phantom entry (grease, an unknown plugin tag) or drops a
-     * real one, this equality breaks even when each individual bucket still looks
-     * plausible.
-     *
-     * Valid only because no two descriptors in these vectors resolve to the same
-     * stored recipient -- `matched` is keyed by recipient id, so a recipient that
-     * satisfied two descriptors would legitimately contribute one entry.
-     */
     private fun assertAccountsForEveryDescriptor(
         descriptors: List<String>,
         result: RecipientDescriptors.Resolution,
@@ -134,75 +141,50 @@ class RecipientDescriptorsTest {
     }
 
     @Test
-    fun resolve_separates_matched_anonymous_and_unknown() {
-        // Only the YubiKey is enrolled on this device, so the keystore stanza in
-        // the same blob is a real recipient we cannot name: unknown hardware, not
-        // an anonymous software key and not a match.
+    fun resolve_separates_matched_and_unknown_devices() {
         val result = RecipientDescriptors.resolve(
             descriptors = GOLDEN_MIXED,
-            stored = listOf(yubi),
+            stored = listOf(yubi, devicePq),
         )
-        assertEquals(listOf(yubi), result.matched)
-        assertEquals(2, result.anonymousSoftwareCount)
-        assertEquals(listOf(KEYSTORE), result.unknownHardware)
+        assertEquals(listOf(devicePq, yubi), result.matched)
+        assertEquals(0, result.anonymousSoftwareCount)
+        assertEquals(listOf(PQ_2), result.unknownHardware)
         assertAccountsForEveryDescriptor(GOLDEN_MIXED, result)
     }
 
     @Test
-    fun resolve_names_every_hardware_recipient_that_is_enrolled() {
+    fun resolve_names_every_enrolled_pq_and_hardware_recipient() {
         val result = RecipientDescriptors.resolve(
             descriptors = GOLDEN_MIXED,
-            stored = listOf(yubi, keystore),
+            stored = listOf(yubi, devicePq, recoveryPq),
         )
-        assertEquals(listOf(yubi, keystore), result.matched)
-        assertEquals(2, result.anonymousSoftwareCount)
+        assertEquals(listOf(devicePq, recoveryPq, yubi), result.matched)
+        assertEquals(0, result.anonymousSoftwareCount)
         assertEquals(emptyList<String>(), result.unknownHardware)
         assertAccountsForEveryDescriptor(GOLDEN_MIXED, result)
     }
 
-    /**
-     * Two software or paper keys must count as two. Descriptors are a list, not a
-     * set: the producer used to dedup them, which made "wrapped to my software
-     * key and my paper key" render as one recipient -- and, with `recipients.size`
-     * back down to 1, kept `ItemDetailScreen`'s multi-identity picker shut.
-     */
     @Test
-    fun resolve_counts_each_anonymous_recipient_separately() {
-        val result = RecipientDescriptors.resolve(GOLDEN_TWO_SOFTWARE, stored = emptyList())
+    fun resolve_counts_each_unmatched_pq_recipient_separately() {
+        val result = RecipientDescriptors.resolve(GOLDEN_TWO_PQ, stored = emptyList())
         assertEquals(emptyList<StoredRecipient>(), result.matched)
-        assertEquals(2, result.anonymousSoftwareCount)
-        assertEquals(emptyList<String>(), result.unknownHardware)
-        assertAccountsForEveryDescriptor(GOLDEN_TWO_SOFTWARE, result)
+        assertEquals(0, result.anonymousSoftwareCount)
+        assertEquals(listOf(PQ_1, PQ_2), result.unknownHardware)
+        assertAccountsForEveryDescriptor(GOLDEN_TWO_PQ, result)
     }
 
     @Test
-    fun resolve_matches_a_passkey_recipient_alongside_an_anonymous_one() {
+    fun resolve_matches_a_passkey_recipient_alongside_device_pq() {
         val passkey =
-            stored(RecipientKind.Fido2, passkeyCredentialId = "test-credential".toByteArray())
+            stored(RecipientKind.PasskeyPrf, passkeyCredentialId = "test-credential".toByteArray())
         val result = RecipientDescriptors.resolve(
-            descriptors = GOLDEN_PASSKEY_AND_SOFTWARE,
-            stored = listOf(passkey),
+            descriptors = GOLDEN_PASSKEY_AND_PQ,
+            stored = listOf(passkey, devicePq),
         )
-        assertEquals(listOf(passkey), result.matched)
-        assertEquals(1, result.anonymousSoftwareCount)
+        assertEquals(listOf(devicePq, passkey), result.matched)
+        assertEquals(0, result.anonymousSoftwareCount)
         assertEquals(emptyList<String>(), result.unknownHardware)
-        assertAccountsForEveryDescriptor(GOLDEN_PASSKEY_AND_SOFTWARE, result)
-    }
-
-    /**
-     * A one-recipient item must read as one recipient. This is the "RAGE · 2"
-     * bug stated in the consumer's own terms: age writes a random
-     * `"<junk>-grease"` stanza into every header, the producer's catch-all turned
-     * it into a descriptor, and `unknownHardware` would then have shown the user a
-     * hardware key that does not exist.
-     */
-    @Test
-    fun a_single_software_recipient_resolves_to_exactly_one() {
-        val result = RecipientDescriptors.resolve(GOLDEN_SINGLE_SOFTWARE, stored = listOf(yubi))
-        assertEquals(emptyList<StoredRecipient>(), result.matched)
-        assertEquals(1, result.anonymousSoftwareCount)
-        assertEquals(emptyList<String>(), result.unknownHardware)
-        assertAccountsForEveryDescriptor(GOLDEN_SINGLE_SOFTWARE, result)
+        assertAccountsForEveryDescriptor(GOLDEN_PASSKEY_AND_PQ, result)
     }
 
     @Test

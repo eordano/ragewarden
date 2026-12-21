@@ -4,14 +4,6 @@ import { fileURLToPath } from 'node:url';
 import type { BrowserContext, Frame, Page } from '@playwright/test';
 import { test, expect, fillOnboarding, finishWizardWithPaper, waitForBootstrap, randomSuffix } from './fixtures';
 
-/*
- * The content-script leg, driven the way a user drives it: a trusted click on the
- * chip (it lives in a closed shadow root, so it is hit by coordinates), the
- * Ragewarden tap window that opens outside the page, and the fill that lands in
- * the form. Runs against the mock-tap build: the CDP virtual authenticator does
- * not follow into the tap window.
- */
-
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const LOGIN_HTML = readFileSync(join(__dirname, 'fixtures', 'login-form.html'), 'utf8');
 const SITE = 'https://login.example.test';
@@ -27,7 +19,7 @@ async function signIn(context: BrowserContext, popupUrl: string, server: string)
     server, email: `cs-${randomSuffix()}@ragewarden.test`, password: `cs-${randomSuffix()}-pw`,
     mode: 'register', dismissProtectionWizard: false,
   });
-  await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Set up Ragewarden protection');
+  await expect(popup.locator('.ragewarden-onb-card h1')).toHaveText('Enroll passkey');
   await popup.click('.ragewarden-onb-primary');
   await finishWizardWithPaper(popup);
   await waitForBootstrap(popup);
@@ -44,7 +36,6 @@ async function serve(context: BrowserContext, host: string, body: string) {
   await context.route(`${host}/**`, route => route.fulfill({ status: 200, contentType: 'text/html', body }));
 }
 
-/** True when the point is covered by the extension's shadow host, i.e. the chip. */
 function chipAt(frame: Frame, x: number, y: number) {
   return frame.evaluate(([px, py]) => {
     const hit = document.elementFromPoint(px, py);
@@ -52,7 +43,6 @@ function chipAt(frame: Frame, x: number, y: number) {
   }, [x, y]);
 }
 
-/** Focus the password field until the chip shows, then click it by coordinates. */
 async function clickChip(page: Page, frame: Frame) {
   const field = frame.locator('#login-password');
   await field.focus();
@@ -71,6 +61,10 @@ async function authorize(tap: Page) {
   await tap.waitForLoadState('domcontentloaded');
   await expect(tap.locator('#authorize')).toBeEnabled({ timeout: 20_000 });
   await expect(tap.locator('#authorize'), 'Authorize has focus, so Enter authorizes').toBeFocused();
+  await expect(tap.locator('#headline')).toHaveText('Fill');
+  await expect(tap.locator('#authorize')).toContainText('Touch passkey');
+  await expect(tap.locator('#protection')).toContainText('Passkey');
+  await expect(tap.locator('#mock-banner')).toHaveText('MOCK TAP — NO HARDWARE');
   const named = {
     destination: (await tap.locator('#destination').textContent())!.trim(),
     item: (await tap.locator('#item').textContent())!.trim(),

@@ -4,13 +4,13 @@
   "version": "0.0.1",
   "description": "Build pipeline for the Ragewarden browser extension (Chromium, Firefox, Safari).",
   "type": "module",
-  "packageManager": "pnpm@12.9.0",
+  "packageManager": "pnpm@12.21.0",
   "scripts": {
     "build": "node build.mjs chromium",
     "build:chromium": "node build.mjs chromium",
     "build:firefox": "node build.mjs firefox",
     "build:safari": "node build.mjs safari",
-    "build:wasm": "wasm-pack build --target web --out-dir pkg .",
+    "build:wasm": "CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 wasm-pack build --target web --out-dir pkg .",
     "build:all": "pnpm run build:wasm && pnpm run build:chromium && pnpm run build:firefox",
     "dev:chromium": "node build.mjs chromium --watch",
     "dev:firefox": "node build.mjs firefox --watch",
@@ -23,6 +23,6 @@
   },
   "devDependencies": {
     "playwright-core": "1.64.1",
-    "web-ext": "^10.7.0"
+    "web-ext": "^10.9.0"
   }
 }

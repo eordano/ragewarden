@@ -45,6 +45,8 @@ class KdfPinStoreTest {
             vaultCache = VaultCache(context),
             deviceIdentity = DeviceIdentity(context),
             kdfPins = pins,
+            offlineQueue = OfflineQueue(context),
+            trustedKeys = TrustedKeys(context),
         )
         repo.logout()
         assertEquals(pin, KdfPinStore(context).get("https://vault.example", "me@example.com"))

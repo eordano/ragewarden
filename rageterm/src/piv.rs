@@ -793,7 +793,7 @@ impl PivIdentity {
     pub fn names(&self, stanza: &Stanza) -> Result<bool, IdentityError> {
         let own = piv_recipient_tag(self.public_key.bytes());
         Ok(match (&self.public_key, piv_stanza_kind(stanza)) {
-            (PivPublicKey::X25519(_), Some(PivStanzaKind::X25519V1 | PivStanzaKind::X25519V2)) => {
+            (PivPublicKey::X25519(_), Some(PivStanzaKind::X25519V2)) => {
                 piv_x25519_recipient_tag(stanza).ok() == Some(own)
             }
             (PivPublicKey::P256(_), Some(PivStanzaKind::P256)) => {
@@ -822,7 +822,7 @@ impl Identity for PivIdentity {
                         .map(|(share, _)| share)
                         .map_err(hardware)?
                 };
-                decrypt_piv_x25519_with_ecdh_share(stanza, &share, Some(own)).map_err(crypto)?
+                decrypt_piv_x25519_with_ecdh_share(stanza, &share, own).map_err(crypto)?
             }
             PivPublicKey::P256(own) => {
                 let eph = stanza_format::piv_ec_p256_ephemeral_pub(stanza).map_err(crypto)?;
@@ -1077,7 +1077,7 @@ mod tests {
         let enrolled = mock_enroll(0x95).expect("mock enroll");
         assert!(enrolled.mock);
 
-        let mut file_key = [0u8; 16];
+        let mut file_key = [0u8; 32];
         for (i, b) in file_key.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(7);
         }
@@ -1087,7 +1087,6 @@ mod tests {
         let stanza = ragewarden_core::stanza_format::encrypt_piv_x25519_stanza(
             &file_key,
             &x25519_pub,
-            ragewarden_core::stanza_format::EcdhStanzaVersion::V2,
         );
 
         let id = PivIdentity {
@@ -1109,7 +1108,7 @@ mod tests {
         crate::tests_lock::set_var("RAGEWARDEN_CONFIG_DIR", tmp.path());
         crate::tests_lock::set_var(hw::MOCK_ENV, "1");
         let enrolled = mock_enroll_p256(0x9a).expect("mock p256 enroll");
-        let file_key = [0x5Au8; 16];
+        let file_key = [0x5Au8; 32];
         let recipients = [ragewarden_core::Recipient::YubiKeyPivP256 {
             public_key: enrolled.public_key.bytes().to_vec(),
             serial: enrolled.serial,
@@ -1171,7 +1170,7 @@ mod tests {
         let enrolled = mock_enroll(0x95).expect("mock enroll");
         crate::tests_lock::remove_var(hw::MOCK_ENV);
 
-        let mut file_key = [0u8; 16];
+        let mut file_key = [0u8; 32];
         file_key[0] = 9;
         let PivPublicKey::X25519(x25519_pub) = enrolled.public_key.clone() else {
             panic!("mock enrolment is X25519")
@@ -1179,7 +1178,6 @@ mod tests {
         let stanza = ragewarden_core::stanza_format::encrypt_piv_x25519_stanza(
             &file_key,
             &x25519_pub,
-            ragewarden_core::stanza_format::EcdhStanzaVersion::V2,
         );
         let id = PivIdentity {
             public_key: enrolled.public_key.clone(),

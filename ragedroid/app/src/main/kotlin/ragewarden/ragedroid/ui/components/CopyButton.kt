@@ -60,7 +60,7 @@ fun CopyButton(
     }
 
     val bg = if (copied) c.success else c.tile
-    val fg = if (copied) Color(0xFFFAF6EE) else c.fgPrimary
+    val fg = if (copied) c.onFilled else c.fgPrimary
     val padding = if (compact) {
         PaddingValues(horizontal = 8.dp, vertical = 4.dp)
     } else {

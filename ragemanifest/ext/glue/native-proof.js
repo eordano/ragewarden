@@ -1,25 +1,3 @@
-/**
- * native-unwrap-proof-v1: the native host proves a device touch by signing a
- * fresh per-unwrap challenge with a key the device holds.
- *
- * Request:  { method: 'unwrap_stanza', stanza, context, challenge }
- *           challenge = base64 of 32 random bytes, new for every unwrap.
- * Response: tap.proof, one of
- *   { alg: 'ES256', public_key, signature }
- *       a P-256 PIV slot: signature = base64 of the 64-byte r||s ECDSA-SHA256
- *       signature over proofMessage();
- *   { kind: 'fido2-assertion', alg: 'ES256', public_key, authenticatorData, signature }
- *       a FIDO2 credential: its assertion with clientDataHash =
- *       SHA-256(proofMessage()), so signature (r||s) covers authenticatorData ||
- *       clientDataHash, and authenticatorData must carry the UP flag.
- *   public_key = base64 SPKI DER of the device's P-256 key.
- *
- * The browser trusts a proof only from the key the registry publishes as the
- * attestationPublicKey of the recipient the stanza is addressed to
- * (attestationKeysForStanza); when that recipient publishes one, a reply
- * without a valid proof is refused. A recipient that publishes none (an X25519
- * PIV slot, a FIDO2 credential not yet attested) yields an unattested receipt.
- */
 
 import { b64ToBytes, bytesToB64, bytesToHex, hexToBytes, sha256Hex } from './b64.js';
 
@@ -33,7 +11,6 @@ export function newChallenge() {
     return bytesToB64(globalThis.crypto.getRandomValues(new Uint8Array(32)));
 }
 
-/** The exact bytes the device signs: the challenge, the stanza and what the key is for. */
 export async function proofMessage({ challenge, stanza, action = '', destination = '' }) {
     const body = enc.encode(`${stanza.tag}\n${(stanza.args || []).join(' ')}\n${stanza.body || ''}`);
     return enc.encode([
@@ -41,11 +18,6 @@ export async function proofMessage({ challenge, stanza, action = '', destination
     ].join('\n'));
 }
 
-/**
- * The attestation keys of the registry entries `stanza` is addressed to: a PIV
- * stanza names its slot by SHA-256(public key)[0..4] (the 6-character argument),
- * a fido2-hmac stanza its credential by args[0] (base64url).
- */
 export async function attestationKeysForStanza(stanza, entries = []) {
     const keyed = (entries || []).filter(e => e && typeof e.attestationPublicKey === 'string');
     const args = (stanza && stanza.args) || [];
@@ -76,10 +48,6 @@ export class NativeProofError extends Error {
     }
 }
 
-/**
- * Resolve { attested } or throw. attested:false only when no trusted key was
- * supplied and the host sent no proof -- an unsigned claim, recorded as such.
- */
 export async function verifyUnwrapProof({ proof, challenge, stanza, context = {}, trustedKeys = [] }) {
     const trusted = new Set(trustedKeys.filter(Boolean));
     if (!proof) {

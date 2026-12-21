@@ -170,7 +170,7 @@ fn enroll_yubikey_mock_then_full_round_trip() {
             .build()
             .unwrap();
         rt.block_on(async {
-            commands::cmd_enroll_yubikey(0x95, Some("mock yk"), None, true, false, false, false)
+            commands::cmd_enroll_yubikey(0x95, Some("mock yk"), None, true, false, false)
                 .await
                 .expect("enroll yubikey (mock)");
 
@@ -194,15 +194,12 @@ fn enroll_yubikey_mock_then_full_round_trip() {
 }
 
 fn set_via_api(name: &str, plaintext: &[u8]) {
-    use age::secrecy::ExposeSecret;
     use chrono::Utc;
     use ragewarden_core::{Recipient, encrypt};
 
     let id_path = crate::config::identity_path().unwrap();
     let id = crate::idfile::read(&id_path).unwrap();
-    let pub_armored = id.to_public().to_string();
-    let _secret = id.to_string();
-    let _ = _secret.expose_secret();
+    let pub_armored = id.armored_pubkey().into_inner();
 
     let recipient = Recipient::SoftwarePassphrase {
         armored_pubkey: ragewarden_core::ArmoredAgeRecipient::from_trusted(pub_armored),
@@ -308,16 +305,17 @@ fn every_write_evaluates_fido2_with_a_fresh_salt() {
 }
 
 #[test]
-fn a_three_argument_prf_stanza_is_a_legacy_wrap_and_the_current_format_is_not() {
+fn a_three_argument_prf_stanza_is_rejected_and_four_argument_current_format_parses() {
     use ragewarden_core::stanza_format as sf;
-    let file_key = [3u8; 16];
+    let file_key = [3u8; 32];
     let salt = [4u8; 32];
     let prf = [5u8; 32];
     let current = sf::encrypt_fido2_hmac_with_prf(&file_key, b"cred", &salt, "ragewarden", &prf);
-    assert!(!sf::is_legacy_prf_wrap(&current));
-    let mut legacy = current.clone();
-    legacy.args.truncate(3);
-    assert!(sf::is_legacy_prf_wrap(&legacy));
+    assert!(sf::fido2_hmac_wrap_salt(&current).is_ok());
+    let mut truncated = current.clone();
+    truncated.args.truncate(3);
+    assert!(sf::fido2_hmac_wrap_salt(&truncated).is_err());
+    assert!(sf::decrypt_fido2_hmac_with_prf(&truncated, &prf).is_err());
 }
 
 #[test]
@@ -481,9 +479,7 @@ fn a_new_card_keeps_its_protected_number_and_cvv_out_of_the_type2_block() {
 fn set_payload_via_api(name: &str, payload: &[u8]) {
     let id = crate::idfile::read(&crate::config::identity_path().unwrap()).unwrap();
     let recipient = ragewarden_core::Recipient::SoftwarePassphrase {
-        armored_pubkey: ragewarden_core::ArmoredAgeRecipient::from_trusted(
-            id.to_public().to_string(),
-        ),
+        armored_pubkey: id.armored_pubkey(),
     };
     let blob = ragewarden_core::encrypt(payload, &[recipient]).unwrap();
     let store_path = crate::config::store_path().unwrap();
@@ -535,12 +531,10 @@ fn reencrypt_and_restrict_carry_every_protected_field() {
             true,
             false,
             false,
-            false,
         ))
         .expect("enroll yubikey (mock)");
         rt.block_on(commands::cmd_reencrypt(
             Some("visa"),
-            false,
             false,
             None,
             None,
@@ -717,7 +711,6 @@ fn migrate_piv_moves_every_item_to_a_p256_slot_and_retires_the_x25519_one() {
             None,
             true,
             false,
-            false,
             true,
         ))
         .expect("enroll x25519 (mock)");
@@ -747,6 +740,7 @@ fn migrate_piv_moves_every_item_to_a_p256_slot_and_retires_the_x25519_one() {
             Some("new slot"),
             None,
             false,
+            false,
             true,
             false,
         ))
@@ -764,8 +758,12 @@ fn migrate_piv_moves_every_item_to_a_p256_slot_and_retires_the_x25519_one() {
         );
         let blob = commands::load_item_blob("on-the-old-slot").unwrap();
         let stanzas = ragewarden_core::parse_header_stanzas(&blob).unwrap();
-        let is_x25519 = |s: &ragewarden_core::Stanza| s.tag == "piv-p256" && s.args[0].len() == 43;
-        let is_p256 = |s: &ragewarden_core::Stanza| s.tag == "piv-p256" && s.args[0].len() == 6;
+        let is_x25519 = |s: &ragewarden_core::Stanza| {
+            s.tag == ragewarden_core::stanza_format::TAG_PIV_X25519_V2
+        };
+        let is_p256 = |s: &ragewarden_core::Stanza| {
+            s.tag == ragewarden_core::stanza_format::TAG_PIV_P256
+        };
         assert!(
             !stanzas.iter().any(is_x25519),
             "the item still names the X25519 slot"
@@ -791,7 +789,6 @@ fn enroll_yubikey_takes_an_x25519_slot_only_with_x25519() {
                 None,
                 Some(&"11".repeat(32)),
                 true,
-                false,
                 false,
                 false,
             ))
@@ -926,5 +923,265 @@ fn the_audit_log_is_owner_only() {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    });
+}
+
+#[test]
+fn pair_show_renders_qr_sas_and_parseable_uri_and_verifies_entry() {
+    use ragewarden_core::pairing::PairingPayload;
+    use ragewarden_core::registry::{WireDocument, WireEntry, kinds};
+
+    let pq_pub = ragewarden_core::HybridPqIdentity::from_seed([0x21; 32])
+        .armored_pubkey()
+        .into_inner();
+    let entry = WireEntry {
+        device_label: "Pixel 10 Pro".into(),
+        kind: kinds::DEVICE_PQ.into(),
+        ..crate::recipients::software_wire_entry(&pq_pub, "This phone")
+    };
+
+    let output = commands::format_pair_show(&entry).expect("format_pair_show");
+    let expected_payload = PairingPayload::from_entry(&entry);
+    let expected_uri = expected_payload.to_uri();
+    let expected_sas = expected_payload.short_sas();
+
+    assert!(output.contains(&expected_uri), "missing URI:\n{output}");
+    assert!(output.contains(&expected_sas), "missing SAS:\n{output}");
+    assert!(
+        output.contains('█') || output.contains('▀') || output.contains('▄'),
+        "expected Unicode half-block QR in output:\n{output}"
+    );
+
+    let parsed = PairingPayload::parse_uri(&expected_uri).expect("parse URI");
+    assert_eq!(parsed, expected_payload);
+
+    let doc = WireDocument {
+        entries: vec![entry.clone()],
+        ..WireDocument::default()
+    };
+    let verified = commands::verify_pairing_entry(&parsed, &doc).expect("verify");
+    assert_eq!(verified.id, entry.id);
+    assert_eq!(
+        commands::paired_display_name(&parsed, verified),
+        "Pixel 10 Pro"
+    );
+
+    let other_pub = ragewarden_core::HybridPqIdentity::from_seed([0x22; 32])
+        .armored_pubkey()
+        .into_inner();
+    let tampered = WireEntry {
+        recovery_armored_pubkey: Some(other_pub),
+        ..entry.clone()
+    };
+    let tampered_doc = WireDocument {
+        entries: vec![tampered],
+        ..WireDocument::default()
+    };
+    let err = commands::verify_pairing_entry(&parsed, &tampered_doc).unwrap_err();
+    assert!(
+        err.to_string().contains("fingerprint mismatch"),
+        "expected fingerprint mismatch error, got: {err}"
+    );
+
+    let mut revoked_doc = doc.clone();
+    assert!(revoked_doc.revoke(&entry.id, 12345));
+    let err = commands::verify_pairing_entry(&parsed, &revoked_doc).unwrap_err();
+    assert!(
+        err.to_string().contains("revoked"),
+        "expected revoked error, got: {err}"
+    );
+
+    let empty_doc = WireDocument::default();
+    let err = commands::verify_pairing_entry(&parsed, &empty_doc).unwrap_err();
+    assert!(matches!(err, commands::CmdError::NotFound(_)), "{err:?}");
+}
+
+#[test]
+fn select_own_pairing_entry_prefers_non_recovery_and_registry_entry() {
+    use ragewarden_core::registry::{WireEntry, kinds};
+
+    let rec_pub = ragewarden_core::HybridPqIdentity::from_seed([0x31; 32])
+        .armored_pubkey()
+        .into_inner();
+    let dev_pub = ragewarden_core::HybridPqIdentity::from_seed([0x32; 32])
+        .armored_pubkey()
+        .into_inner();
+
+    let rec_entry = crate::recipients::recovery_wire_entry(&rec_pub, "Paper");
+    let local_dev = crate::recipients::software_wire_entry(&dev_pub, "Terminal");
+    let reg_dev = WireEntry {
+        device_label: "workstation-01".into(),
+        ..local_dev.clone()
+    };
+
+    let chosen = commands::select_own_pairing_entry(
+        &[rec_entry.clone(), local_dev.clone()],
+        std::slice::from_ref(&reg_dev),
+        None,
+    )
+    .expect("select own");
+    assert_eq!(chosen.id, local_dev.id);
+    assert_eq!(chosen.kind, kinds::SOFTWARE);
+    assert_eq!(chosen.device_label, "workstation-01");
+
+    let explicit = commands::select_own_pairing_entry(
+        &[rec_entry.clone(), local_dev],
+        std::slice::from_ref(&reg_dev),
+        Some(&rec_entry.id),
+    )
+    .expect("select explicit");
+    assert_eq!(explicit.id, rec_entry.id);
+}
+
+#[test]
+fn recovery_export_pub_outputs_only_public_key_and_valid_qr_frames() {
+    use ragewarden_core::pairing::{DEFAULT_PUBKEY_FRAMES, PubkeyFrameAssembler};
+
+    let generated = ragewarden_core::recovery::generate().expect("generate");
+    let phrase = generated.mnemonic.to_string();
+    let first_word = phrase.split_whitespace().next().unwrap().to_string();
+
+    let plain = commands::format_recovery_export_pub(
+        &phrase,
+        ragewarden_core::recovery::DEFAULT_RECOVERY_PURPOSE,
+        0,
+        "Paper Backup",
+        false,
+    )
+    .expect("export-pub");
+    assert!(plain.contains("m/recovery/0"), "{plain}");
+    assert!(plain.contains("Paper Backup"), "{plain}");
+    assert!(
+        plain.contains(generated.armored_pubkey.as_str()),
+        "slot 0 should match root recovery pubkey"
+    );
+    assert!(plain.contains(" · "), "missing short_sas: {plain}");
+    assert!(!plain.contains("AGE-SECRET-KEY"));
+    assert!(!plain.contains(&phrase));
+    assert!(!plain.contains("rw-pub:"));
+
+    let with_qr = commands::format_recovery_export_pub(&phrase, "workstation", 2, "ThinkPad", true)
+        .expect("export-pub --qr");
+    assert!(with_qr.contains("m/workstation/2"), "{with_qr}");
+    assert!(with_qr.contains("age1mlkem1024x255191"), "{with_qr}");
+    assert!(
+        !with_qr.contains(generated.armored_pubkey.as_str()),
+        "child key must differ from slot 0"
+    );
+    assert!(!with_qr.contains("AGE-SECRET-KEY"));
+    assert!(!with_qr.contains(&phrase));
+    assert!(
+        !with_qr.contains(&format!(" {first_word} ")),
+        "phrase word leaked"
+    );
+    assert!(
+        with_qr.contains('█') || with_qr.contains('▀') || with_qr.contains('▄'),
+        "missing QR blocks"
+    );
+
+    let frames: Vec<&str> = with_qr
+        .lines()
+        .filter(|l| l.starts_with("rw-pub:"))
+        .collect();
+    assert_eq!(frames.len(), DEFAULT_PUBKEY_FRAMES);
+    let mut asm = PubkeyFrameAssembler::new();
+    for f in frames {
+        asm.push_frame(f).expect("push frame");
+    }
+    let assembled = asm.finish().expect("reassemble");
+    let expected = ragewarden_core::recovery::derive_child_from_phrase(&phrase, "workstation", 2)
+        .expect("derive");
+    assert_eq!(assembled.as_str(), expected.armored_pubkey().as_str());
+
+    assert!(
+        commands::format_recovery_export_pub(&phrase, "INVALID!", 0, "", false).is_err()
+    );
+}
+
+#[test]
+fn recovery_derive_prints_pubkey_and_writes_0600_secret_only_with_out() {
+    let generated = ragewarden_core::recovery::generate().expect("generate");
+    let phrase = generated.mnemonic.to_string();
+
+    let stdout_only = commands::execute_recovery_derive(&phrase, "laptop", 3, None).expect("derive");
+    assert!(stdout_only.contains("m/laptop/3"), "{stdout_only}");
+    assert!(stdout_only.contains("age1mlkem1024x255191"), "{stdout_only}");
+    assert!(!stdout_only.contains("AGE-SECRET-KEY"));
+    assert!(!stdout_only.contains(&phrase));
+
+    let dir = tempfile::tempdir().unwrap();
+    let out_path = dir.path().join("laptop-3.age");
+    let with_out =
+        commands::execute_recovery_derive(&phrase, "laptop", 3, Some(&out_path)).expect("derive --out");
+    assert!(with_out.contains("m/laptop/3"));
+    assert!(!with_out.contains("AGE-SECRET-KEY"));
+    assert!(out_path.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&out_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "secret file must be 0600");
+    }
+
+    let id = crate::idfile::read(&out_path).expect("read written secret");
+    let expected =
+        ragewarden_core::recovery::derive_child_from_phrase(&phrase, "laptop", 3).expect("derive");
+    assert_eq!(
+        id.armored_pubkey().as_str(),
+        expected.armored_pubkey().as_str()
+    );
+
+    let ct = ragewarden_core::encrypt(
+        b"child-derived-secret",
+        &[ragewarden_core::Recipient::SoftwarePassphrase {
+            armored_pubkey: expected.armored_pubkey(),
+        }],
+    )
+    .expect("encrypt");
+    let pt = ragewarden_core::decrypt(&ct, &[Box::new(id)]).expect("decrypt");
+    assert_eq!(pt.as_slice(), b"child-derived-secret");
+
+    assert!(commands::execute_recovery_derive(&phrase, "laptop", 3, Some(&out_path)).is_err());
+}
+
+#[test]
+fn cold_recovery_file_decrypts_even_with_empty_identities_json() {
+    with_isolated_config(|_cfg| {
+        let generated = ragewarden_core::recovery::generate().expect("generate recovery");
+        let rec_pub = generated.armored_pubkey.clone();
+
+        // Simulate a fresh cold-recovery machine where only `recovery.age` exists
+        // and `identities.json` has never been created (the recovery key was enrolled
+        // on Browser/Phone, not on this machine).
+        let rec_path = crate::config::recovery_path().expect("recovery path");
+        crate::config::ensure_config_dir().expect("ensure config dir");
+        let secret = generated.armored_secret;
+        crate::config::write_private(&rec_path, secret.expose_secret().as_bytes())
+            .expect("write recovery.age");
+
+        let ct = ragewarden_core::encrypt(
+            b"acme-cloud-cold-recovery-secret",
+            &[ragewarden_core::Recipient::SoftwarePassphrase {
+                armored_pubkey: rec_pub,
+            }],
+        )
+        .expect("encrypt to recovery pubkey");
+
+        // HardwareOnly MUST NOT include recovery.age.
+        let hw_ids =
+            commands::build_identity_list_for(crate::consent::IdentityPolicy::HardwareOnly)
+                .expect("hw list");
+        assert!(
+            hw_ids.is_empty(),
+            "HardwareOnly must not include paper recovery identity"
+        );
+
+        // SoftwareAllowed MUST include recovery.age even when identities.json is empty.
+        let sw_ids =
+            commands::build_identity_list_for(crate::consent::IdentityPolicy::SoftwareAllowed)
+                .expect("sw list");
+        let pt = ragewarden_core::decrypt(&ct, &sw_ids).expect("cold recovery decrypts");
+        assert_eq!(pt.as_slice(), b"acme-cloud-cold-recovery-secret");
     });
 }

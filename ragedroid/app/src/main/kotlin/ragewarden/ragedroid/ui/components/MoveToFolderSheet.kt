@@ -88,7 +88,7 @@ fun MoveToFolderSheet(
                         Icon(
                             imageVector = Icons.Outlined.Folder,
                             contentDescription = null,
-                            tint = if (folder.color != null) Color(0xFFFAF6EE) else c.fgSecondary,
+                            tint = if (folder.color != null) c.onFilled else c.fgSecondary,
                             modifier = Modifier.size(16.dp),
                         )
                     }

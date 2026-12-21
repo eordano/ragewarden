@@ -17,13 +17,17 @@ class WireRecipientTest {
     )
 
     @Test
-    fun x25519_round_trip_preserves_bytes_and_uses_unsigned_array_encoding() {
-        val original: WireRecipient = WireRecipient.X25519(public_key = samplePubkey)
+    fun yubikey_piv_round_trip_preserves_bytes_and_uses_unsigned_array_encoding() {
+        val original: WireRecipient = WireRecipient.YubiKeyPiv(
+            public_key = samplePubkey,
+            serial = 42L,
+            slot = 0x95,
+        )
         val encoded = WireJson.encodeToString(WireRecipient.serializer(), original)
 
         assertTrue(
-            "expected discriminator \"type\":\"x25519\" in $encoded",
-            encoded.contains("\"type\":\"x25519\""),
+            "expected discriminator \"type\":\"yubi_key_piv\" in $encoded",
+            encoded.contains("\"type\":\"yubi_key_piv\""),
         )
 
         assertTrue(
@@ -39,12 +43,16 @@ class WireRecipientTest {
     fun snake_case_discriminator_matches_rust_for_every_variant() {
 
         val cases: List<Pair<WireRecipient, String>> = listOf(
-            WireRecipient.X25519(samplePubkey) to "x25519",
             WireRecipient.YubiKeyPiv(
                 public_key = samplePubkey,
                 serial = 1234L,
                 slot = 0x95,
             ) to "yubi_key_piv",
+            WireRecipient.YubiKeyPivP256(
+                public_key = samplePubkey,
+                serial = 1234L,
+                slot = 0x95,
+            ) to "yubi_key_piv_p256",
             WireRecipient.Fido2HmacSecret(
                 credential_id = byteArrayOf(1, 2, 3),
                 salt = ByteArray(32) { 0 },
@@ -56,12 +64,8 @@ class WireRecipientTest {
                 rp_id = "ragewarden",
                 label = "primary",
             ) to "passkey_prf",
-            WireRecipient.AndroidKeystore(
-                public_key = samplePubkey,
-                key_handle = "ragedroid-keystore-handle",
-            ) to "android_keystore",
             WireRecipient.SoftwarePassphrase(
-                armored_pubkey = "age1examplepubkey",
+                armored_pubkey = "age1mlkem1024x255191example",
             ) to "software_passphrase",
         )
 
@@ -77,7 +81,7 @@ class WireRecipientTest {
     @Test
     fun unsigned_byte_array_serializer_rejects_negative_values() {
 
-        val json = """{"type":"x25519","public_key":[0,-1,255]}"""
+        val json = """{"type":"yubi_key_piv","public_key":[0,-1,255],"serial":1,"slot":149}"""
         try {
             WireJson.decodeFromString(WireRecipient.serializer(), json)
             fail("expected deserialisation to reject -1 as out-of-range byte")
@@ -98,7 +102,7 @@ class WireRecipientTest {
 
     @Test
     fun unsigned_byte_array_serializer_rejects_above_255() {
-        val json = """{"type":"x25519","public_key":[256]}"""
+        val json = """{"type":"yubi_key_piv","public_key":[256],"serial":1,"slot":149}"""
         try {
             WireJson.decodeFromString(WireRecipient.serializer(), json)
             fail("expected deserialisation to reject 256 as out-of-range byte")
@@ -115,19 +119,17 @@ class WireRecipientTest {
     @Test
     fun list_serialisation_round_trip_with_mixed_variants() {
         val list: List<WireRecipient> = listOf(
-            WireRecipient.X25519(samplePubkey),
             WireRecipient.YubiKeyPiv(samplePubkey, serial = 7L, slot = 0x82),
-            WireRecipient.AndroidKeystore(samplePubkey, key_handle = "h"),
-            WireRecipient.SoftwarePassphrase("age1xyz"),
+            WireRecipient.YubiKeyPivP256(samplePubkey, serial = 8L, slot = 0x95),
+            WireRecipient.SoftwarePassphrase("age1mlkem1024x255191xyz"),
         )
         val json = WireJson.encodeToString(WireRecipientListSerializer, list)
 
         assertTrue(json.startsWith("["))
         assertTrue(json.endsWith("]"))
 
-        assertTrue(json.contains("\"type\":\"x25519\""))
         assertTrue(json.contains("\"type\":\"yubi_key_piv\""))
-        assertTrue(json.contains("\"type\":\"android_keystore\""))
+        assertTrue(json.contains("\"type\":\"yubi_key_piv_p256\""))
         assertTrue(json.contains("\"type\":\"software_passphrase\""))
 
         val decoded = WireJson.decodeFromString(WireRecipientListSerializer, json)
@@ -136,7 +138,6 @@ class WireRecipientTest {
         assertEquals(list[0], decoded[0])
         assertEquals(list[1], decoded[1])
         assertEquals(list[2], decoded[2])
-        assertEquals(list[3], decoded[3])
     }
 
     @Test

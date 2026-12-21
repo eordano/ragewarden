@@ -43,13 +43,10 @@ class RecipientRegistry @Inject constructor(
         val pivPubkey: String? = null,
         val pivSerial: Int? = null,
         val pivSlot: Int? = null,
-        val keystorePubkey: String? = null,
-        val keystoreHandle: String? = null,
         val fido2CredentialId: String? = null,
         val fido2RpId: String? = null,
         val fido2Salt: String? = null,
         val recoveryArmoredPubkey: String? = null,
-        val stanzaVersion: Int? = null,
         val attestationPublicKey: String? = null,
     )
 
@@ -129,8 +126,6 @@ class RecipientRegistry @Inject constructor(
             pivPubkey = pivPubkey?.let { decodeHex(it) },
             pivSerial = pivSerial,
             pivSlot = pivSlot?.toByte(),
-            keystorePubkey = keystorePubkey?.let { decodeHex(it) },
-            keystoreHandle = keystoreHandle,
             fido2CredentialId = fido2CredentialId?.let { decodeHex(it) },
             fido2RpId = fido2RpId,
             fido2Salt = fido2Salt?.let { decodeHex(it) },

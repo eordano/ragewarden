@@ -17,7 +17,7 @@ class RecipientStoreTest {
 
     private fun newStoredRecipient(
         id: String,
-        kind: RecipientKind = RecipientKind.StrongBox,
+        kind: RecipientKind = RecipientKind.DevicePq,
         defaultEncrypt: Boolean = true,
     ): StoredRecipient = StoredRecipient(
         id = id,
@@ -26,14 +26,18 @@ class RecipientStoreTest {
         createdAt = 1_700_000_000_000L,
         lastUsedAt = 1_700_000_000_000L,
         defaultEncrypt = defaultEncrypt,
-        keystorePubkey = ByteArray(32) { i -> ((i + id.hashCode()) and 0xFF).toByte() },
-        keystoreHandle = "handle-$id",
+        recoveryArmoredPubkey = "age1mlkem1024x255191example-$id",
+        keystoreAlias = "alias-$id",
+        sealedSeedIvB64 = "AAAAAAAAAAAAAAAA",
+        sealedSeedCtB64 = "BBBBBBBBBBBBBBBB",
+        keystoreAuthBound = true,
+        keystoreStrongBox = true,
     )
 
     @Test
     fun stored_recipient_equals_is_id_based() {
-        val a = newStoredRecipient(id = "same").copy(displayName = "Alice's StrongBox")
-        val b = newStoredRecipient(id = "same").copy(displayName = "Bob's StrongBox")
+        val a = newStoredRecipient(id = "same").copy(displayName = "Alice's phone")
+        val b = newStoredRecipient(id = "same").copy(displayName = "Bob's phone")
 
         assertEquals(a, b)
         assertEquals(a.hashCode(), b.hashCode())
@@ -51,7 +55,7 @@ class RecipientStoreTest {
 
         val r = StoredRecipient(
             id = "x",
-            kind = RecipientKind.StrongBox,
+            kind = RecipientKind.DevicePq,
             displayName = "x",
             createdAt = 0L,
             lastUsedAt = 0L,
@@ -60,8 +64,8 @@ class RecipientStoreTest {
     }
 
     @Test
-    fun json_round_trip_preserves_strongbox_fields() {
-        val r = newStoredRecipient(id = "sb-1")
+    fun json_round_trip_preserves_device_pq_fields() {
+        val r = newStoredRecipient(id = "pq-1")
         val encoded = json.encodeToString(r)
         val decoded = json.decodeFromString<StoredRecipient>(encoded)
 
@@ -71,9 +75,12 @@ class RecipientStoreTest {
         assertEquals(r.createdAt, decoded.createdAt)
         assertEquals(r.lastUsedAt, decoded.lastUsedAt)
         assertEquals(r.defaultEncrypt, decoded.defaultEncrypt)
-        assertNotNull(decoded.keystorePubkey)
-        assertTrue(r.keystorePubkey!!.contentEquals(decoded.keystorePubkey!!))
-        assertEquals(r.keystoreHandle, decoded.keystoreHandle)
+        assertEquals(r.recoveryArmoredPubkey, decoded.recoveryArmoredPubkey)
+        assertEquals(r.keystoreAlias, decoded.keystoreAlias)
+        assertEquals(r.sealedSeedIvB64, decoded.sealedSeedIvB64)
+        assertEquals(r.sealedSeedCtB64, decoded.sealedSeedCtB64)
+        assertEquals(r.keystoreAuthBound, decoded.keystoreAuthBound)
+        assertEquals(r.keystoreStrongBox, decoded.keystoreStrongBox)
     }
 
     @Test
@@ -163,7 +170,7 @@ class RecipientStoreTest {
         val rawWithExtra = """
             {
               "id": "x",
-              "kind": "StrongBox",
+              "kind": "DevicePq",
               "displayName": "x",
               "createdAt": 0,
               "lastUsedAt": 0,
@@ -174,7 +181,7 @@ class RecipientStoreTest {
         """.trimIndent()
         val decoded = json.decodeFromString<StoredRecipient>(rawWithExtra)
         assertEquals("x", decoded.id)
-        assertEquals(RecipientKind.StrongBox, decoded.kind)
+        assertEquals(RecipientKind.DevicePq, decoded.kind)
         assertTrue(decoded.defaultEncrypt)
     }
 
@@ -195,8 +202,9 @@ class RecipientStoreTest {
         val decoded = json.decodeFromString<StoredRecipient>(raw)
         assertEquals(1, decoded.pivSerial)
         assertEquals((-107).toByte(), decoded.pivSlot)
-        assertNull(decoded.keystorePubkey)
-        assertNull(decoded.keystoreHandle)
+        assertNull(decoded.keystoreAlias)
+        assertNull(decoded.sealedSeedIvB64)
+        assertNull(decoded.sealedSeedCtB64)
         assertNull(decoded.fido2Salt)
     }
 }

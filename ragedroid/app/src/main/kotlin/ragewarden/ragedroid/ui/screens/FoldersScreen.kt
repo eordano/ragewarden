@@ -63,24 +63,13 @@ private val FolderRowTitle = RageType.rowTitle.copy(fontSize = 15.sp, lineHeight
 
 private val FolderRowMeta = RageType.sansBody.copy(fontSize = 11.5.sp, lineHeight = 15.sp)
 
-private val FolderPaletteColors: List<Color> = listOf(
-    Color(0xFFC8552B),
-    Color(0xFF6B8E5A),
-    Color(0xFF3A6B8E),
-    Color(0xFFB57A2A),
-    Color(0xFF8C7B6B),
-    Color(0xFF7C5A8E),
-    Color(0xFFC99A3F),
-    Color(0xFF5A8E8E),
-)
-
 private fun foldersToEntries(folders: ImmutableList<Folder>): ImmutableList<FolderEntry> =
     folders
         .mapIndexed { index, folder ->
             FolderEntry(
                 id = folder.id,
                 name = folder.name,
-                color = FolderPaletteColors[index % FolderPaletteColors.size],
+                color = ragewarden.ragedroid.ui.theme.FolderPalette[index % ragewarden.ragedroid.ui.theme.FolderPalette.size],
                 itemCount = 0,
             )
         }
@@ -163,7 +152,7 @@ fun FoldersScreen(
                             Icon(
                                 imageVector = Icons.Outlined.Folder,
                                 contentDescription = null,
-                                tint = Color(0xFFFAF6EE),
+                                tint = c.onFilled,
                                 modifier = Modifier.size(18.dp),
                             )
                         }

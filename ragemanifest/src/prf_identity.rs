@@ -1,6 +1,6 @@
 use ragewarden_core::stanza_format::{
-    TAG_FIDO2_HMAC, TAG_PIV_P256, TAG_PIV_X25519_V2, TAG_WEBAUTHN_PRF_V1, TAG_X25519,
-    decrypt_webauthn_prf_with_prf, webauthn_prf_credential_id,
+    TAG_FIDO2_HMAC, TAG_MLKEM1024_X25519_SHA512, TAG_PIV_P256, TAG_PIV_X25519_V2,
+    TAG_WEBAUTHN_PRF_V1, decrypt_webauthn_prf_with_prf, webauthn_prf_credential_id,
 };
 use ragewarden_core::{
     AgeBlob, DecryptError, FileKey, Identity, IdentityError, Plaintext, Stanza, decrypt,
@@ -45,28 +45,59 @@ impl Identity for SpecificPasskeyPrfIdentity {
 pub struct StanzaSummary {
     #[serde(rename = "prfCredentialIdsB64")]
     pub prf_credential_ids_b64: Vec<String>,
-    pub x25519: usize,
+    #[serde(rename = "mlkem1024x25519")]
+    pub mlkem1024_x25519: usize,
     pub piv: usize,
     pub fido2: usize,
     pub other: usize,
 }
 
-pub fn summarize_stanzas(stanzas: &[Stanza]) -> StanzaSummary {
-    use base64::{Engine, engine::general_purpose::STANDARD as B64};
-    let mut out = StanzaSummary::default();
-    for s in stanzas.iter().filter(|s| !s.tag.ends_with("-grease")) {
-        match s.tag.as_str() {
-            TAG_WEBAUTHN_PRF_V1 => match webauthn_prf_credential_id(s) {
-                Ok(id) => out.prf_credential_ids_b64.push(B64.encode(id)),
-                Err(_) => out.other += 1,
-            },
-            TAG_X25519 => out.x25519 += 1,
-            TAG_PIV_P256 | TAG_PIV_X25519_V2 => out.piv += 1,
-            TAG_FIDO2_HMAC => out.fido2 += 1,
-            _ => out.other += 1,
+fn record_stanza_summary(out: &mut StanzaSummary, tag: &str, args: &[&str]) {
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL},
+    };
+    if tag.ends_with("-grease") {
+        return;
+    }
+    match tag {
+        TAG_WEBAUTHN_PRF_V1 => {
+            if args.len() == 4 {
+                match B64URL.decode(args[0].as_bytes()) {
+                    Ok(id) => out.prf_credential_ids_b64.push(B64.encode(id)),
+                    Err(_) => out.other += 1,
+                }
+            } else {
+                out.other += 1;
+            }
         }
+        TAG_MLKEM1024_X25519_SHA512 => out.mlkem1024_x25519 += 1,
+        TAG_PIV_P256 | TAG_PIV_X25519_V2 => out.piv += 1,
+        TAG_FIDO2_HMAC => out.fido2 += 1,
+        _ => out.other += 1,
+    }
+}
+
+pub fn summarize_stanzas(stanzas: &[Stanza]) -> StanzaSummary {
+    let mut out = StanzaSummary::default();
+    let mut arg_refs: Vec<&str> = Vec::new();
+    for s in stanzas {
+        arg_refs.clear();
+        arg_refs.extend(s.args.iter().map(String::as_str));
+        record_stanza_summary(&mut out, &s.tag, &arg_refs);
     }
     out
+}
+
+/// Zero-body header stanza summary using `visit_header_stanzas_bytes`, avoiding
+/// base64-decoding large ML-KEM stanza bodies or allocating `Vec<Stanza>`.
+pub fn summarize_header_bytes(bytes: &[u8]) -> Result<StanzaSummary, DecryptError> {
+    let mut out = StanzaSummary::default();
+    ragewarden_core::visit_header_stanzas_bytes(bytes, |tag, args| {
+        record_stanza_summary(&mut out, tag, args);
+        true
+    })?;
+    Ok(out)
 }
 
 pub enum SoftwareFirst {
@@ -109,18 +140,17 @@ pub fn decrypt_software_first(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use age::secrecy::ExposeSecret;
     use ragewarden_core::{
-        ArmoredAgeRecipient, ArmoredAgeSecret, PrfEntry, Recipient, encrypt, encrypt_with_prf,
-        parse_header_stanzas, software_passphrase_identity,
+        HybridPqIdentity, PrfEntry, Recipient, encrypt, encrypt_with_prf, parse_header_stanzas,
+        software_passphrase_identity,
     };
 
     fn software_pair() -> (Recipient, Box<dyn Identity>) {
-        let id = age::x25519::Identity::generate();
+        let id = HybridPqIdentity::generate();
         let recipient = Recipient::SoftwarePassphrase {
-            armored_pubkey: ArmoredAgeRecipient::from_trusted(id.to_public().to_string()),
+            armored_pubkey: id.armored_pubkey(),
         };
-        let secret = ArmoredAgeSecret::from_trusted(id.to_string().expose_secret().to_string());
+        let secret = id.to_armored_secret();
         (
             recipient,
             Box::new(software_passphrase_identity(&secret).unwrap()),
@@ -143,7 +173,7 @@ mod tests {
         let salt = [9u8; 32];
         let table = [PrfEntry {
             rp_id: "ext-id",
-            credential_id: &[],
+            credential_id: b"cred-a",
             salt: &salt,
             prf_output: &prf,
         }];
@@ -161,7 +191,7 @@ mod tests {
         let salt = [9u8; 32];
         let table = [PrfEntry {
             rp_id: "ext-id",
-            credential_id: &[],
+            credential_id: b"cred-a",
             salt: &salt,
             prf_output: &prf,
         }];
@@ -192,7 +222,7 @@ mod tests {
         let salt = [9u8; 32];
         let table = [PrfEntry {
             rp_id: "ext-id",
-            credential_id: &[],
+            credential_id: b"cred-a",
             salt: &salt,
             prf_output: &prf,
         }];
@@ -219,14 +249,16 @@ mod tests {
         let salt = [9u8; 32];
         let table = [PrfEntry {
             rp_id: "ext-id",
-            credential_id: &[],
+            credential_id: b"cred-a",
             salt: &salt,
             prf_output: &prf,
         }];
         let blob = encrypt_with_prf(b"s", &[sw_r, passkey(b"cred-a", salt)], &table).unwrap();
         let s = summarize_stanzas(&parse_header_stanzas(&blob).unwrap());
+        let s_fast = summarize_header_bytes(blob.as_bytes()).unwrap();
         use base64::{Engine, engine::general_purpose::STANDARD as B64};
         assert_eq!(s.prf_credential_ids_b64, vec![B64.encode(b"cred-a")]);
-        assert_eq!(s.x25519, 1);
+        assert_eq!(s.mlkem1024_x25519, 1);
+        assert_eq!(s_fast, s);
     }
 }

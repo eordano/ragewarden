@@ -1,31 +1,29 @@
-use age::secrecy::ExposeSecret;
 use ragewarden_core::{
-    ArmoredAgeSecret, DecryptError, EncryptError, Identity, Recipient, decrypt, encrypt,
+    DecryptError, EncryptError, HybridPqIdentity, Identity, Recipient, decrypt, encrypt,
     encrypt_with_prf, software_passphrase_identity,
 };
 
-fn generate_x25519_pair() -> ([u8; 32], Box<dyn Identity>) {
-    let identity = age::x25519::Identity::generate();
-    let pub_armored = identity.to_public().to_string();
-    let pub_bytes = ragewarden_core::bech32::decode_age_x25519(&pub_armored)
-        .expect("bech32 decode of freshly generated pubkey");
-    let secret_str = identity.to_string().expose_secret().to_string();
-    let armored = ArmoredAgeSecret::from_trusted(secret_str);
+fn generate_pq_pair() -> (Recipient, Box<dyn Identity>) {
+    let identity = HybridPqIdentity::generate();
+    let pubkey = identity.armored_pubkey();
+    let armored = identity.to_armored_secret();
     let id = software_passphrase_identity(&armored).expect("build software identity");
-    (pub_bytes, Box::new(id))
+    (
+        Recipient::SoftwarePassphrase {
+            armored_pubkey: pubkey,
+        },
+        Box::new(id),
+    )
 }
 
 #[test]
-fn x25519_round_trip_two_recipients_each_decrypts_independently() {
-    let (pub_a, id_a) = generate_x25519_pair();
-    let (pub_b, id_b) = generate_x25519_pair();
+fn hybrid_pq_round_trip_two_recipients_each_decrypts_independently() {
+    let (recip_a, id_a) = generate_pq_pair();
+    let (recip_b, id_b) = generate_pq_pair();
 
-    let recipients = vec![
-        Recipient::X25519 { public_key: pub_a },
-        Recipient::X25519 { public_key: pub_b },
-    ];
+    let recipients = vec![recip_a, recip_b];
     let plaintext = b"two-recipients-shared-secret";
-    let blob = encrypt(plaintext, &recipients).expect("encrypt to two X25519 recipients");
+    let blob = encrypt(plaintext, &recipients).expect("encrypt to two PQ recipients");
 
     let identities_a: Vec<Box<dyn Identity>> = vec![id_a];
     let recovered_a = decrypt(&blob, &identities_a).expect("decrypt with identity A");
@@ -46,10 +44,10 @@ fn x25519_round_trip_two_recipients_each_decrypts_independently() {
 
 #[test]
 fn decrypt_with_non_matching_identity_returns_no_matching_identity() {
-    let (pub_a, _id_a) = generate_x25519_pair();
-    let (_pub_c, id_c) = generate_x25519_pair();
+    let (recip_a, _id_a) = generate_pq_pair();
+    let (_recip_c, id_c) = generate_pq_pair();
 
-    let recipients = vec![Recipient::X25519 { public_key: pub_a }];
+    let recipients = vec![recip_a];
     let blob = encrypt(b"sealed-for-A", &recipients).expect("encrypt to A");
 
     let identities: Vec<Box<dyn Identity>> = vec![id_c];
@@ -85,22 +83,24 @@ fn jni_parse_step_rejects_malformed_recipients_json() {
 #[test]
 fn jni_parse_step_accepts_well_formed_recipients_json() {
     let json = br#"[
-        {"type":"x25519","public_key":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-                                       0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}
+        {"type":"yubi_key_piv","public_key":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                                             0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+         "serial":1,"slot":154}
     ]"#;
     let parsed: Vec<Recipient> = serde_json::from_slice(json).expect("well-formed JSON must parse");
     assert_eq!(parsed.len(), 1);
     match &parsed[0] {
-        Recipient::X25519 { public_key } => assert_eq!(public_key, &[0u8; 32]),
-        other => panic!("expected X25519 variant, got {other:?}"),
+        Recipient::YubiKeyPiv { public_key, .. } => assert_eq!(public_key, &[0u8; 32]),
+        other => panic!("expected YubiKeyPiv variant, got {other:?}"),
     }
 }
 
 #[test]
 fn jni_parse_step_rejects_wrong_length_pubkey() {
     let json = br#"[
-        {"type":"x25519","public_key":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-                                       0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}
+        {"type":"yubi_key_piv","public_key":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                                             0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+         "serial":1,"slot":154}
     ]"#;
     let res: Result<Vec<Recipient>, _> = serde_json::from_slice(json);
     assert!(

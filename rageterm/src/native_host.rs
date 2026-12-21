@@ -1271,6 +1271,10 @@ mod tests {
         assert!(tag_is_hardware_gated("fido2-hmac"));
         assert!(tag_is_hardware_gated("webauthn-prf-v1"));
         assert!(!tag_is_hardware_gated("X25519"));
+        assert!(!tag_is_hardware_gated(
+            ragewarden_core::TAG_MLKEM1024_X25519_SHA512
+        ));
+        assert!(!tag_is_hardware_gated(ragewarden_core::TAG_ARGON2ID_V2));
         assert!(!tag_is_hardware_gated("scrypt"));
         assert!(!tag_is_hardware_gated("ragedroid-keystore-v1"));
     }
@@ -1408,6 +1412,14 @@ mod tests {
         assert_eq!(TapBackend::for_tag("fido2-hmac"), TapBackend::Fido2Hmac);
         assert_eq!(TapBackend::for_tag("webauthn-prf-v1"), TapBackend::Software);
         assert_eq!(TapBackend::for_tag("X25519"), TapBackend::Software);
+        assert_eq!(
+            TapBackend::for_tag(ragewarden_core::TAG_MLKEM1024_X25519_SHA512),
+            TapBackend::Software
+        );
+        assert_eq!(
+            TapBackend::for_tag(ragewarden_core::TAG_ARGON2ID_V2),
+            TapBackend::Software
+        );
         assert_eq!(TapBackend::for_tag("scrypt"), TapBackend::Software);
     }
 

@@ -49,4 +49,6 @@ data class VaultItem(
     val block: ImmutableMap<String, String> = persistentMapOf(),
     /** What the rage blob holds, by Bitwarden field name; each one needs a tap. */
     val protectedFields: ImmutableList<String> = persistentListOf(),
+    /** The server revision this copy is of; a write made from it names it. */
+    val revision: String? = null,
 )

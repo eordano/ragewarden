@@ -1,27 +1,19 @@
 package ragewarden.ragedroid.data
 
-import ragewarden.ragedroid.identities.Base32NoPad
+import ragewarden.ragedroid.identities.HybridPqUtil
 import ragewarden.ragedroid.identities.StanzaCrypto
 import ragewarden.ragedroid.identities.StanzaTags
 import ragewarden.ragedroid.identities.YubiKeyPivIdentity
 import ragewarden.ragedroid.model.RecipientKind
 
 /**
- * The Kotlin half of the recipient descriptors the JNI layer parses out of an
- * age header (`jni/src/lib.rs::rage_recipient_descriptors`).
+ * The Kotlin half of the recipient descriptors the JNI layer parses out of a
+ * ragewarden v2 header (`jni/src/lib.rs::rage_recipient_descriptors`).
  *
- * A descriptor is `"<stanza tag>:<identifying arg>"`, computed here from public
- * material we already hold for each enrolled recipient. It is how "which keys
- * can open this item" is answered without decrypting anything -- the previous
- * answer was the literal string `"software-demo"`, which matched no recipient
- * and made every protected item look un-openable.
- *
- * Every value below must byte-match what core writes:
- *  - `piv-p256` arg[1] is `STANDARD_NO_PAD(sha256(pubkey)[..4])`
- *    (`core/src/stanza_format.rs:87`, `:102`)
- *  - `ragedroid-keystore-v1` arg[0] is unpadded base32 of the key handle (`:335`)
- *  - `fido2-hmac` / `webauthn-prf-v1` arg[0] is `URL_SAFE_NO_PAD(credential_id)`
- *    (`:172`, `:245`)
+ * Every value below byte-matches what core writes:
+ *  - `mlkem1024x25519-sha512`: `STANDARD_NO_PAD(sha512("mlkem1024x25519-sha512:tag" || ek || x25519_pk)[..4])`
+ *  - `piv-x25519-v2` (32-byte X25519) / `piv-p256` (33-byte SEC1 P-256): `STANDARD_NO_PAD(sha256(pubkey)[..4])`
+ *  - `fido2-hmac` / `webauthn-prf-v1`: `URL_SAFE_NO_PAD(credential_id)`
  */
 object RecipientDescriptors {
 
@@ -30,15 +22,20 @@ object RecipientDescriptors {
         when (r.kind) {
             RecipientKind.YubiKey -> {
                 val pub = r.pivPubkey
-                if (pub != null && (pub.size == 32 || pub.size == 33)) {
+                if (pub != null && pub.size == 32) {
+                    val tag = YubiKeyPivIdentity.expectedRecipientTag(pub)
+                    add("${StanzaTags.PIV_X25519_V2}:${StanzaCrypto.b64StdEncode(tag)}")
+                } else if (pub != null && pub.size == 33) {
                     val tag = YubiKeyPivIdentity.expectedRecipientTag(pub)
                     add("${StanzaTags.PIV_P256}:${StanzaCrypto.b64StdEncode(tag)}")
                 }
             }
-            RecipientKind.StrongBox -> {
-                val handle = r.keystoreHandle
-                if (!handle.isNullOrBlank()) {
-                    add("${StanzaTags.RAGEDROID_KEYSTORE_V1}:${Base32NoPad.encode(handle)}")
+            RecipientKind.DevicePq,
+            RecipientKind.Recovery,
+            RecipientKind.Software,
+            -> {
+                r.recoveryArmoredPubkey?.let { pk ->
+                    HybridPqUtil.descriptor(pk)?.let(::add)
                 }
             }
             RecipientKind.Fido2 -> {
@@ -49,27 +46,20 @@ object RecipientDescriptors {
                     add("${StanzaTags.WEBAUTHN_PRF_V1}:${StanzaCrypto.b64UrlEncode(it)}")
                 }
             }
-            // A `PasskeyPrf` recipient is wrapped under `webauthn-prf-v1` only
-            // -- that is the whole reason core keeps the kind apart from Fido2
-            // (different stanza tag, different HKDF info). The credential id
-            // may sit in either column depending on which client enrolled it.
             RecipientKind.PasskeyPrf -> {
+                val pqPub = r.recoveryArmoredPubkey
+                if (pqPub != null) {
+                    HybridPqUtil.descriptor(pqPub)?.let(::add)
+                }
                 (r.passkeyCredentialId ?: r.fido2CredentialId)?.takeIf { it.isNotEmpty() }?.let {
                     add("${StanzaTags.WEBAUTHN_PRF_V1}:${StanzaCrypto.b64UrlEncode(it)}")
                 }
-                // Moved from Fido2 (StoredRecipient.migratedToPasskeyPrf): what it
-                // wrapped before the move is still `fido2-hmac`, and still opens.
                 if (r.passkeyCredentialId != null) {
                     r.fido2CredentialId?.takeIf { it.isNotEmpty() }?.let {
                         add("${StanzaTags.FIDO2_HMAC}:${StanzaCrypto.b64UrlEncode(it)}")
                     }
                 }
             }
-            // An age X25519 stanza's only arg is the *ephemeral* share, so a
-            // software or paper recipient is not identifiable from the header at
-            // all. These recipients therefore match nothing, by construction --
-            // which is the truthful outcome, not a gap to paper over.
-            RecipientKind.Recovery, RecipientKind.Software -> Unit
         }
     }
 
@@ -109,12 +99,14 @@ object RecipientDescriptors {
         var anonymous = 0
         val unknown = mutableListOf<String>()
         for (d in descriptors) {
-            if (d == StanzaTags.X25519 || d == StanzaTags.SCRYPT) {
-                anonymous += 1
-                continue
-            }
             val hit = byDescriptor[d]
-            if (hit != null) matched[hit.id] = hit else unknown += d
+            if (hit != null) {
+                matched[hit.id] = hit
+            } else if (StanzaTags.isSoftwareDescriptor(d)) {
+                anonymous += 1
+            } else {
+                unknown += d
+            }
         }
         return Resolution(
             matched = matched.values.toList(),

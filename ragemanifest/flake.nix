@@ -15,7 +15,7 @@
     flake-utils.lib.eachDefaultSystem (
       system:
       let
-        pkgs = import nixpkgs { inherit system; };
+        pkgs = nixpkgs.legacyPackages.${system};
         nativeDeps = [
           pkgs.pcsclite
           pkgs.dbus
@@ -33,7 +33,7 @@
             pkgs.wasm-bindgen-cli
             pkgs.binaryen
             pkgs.nodejs_26
-            pkgs.pnpm_12
+            (pkgs.callPackage ./pnpm.nix { })
             pkgs.web-ext
             pkgs.firefox
             pkgs.playwright-driver

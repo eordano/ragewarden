@@ -27,50 +27,39 @@ pub enum SessionError {
     Sealed(String),
 }
 
-const SEALED_HEADER: &[u8] = b"-----BEGIN AGE ENCRYPTED FILE-----";
+const SEALED_HEADER: &[u8] = b"-----BEGIN RAGEWARDEN ENCRYPTED FILE-----";
 
 /// The session carries the user key, so when `identity.age` is passphrase
 /// protected the session is encrypted to that identity too: one passphrase
 /// guards both, and a reader of the config directory gets neither.
 fn seal_if_identity_protected(json: Vec<u8>) -> Result<Vec<u8>, SessionError> {
-    use std::io::Write;
     let id_path = config::identity_path()?;
     if !id_path.exists() || !crate::idfile::is_protected(&id_path).unwrap_or(false) {
         return Ok(json);
     }
     let pubkey = crate::idfile::read_public_key_armored(&id_path)
         .map_err(|e| SessionError::Sealed(e.to_string()))?;
-    let recipient: age::x25519::Recipient = pubkey
-        .parse()
-        .map_err(|e: &str| SessionError::Sealed(e.to_string()))?;
-    let encryptor =
-        age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-            .map_err(|e| SessionError::Sealed(e.to_string()))?;
-    let mut out = Vec::new();
-    let armor = age::armor::ArmoredWriter::wrap_output(&mut out, age::armor::Format::AsciiArmor)?;
-    let mut w = encryptor
-        .wrap_output(armor)
+    let armored = ragewarden_core::ArmoredAgeRecipient::try_new(pubkey)
         .map_err(|e| SessionError::Sealed(e.to_string()))?;
-    w.write_all(&json)?;
-    w.finish().and_then(|a| a.finish())?;
-    Ok(out)
+    let blob = ragewarden_core::encrypt(
+        &json,
+        &[ragewarden_core::Recipient::SoftwarePassphrase {
+            armored_pubkey: armored,
+        }],
+    )
+    .map_err(|e| SessionError::Sealed(e.to_string()))?;
+    Ok(blob.0)
 }
 
 fn unseal(bytes: Vec<u8>) -> Result<zeroize::Zeroizing<Vec<u8>>, SessionError> {
-    use std::io::Read;
     if !bytes.starts_with(SEALED_HEADER) {
         return Ok(zeroize::Zeroizing::new(bytes));
     }
     let identity = crate::idfile::read(&config::identity_path()?)
         .map_err(|e| SessionError::Sealed(e.to_string()))?;
-    let decryptor = age::Decryptor::new(age::armor::ArmoredReader::new(&bytes[..]))
-        .map_err(|e| SessionError::Sealed(e.to_string()))?;
-    let mut r = decryptor
-        .decrypt(std::iter::once(&identity as &dyn age::Identity))
-        .map_err(|e| SessionError::Sealed(e.to_string()))?;
-    let mut out = zeroize::Zeroizing::new(Vec::new());
-    r.read_to_end(&mut out)?;
-    Ok(out)
+    let ids: Vec<Box<dyn ragewarden_core::Identity>> = vec![Box::new(identity)];
+    ragewarden_core::decrypt(&ragewarden_core::AgeBlob::from_bytes(bytes), &ids)
+        .map_err(|e| SessionError::Sealed(e.to_string()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,7 +237,7 @@ mod tests {
         let id_path = config::identity_path().unwrap();
         crate::idfile::generate_and_write(
             &id_path,
-            crate::idfile::AtRest::Passphrase(age::secrecy::SecretString::from("pw".to_string())),
+            crate::idfile::AtRest::Passphrase(secrecy::SecretString::from("pw".to_string())),
         )
         .unwrap();
         let sealed = seal_if_identity_protected(b"{\"user_enc_key_b64\":\"x\"}".to_vec()).unwrap();

@@ -2,8 +2,9 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TotpAlgorithm {
@@ -28,13 +29,17 @@ pub struct TotpConfig {
 
 impl TotpConfig {
     pub fn from_base32_secret(secret: &str) -> Result<Self, TotpError> {
-        let cleaned: Zeroizing<String> = Zeroizing::new(
-            secret
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .map(|c| c.to_ascii_uppercase())
-                .collect(),
-        );
+        let mut cleaned = Zeroizing::new(Vec::with_capacity(secret.len()));
+        for &b in secret.as_bytes() {
+            let is_ws = b.ct_eq(&b' ')
+                | b.ct_eq(&b'\t')
+                | b.ct_eq(&b'\n')
+                | b.ct_eq(&b'\r')
+                | b.ct_eq(&0x0c);
+            if !bool::from(is_ws) {
+                cleaned.push(ct_to_ascii_uppercase(b));
+            }
+        }
         let bytes = decode_base32(&cleaned)?;
         if bytes.is_empty() {
             return Err(TotpError::EmptySecret);
@@ -52,7 +57,7 @@ impl TotpConfig {
             .strip_prefix("otpauth://totp/")
             .ok_or(TotpError::InvalidUri)?;
         let (_label, query) = rest.split_once('?').ok_or(TotpError::InvalidUri)?;
-        let mut secret: Option<String> = None;
+        let mut secret: Option<Zeroizing<String>> = None;
         let mut digits: u32 = 6;
         let mut period: u64 = 30;
         let mut algorithm: TotpAlgorithm = TotpAlgorithm::Sha1;
@@ -68,7 +73,7 @@ impl TotpConfig {
                         "SHA1" => TotpAlgorithm::Sha1,
                         "SHA256" => TotpAlgorithm::Sha256,
                         "SHA512" => TotpAlgorithm::Sha512,
-                        _ => return Err(TotpError::UnknownAlgorithm(v)),
+                        _ => return Err(TotpError::UnknownAlgorithm(v.to_string())),
                     };
                 }
                 _ => {}
@@ -135,16 +140,13 @@ pub fn generate_at(cfg: &TotpConfig, unix_ts: u64) -> Result<TotpCode, TotpError
         }
     };
 
-    let offset = (hmac_out[hmac_out.len() - 1] & 0x0f) as usize;
-    let binary = ((u32::from(hmac_out[offset]) & 0x7f) << 24)
-        | (u32::from(hmac_out[offset + 1]) << 16)
-        | (u32::from(hmac_out[offset + 2]) << 8)
-        | u32::from(hmac_out[offset + 3]);
+    let mut binary = dynamic_truncate(&hmac_out);
 
     let modulus: u32 = 10u32
         .checked_pow(cfg.digits)
         .ok_or(TotpError::DigitsTooLarge)?;
     let value = binary % modulus;
+    binary.zeroize();
     let code = format!("{:0>width$}", value, width = cfg.digits as usize);
 
     let elapsed_in_period = unix_ts - (counter * cfg.period);
@@ -197,20 +199,48 @@ pub enum TotpError {
     ClockBeforeEpoch,
 }
 
+fn ct_to_ascii_uppercase(b: u8) -> u8 {
+    let is_lower = b.wrapping_sub(b'a').ct_lt(&26);
+    u8::conditional_select(&b, &(b & !0x20), is_lower)
+}
+
+/// RFC 4226 / RFC 6238 dynamic truncation without secret-dependent indexing:
+/// scans all 16 possible offsets `0..=15` and selects the matching 4-byte window
+/// using `subtle::ConditionallySelectable`.
+fn dynamic_truncate(hmac_out: &[u8]) -> u32 {
+    debug_assert!(hmac_out.len() >= 19);
+    let offset = hmac_out[hmac_out.len() - 1] & 0x0f;
+    let mut binary = 0u32;
+    for i in 0u8..=15 {
+        let idx = usize::from(i);
+        let candidate = ((u32::from(hmac_out[idx]) & 0x7f) << 24)
+            | (u32::from(hmac_out[idx + 1]) << 16)
+            | (u32::from(hmac_out[idx + 2]) << 8)
+            | u32::from(hmac_out[idx + 3]);
+        binary.conditional_assign(&candidate, i.ct_eq(&offset));
+    }
+    binary
+}
+
 /// Decodes a TOTP seed without branching on its characters: every character
-/// is mapped arithmetically and the first invalid position is only reported
-/// after the whole string has been read.
-fn decode_base32(s: &str) -> Result<Zeroizing<Vec<u8>>, TotpError> {
-    let trimmed = s.trim_end_matches('=').as_bytes();
+/// is mapped with `subtle` primitives and the first invalid position is only
+/// reported after the whole slice has been read.
+fn decode_base32(input: &[u8]) -> Result<Zeroizing<Vec<u8>>, TotpError> {
+    let mut end = input.len();
+    while end > 0 && input[end - 1] == b'=' {
+        end -= 1;
+    }
+    let trimmed = &input[..end];
     let mut out = Zeroizing::new(Vec::with_capacity(trimmed.len() * 5 / 8));
     let mut buf: u32 = 0;
     let mut bits: u32 = 0;
-    let mut first_invalid = usize::MAX;
+    let mut first_invalid: u64 = u64::MAX;
     for (i, &c) in trimmed.iter().enumerate() {
         let (v, valid) = base32_value(c);
-        let unseen = 0usize.wrapping_sub((first_invalid == usize::MAX) as usize);
-        let invalid_here = 0usize.wrapping_sub((valid ^ 1) as usize);
-        first_invalid = (i & unseen & invalid_here) | (first_invalid & !(unseen & invalid_here));
+        let unseen = first_invalid.ct_eq(&u64::MAX);
+        let invalid_here = !valid;
+        let idx = i as u64;
+        first_invalid.conditional_assign(&idx, unseen & invalid_here);
         buf = (buf << 5) | v;
         bits += 5;
         if bits >= 8 {
@@ -219,29 +249,31 @@ fn decode_base32(s: &str) -> Result<Zeroizing<Vec<u8>>, TotpError> {
             buf &= (1 << bits) - 1;
         }
     }
-    if first_invalid != usize::MAX {
+    buf.zeroize();
+    if bool::from(first_invalid.ct_ne(&u64::MAX)) {
         return Err(TotpError::InvalidBase32 {
-            position: first_invalid,
+            position: first_invalid as usize,
         });
     }
     Ok(out)
 }
 
 /// RFC 4648 base32 value of `c` and whether it was valid, computed with
-/// masks rather than a branch per character class.
-fn base32_value(c: u8) -> (u32, u32) {
-    let letter = c.wrapping_sub(b'A') as u32;
-    let digit = c.wrapping_sub(b'2') as u32;
-    let is_letter = (letter.wrapping_sub(26) >> 31) & 1;
-    let is_digit = (digit.wrapping_sub(6) >> 31) & 1;
-    let value =
-        (letter & 0u32.wrapping_sub(is_letter)) | ((digit + 26) & 0u32.wrapping_sub(is_digit));
+/// constant-time `subtle` primitives rather than a branch per character class.
+fn base32_value(c: u8) -> (u32, Choice) {
+    let letter = c.wrapping_sub(b'A');
+    let digit = c.wrapping_sub(b'2');
+    let is_letter = letter.ct_lt(&26);
+    let is_digit = digit.ct_lt(&6);
+    let mut value = 0u32;
+    value.conditional_assign(&u32::from(letter), is_letter);
+    value.conditional_assign(&(u32::from(digit) + 26), is_digit);
     (value, is_letter | is_digit)
 }
 
-fn url_decode(s: &str) -> String {
+fn url_decode(s: &str) -> Zeroizing<String> {
     let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
@@ -254,7 +286,14 @@ fn url_decode(s: &str) -> String {
         out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let raw = std::mem::take(&mut *out);
+    match String::from_utf8(raw) {
+        Ok(decoded) => Zeroizing::new(decoded),
+        Err(e) => {
+            let bad = Zeroizing::new(e.into_bytes());
+            Zeroizing::new(String::from_utf8_lossy(&bad).into_owned())
+        }
+    }
 }
 
 fn hex(b: u8) -> Option<u8> {
@@ -287,10 +326,85 @@ mod tests {
                 _ => None,
             };
             let (v, valid) = base32_value(c);
-            assert_eq!(valid == 1, want.is_some(), "byte {c}");
+            assert_eq!(bool::from(valid), want.is_some(), "byte {c}");
             if let Some(w) = want {
                 assert_eq!(v, w, "byte {c}");
             }
+        }
+    }
+
+    #[test]
+    fn ct_ascii_uppercase_matches_std_for_every_byte() {
+        for b in 0u8..=255 {
+            assert_eq!(ct_to_ascii_uppercase(b), b.to_ascii_uppercase(), "byte {b}");
+        }
+    }
+
+    #[test]
+    fn ct_dynamic_truncation_matches_rfc6238_all_algorithms() {
+        let cases: &[(TotpAlgorithm, &[u8], &[(u64, &str)])] = &[
+            (
+                TotpAlgorithm::Sha1,
+                b"12345678901234567890",
+                &[
+                    (59, "94287082"),
+                    (1_111_111_109, "07081804"),
+                    (1_111_111_111, "14050471"),
+                    (1_234_567_890, "89005924"),
+                    (2_000_000_000, "69279037"),
+                    (20_000_000_000, "65353130"),
+                ],
+            ),
+            (
+                TotpAlgorithm::Sha256,
+                b"12345678901234567890123456789012",
+                &[
+                    (59, "46119246"),
+                    (1_111_111_109, "68084774"),
+                    (1_111_111_111, "67062674"),
+                    (1_234_567_890, "91819424"),
+                    (2_000_000_000, "90698825"),
+                    (20_000_000_000, "77737706"),
+                ],
+            ),
+            (
+                TotpAlgorithm::Sha512,
+                b"1234567890123456789012345678901234567890123456789012345678901234",
+                &[
+                    (59, "90693936"),
+                    (1_111_111_109, "25091201"),
+                    (1_111_111_111, "99943326"),
+                    (1_234_567_890, "93441116"),
+                    (2_000_000_000, "38618901"),
+                    (20_000_000_000, "47863826"),
+                ],
+            ),
+        ];
+        for &(algorithm, secret, vectors) in cases {
+            let cfg = TotpConfig {
+                secret: Zeroizing::new(secret.to_vec()),
+                digits: 8,
+                period: 30,
+                algorithm,
+            };
+            for &(ts, expected) in vectors {
+                let got = generate_at(&cfg, ts).unwrap();
+                assert_eq!(&got.code, expected, "{algorithm:?} ts={ts}");
+            }
+        }
+
+        for offset in 0u8..=15 {
+            let mut digest = [0u8; 20];
+            for (i, slot) in digest.iter_mut().enumerate().take(19) {
+                *slot = (0x80u8).wrapping_add((i as u8).wrapping_mul(13));
+            }
+            digest[19] = 0xa0 | offset;
+            let o = usize::from(offset);
+            let expected = ((u32::from(digest[o]) & 0x7f) << 24)
+                | (u32::from(digest[o + 1]) << 16)
+                | (u32::from(digest[o + 2]) << 8)
+                | u32::from(digest[o + 3]);
+            assert_eq!(dynamic_truncate(&digest), expected, "offset={offset}");
         }
     }
 
@@ -346,7 +460,7 @@ mod tests {
     #[test]
     fn base32_roundtrip() {
         let s = "JBSWY3DPEHPK3PXP";
-        let bytes = decode_base32(s).unwrap();
+        let bytes = decode_base32(s.as_bytes()).unwrap();
         assert_eq!(bytes.as_slice(), b"Hello!\xde\xad\xbe\xef");
     }
 

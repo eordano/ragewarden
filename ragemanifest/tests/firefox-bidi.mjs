@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// Real Firefox, headless, driven over WebDriver BiDi: install a --test-hooks
-// dist/firefox as a temporary add-on, cold-start its event page, mount the popup and the tap
-// window under moz-extension://, and ask the background a question.
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -94,7 +91,7 @@ try {
     }
     if (!context) fail('the test build did not open its popup in a tab (is this a --test-hooks build?)');
     await poll(context, "document.querySelector('.ragewarden-onb-card h1')?.textContent ?? null",
-        'Sign in to Bitwarden', 'the popup mounts and offers sign-in');
+        'Sign in', 'the popup mounts and offers sign-in');
     ok('popup mounted under moz-extension:// and shows the sign-in card');
 
     const status = value(await evaluate(context,

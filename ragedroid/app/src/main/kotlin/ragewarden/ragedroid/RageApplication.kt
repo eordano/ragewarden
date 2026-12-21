@@ -15,6 +15,7 @@ import ragewarden.ragedroid.jni.RageNative
 class RageApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        FailureReporter.install(this)
         ragewarden.ragedroid.ui.UiStrings.install(this)
         RageNative.initTls(applicationContext)
         YubiKitTransport.startUsbDiscovery(this)

@@ -13,10 +13,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.CreditCard
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.PhoneAndroid
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Icon
@@ -29,7 +32,10 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.res.stringResource
+import ragewarden.ragedroid.R
 import kotlinx.collections.immutable.persistentListOf
+import ragewarden.ragedroid.identities.StanzaTags
 import ragewarden.ragedroid.model.VaultItem
 import ragewarden.ragedroid.model.VaultItemKind
 import ragewarden.ragedroid.ui.theme.RageTheme
@@ -41,6 +47,7 @@ fun VaultRow(
     item: VaultItem,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    notHere: Boolean = false,
 ) {
     val c = rageColors
     val initials = item.name.filter { it.isLetter() }.take(2).uppercase().ifEmpty { "XX" }
@@ -133,15 +140,57 @@ fun VaultRow(
                 )
             }
 
-            if (item.rage) {
-                RageChip(recipientCount = item.recipients.size)
-            } else {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = c.fgSecondary,
-                    modifier = Modifier.size(16.dp),
-                )
+            when {
+                item.rage && notHere -> {
+                    Icon(
+                        imageVector = Icons.Outlined.PhoneAndroid,
+                        contentDescription = stringResource(R.string.not_here),
+                        tint = c.fgSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                item.rage -> {
+                    val hasPq = item.recipients.any { it.startsWith("${StanzaTags.MLKEM1024_X25519_SHA512}:") }
+                    val hasPasskey = item.recipients.any {
+                        it.startsWith("${StanzaTags.WEBAUTHN_PRF_V1}:") || it.startsWith("${StanzaTags.FIDO2_HMAC}:")
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (hasPq || !hasPasskey) {
+                            Icon(
+                                imageVector = Icons.Outlined.Shield,
+                                contentDescription = stringResource(R.string.factor_pq_ready),
+                                tint = c.success,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        if (hasPasskey) {
+                            Icon(
+                                imageVector = Icons.Outlined.Fingerprint,
+                                contentDescription = stringResource(R.string.passkey),
+                                tint = c.accent,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        if (item.recipients.size > 1) {
+                            Text(
+                                text = item.recipients.size.toString(),
+                                style = RageType.meta.copy(fontSize = 11.sp),
+                                color = c.fgSecondary,
+                            )
+                        }
+                    }
+                }
+                else -> {
+                    Icon(
+                        imageVector = Icons.Outlined.LockOpen,
+                        contentDescription = stringResource(R.string.factor_password_only),
+                        tint = c.warning,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
             }
         }
         Box(

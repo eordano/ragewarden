@@ -22,28 +22,11 @@ export interface RunResult {
     stderr: string;
 }
 
-/**
- * A run that had a controlling terminal. stdout and stderr are not separable on
- * a pty -- both ends of the program write to the same device, and the answer we
- * type is echoed back by the line discipline -- so there is one `output`.
- */
 export interface TtyRunResult {
     code: number;
     output: string;
 }
 
-/**
- * `script(1)` from util-linux, used only to hand a child a real pty.
- *
- * rageterm's destructive confirmations (`delete`, `folders remove`,
- * `recipients remove`) read from /dev/tty and refuse when there is none --
- * deliberately, so that `printf 'y\n' | rageterm delete x` cannot answer its own
- * prompt and so `--yes`, which exists for the *read* gate on a software-only
- * vault, cannot reach an irreversible one. Asserting the refusal needs nothing.
- * Asserting that the confirmed path still works needs an actual terminal, and a
- * pty is the only honest way to produce one: it does not weaken the gate, it
- * satisfies it the way a human at a prompt does.
- */
 function findScriptBin(): string | null {
     if (process.env.RAGEWARDEN_SCRIPT_BIN) return process.env.RAGEWARDEN_SCRIPT_BIN;
     for (const dir of (process.env.PATH ?? '').split(':')) {
@@ -95,15 +78,6 @@ export class RagetermDriver {
         });
     }
 
-    /**
-     * Same as `run`, but with a controlling terminal, and `answer` typed at the
-     * first prompt that appears on it.
-     *
-     * Throws rather than skipping when no pty allocator is on PATH: a missing
-     * `script(1)` is a broken harness, not a reason to stop asserting that
-     * `rageterm delete` deletes. Set RAGEWARDEN_SCRIPT_BIN to point at one, or
-     * add `pkgs.util-linux` to devshells/ragewarden.nix.
-     */
     async runOnTty(args: string[], answer: string, opts: RunOptions = {}): Promise<TtyRunResult> {
         const scriptBin = findScriptBin();
         if (!scriptBin) {
@@ -171,24 +145,6 @@ export class RagetermDriver {
         return this.run(['set', name, '--type', 'login', '--from-stdin'], { stdin: value });
     }
 
-    /**
-     * `--yes` is not optional here.
-     *
-     * rageterm gates every release of a software-protected secret behind either
-     * a hardware tap or a typed confirmation on a tty. This driver spawns with
-     * pipes and no controlling terminal, so with neither flag nor device it hits
-     * ConsentError::NoConsentSurface and exits non-zero -- which is the correct
-     * product behaviour, and it is asserted directly in tests/ragewarden-e2e.nix
-     * ("no consent surface means no plaintext").
-     *
-     * These are cross-client round-trip tests; consenting explicitly is what
-     * `--yes` is for. Without it, four tests fail on a gate they are not
-     * testing.
-     *
-     * `--yes` covers the *read* gate only. It does not answer a destructive
-     * confirmation -- `delete` and friends want a terminal regardless -- so those
-     * go through `runOnTty` instead.
-     */
     async get(name: string): Promise<RunResult> {
         return this.run(['get', name, '--newline', '--yes']);
     }
@@ -203,11 +159,6 @@ export class RagetermDriver {
         return this.run(['recipients', 'list']);
     }
 
-    /**
-     * Same consent gate as get(): reencrypt decrypts before it re-encrypts.
-     * --allow-revoke because a browser passkey stanza can only be written by the
-     * browser that holds the authenticator; the popup keeps its Software entry.
-     */
     async rotate(name: string): Promise<RunResult> {
         return this.run(['reencrypt', name, '--yes', '--allow-revoke']);
     }

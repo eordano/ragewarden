@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { kdfFromSession, loadKdfPin, pinKey, saveKdfPinFromSession } from '../../ext/glue/kdf-pin.js';
+import { isWeakerKdf, kdfFromSession, loadKdfPin, pinKey, saveKdfPinFromSession } from '../../ext/glue/kdf-pin.js';
 
 function area() {
     const data = {};
@@ -31,4 +31,37 @@ test('a later login replaces the pin (an upgrade raises it)', async () => {
     await saveKdfPinFromSession('https://v.test', 'a@b', { kdf_type: 0, kdf_iterations: 5000 }, a);
     await saveKdfPinFromSession('https://v.test', 'a@b', { kdf_type: 0, kdf_iterations: 600000 }, a);
     assert.equal((await loadKdfPin('https://v.test', 'a@b', a)).iterations, 600000);
+});
+
+test('saveKdfPinFromSession is strictly monotonic and refuses downgrades', async () => {
+    const a = area();
+    await saveKdfPinFromSession('https://v.test', 'a@b',
+        { kdf_type: 1, kdf_iterations: 3, kdf_memory_mib: 64, kdf_parallelism: 4 }, a);
+    await saveKdfPinFromSession('https://v.test', 'a@b', { kdf_type: 0, kdf_iterations: 900000 }, a);
+    assert.equal((await loadKdfPin('https://v.test', 'a@b', a)).kdf, 1);
+    await saveKdfPinFromSession('https://v.test', 'a@b',
+        { kdf_type: 99, kdf_iterations: 999999 }, a);
+    assert.equal((await loadKdfPin('https://v.test', 'a@b', a)).kdf, 1);
+    await saveKdfPinFromSession('https://v.test', 'a@b',
+        { kdf_type: 1, kdf_iterations: 4, kdf_memory_mib: 32, kdf_parallelism: 4 }, a);
+    assert.equal((await loadKdfPin('https://v.test', 'a@b', a)).memoryMib, 64);
+    await saveKdfPinFromSession('https://v.test', 'a@b',
+        { kdf_type: 1, kdf_iterations: 4, kdf_memory_mib: 128, kdf_parallelism: 4 }, a);
+    assert.equal((await loadKdfPin('https://v.test', 'a@b', a)).memoryMib, 128);
+});
+
+test('reject unknown kdf_type on initial save so later Argon2id upgrade succeeds', async () => {
+    const a = area();
+    assert.equal(kdfFromSession({ kdf_type: 99, kdf_iterations: 1000000 }), null);
+    await saveKdfPinFromSession('https://v.test', 'a@b',
+        { kdf_type: 99, kdf_iterations: 1000000 }, a);
+    assert.equal(await loadKdfPin('https://v.test', 'a@b', a), null);
+    await saveKdfPinFromSession('https://v.test', 'a@b',
+        { kdf_type: 1, kdf_iterations: 3, kdf_memory_mib: 64, kdf_parallelism: 4 }, a);
+    assert.deepEqual(await loadKdfPin('https://v.test', 'a@b', a),
+        { kdf: 1, iterations: 3, memoryMib: 64, parallelism: 4 });
+    assert.equal(
+        isWeakerKdf({ kdf: 1, iterations: 3, memoryMib: 64, parallelism: 4 }, { kdf: 99, iterations: 1000000 }),
+        false,
+    );
 });

@@ -8,12 +8,6 @@ import { test, expect, randomSuffix, waitForBootstrap } from './fixtures';
 const STATE = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '.playwright-state.json'), 'utf8'));
 const VAULTWARDEN_DB = join(dirname(fileURLToPath(import.meta.url)), '..', '.vaultwarden-cache', 'data', 'db.sqlite3');
 
-/*
- * A legacy account: PBKDF2 at 5 000 iterations, the 2013-era default. Neither
- * Ragewarden nor Vaultwarden creates one any more, so the test registers at
- * 100 000 and then rewrites the user row the way an old account looks: the
- * client KDF count, the server-side password hash and the wrapped user key.
- */
 const subtle = webcrypto.subtle;
 const enc = new TextEncoder();
 const b64 = (b: ArrayBuffer | Uint8Array) => Buffer.from(b instanceof Uint8Array ? b : new Uint8Array(b)).toString('base64');
@@ -103,16 +97,16 @@ test('a legacy-KDF account signs in only with consent, is upgraded on the server
   expect(await prelogin(vaultwardenUrl, email)).toBe(5000);
 
   const declined = await startSignIn(context, popupUrl, vaultwardenUrl, email, password);
-  const consent = declined.getByRole('alertdialog', { name: /Upgrade this account/ });
-  await expect(consent).toContainText('5,000 PBKDF2');
+  const consent = declined.getByRole('alertdialog', { name: /Upgrade KDF/ });
+  await expect(consent).toContainText('PBKDF2 5,000');
   await consent.getByRole('button', { name: 'Cancel' }).click();
-  await expect(declined.locator('.ragewarden-onb-error')).toContainText('sign-in cancelled');
+  await expect(declined.locator('.ragewarden-onb-error')).toContainText('KDF upgrade cancelled');
   expect(await prelogin(vaultwardenUrl, email), 'declining changes nothing on the server').toBe(5000);
   await declined.close();
 
   const page = await startSignIn(context, popupUrl, vaultwardenUrl, email, password);
-  await page.getByRole('button', { name: 'Upgrade and sign in' }).click();
-  const wizard = page.locator('.ragewarden-onb-card h1', { hasText: 'Set up Ragewarden protection' });
+  await page.getByRole('button', { name: 'Upgrade', exact: true }).click();
+  const wizard = page.locator('.ragewarden-onb-card h1', { hasText: 'Enroll passkey' });
   await wizard.waitFor({ state: 'visible', timeout: 60_000 });
   await page.click('.ragewarden-onb-secondary');
   await page.click('.ragewarden-onb-secondary');

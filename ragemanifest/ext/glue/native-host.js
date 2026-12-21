@@ -1,38 +1,3 @@
-/*
- * Native-messaging bridge to `rageterm --native-host`.
- *
- * WHAT THIS IS. A blob written by rageterm or ragedroid can carry recipient
- * stanzas no browser can open: `piv-x25519-v2` / `piv-p256` (a YubiKey PIV slot) and
- * `fido2-hmac` (a FIDO2 hmac-secret credential). WebAuthn cannot reach either.
- * rageterm can -- rageterm/src/native_host.rs answers
- * `{"method":"unwrap_stanza", stanza, context}` and blocks on a physical touch
- * inside PivIdentity / FidoIdentity before it returns a file key. This module
- * is the adapter between that host and glue/unlock.js, and it is now imported:
- * unlock.js routes here when the browser's own identities cannot open a blob.
- *
- * WHAT MAKES IT SAFE ENOUGH TO IMPORT. Two things that did not exist before:
- *
- *   1. CONTRACT 1 -- the reply carries a `tap` block:
- *        { ok, file_key, tap: { backend, touched, verified, device, slot, at } }
- *      `touched` is false whenever the key came from software (the host running
- *      with RAGEWARDEN_NATIVE_HOST_ALLOW_SOFTWARE=1) or whenever the host
- *      cannot prove a touch happened. Before this, `{ok, file_key}` from a
- *      touched key and from an untouched file read off disk were the same three
- *      bytes on the wire, and any receipt minted here would have asserted a
- *      ceremony that sometimes did not happen.
- *
- *   2. CONTRACT 2 -- a seam to spend the file key through:
- *      `wasm_decrypt_cipher_field_with_native(session, cipher, field, cb)`,
- *      where `cb(stanzas)` resolves `{ fileKeyB64, receipt }`. wasm hands out
- *      the stanzas it could not open and verifies that the returned key
- *      actually opens the blob. Before this, JS had no route to the blob at all
- *      -- `cipher.rage` is a boolean, not a payload.
- *
- * Every unwrap carries a fresh challenge. A host that signs it (native-proof.js,
- * native-unwrap-proof-v1) with a key the recipient's registry entry publishes
- * turns "rageterm says a key was touched" into a checked touch; when such a key
- * is published, an unsigned reply is refused.
- */
 
 import {
     BACKEND_NATIVE_HOST,
@@ -57,19 +22,8 @@ export const NATIVE_HOST_NAME = 'com.ragewarden.host';
  */
 export const NATIVE_ONLY_STANZA_TAGS = Object.freeze(['piv-x25519-v2', 'piv-p256', 'fido2-hmac']);
 
-/* Field on the reply that carries CONTRACT 1. */
 export const HOST_ATTESTATION_FIELD = 'tap';
 
-/**
- * The host is not reachable: no native-messaging port, no host installed, no
- * reply, or a reply that says it could not unwrap.
- *
- * This is the "there is nothing here" signal, and unlock.js treats it as such --
- * it restores whatever error the browser-local identities produced, so a
- * profile with no rageterm behaves exactly as it did before this file had an
- * importer. It is emphatically NOT the signal for a host that answered badly;
- * that is NativeTapRefusedError, which never degrades into a fallback.
- */
 export class NativeHostUnavailableError extends Error {
     constructor(detail) {
         super(`rageterm native host unavailable: ${detail}`);
@@ -105,14 +59,6 @@ function sendToWorker(message) {
     });
 }
 
-/**
- * Read the age stanza tag off whatever wasm handed us.
- *
- * The seam passes stanzas as `{ tag, args, body }` (the shape
- * rageterm's WireStanza deserialises). A raw armored line is accepted too, so a
- * change on the wasm side degrades into "not a tag we serve" rather than into
- * an unfiltered forward of something to the host.
- */
 export function stanzaTag(stanza) {
     if (!stanza) return '';
     if (typeof stanza === 'string') {
@@ -134,37 +80,31 @@ function toWireStanza(stanza) {
     return { tag, args, body };
 }
 
-/*
- * The index wasm gave this stanza, when it gave one. Handed back with the file
- * key so the Rust side can check that the answer names a stanza it actually
- * offered -- the same refusal invoke_prf_callback_multi makes for a credentialId
- * outside the supplied set. Omitted rather than guessed when absent.
- */
 function stanzaIndexOf(stanza) {
     return (stanza && typeof stanza.index === 'number' && Number.isInteger(stanza.index))
         ? stanza.index
         : undefined;
 }
 
-/**
- * What is known about the host, without conflating capability with presence.
- *
- * `native.probe` in background.js answers
- * `available: typeof chrome.runtime.connectNative === 'function'`, which is true
- * in every build carrying the nativeMessaging permission whether or not
- * rageterm is installed. So it is reported as `capable`: worth attempting, not
- * known to be there. Presence is only ever learned by attempting an unwrap,
- * which is also the moment a touch is demanded -- there is no way to ask "are
- * you there" without asking "please touch your key", so nothing here probes
- * speculatively.
- */
+let cachedProbe = null;
+
 export async function probe() {
-    if (!chromeApi()) {
+    const c = chromeApi();
+    if (!c) {
         return { capable: false, host: NATIVE_HOST_NAME, reason: 'not in an extension context' };
     }
+    if (typeof c.runtime.connectNative === 'function') {
+        return {
+            capable: true,
+            host: NATIVE_HOST_NAME,
+            reason: 'the browser can open a native-messaging port; whether rageterm answers it '
+              + 'is only knowable by asking for an unwrap',
+        };
+    }
+    if (cachedProbe) return cachedProbe;
     try {
         const resp = await sendToWorker({ kind: 'native.probe' });
-        return {
+        const result = {
             capable: !!(resp && resp.available),
             host: NATIVE_HOST_NAME,
             reason: (resp && resp.available)
@@ -172,6 +112,8 @@ export async function probe() {
                   + 'is only knowable by asking for an unwrap'
                 : 'this browser exposes no native-messaging port',
         };
+        cachedProbe = result;
+        return result;
     } catch (err) {
         return {
             capable: false,
@@ -181,15 +123,6 @@ export async function probe() {
     }
 }
 
-/**
- * Ask the host to unwrap one stanza; resolve `{ fileKeyB64, receipt }`.
- *
- * Throws NativeHostUnavailableError when there is nothing on the other end, and
- * NativeTapRefusedError when something answered but the answer does not
- * evidence a verified touch. The second is never retried and never falls back:
- * a host that returns a file key with `touched: false` has just told us the key
- * came off disk, and the correct response to that is no plaintext.
- */
 export async function unwrapStanzaWithReceipt(stanza, context = {}) {
     const wire = toWireStanza(stanza);
     if (!wire) {
@@ -265,16 +198,6 @@ export async function unwrapStanzaWithReceipt(stanza, context = {}) {
     };
 }
 
-/**
- * The CONTRACT 2 callback: `stanzas -> Promise<{ fileKeyB64, receipt }>`.
- *
- * Tries each stanza this bridge can serve, in the order wasm supplied them. A
- * stanza the host cannot open (wrong key plugged in, no such PIV slot) is an
- * ordinary miss and the next one is tried; a stanza it opens without evidence
- * of a verified touch aborts the whole callback. `onReceipt` is called with
- * every receipt that gets sealed, so the caller's audit trail sees the ceremony
- * even though only one of them ends up spending a key.
- */
 export function nativeHostUnwrapCallback({
     action = '', destination = '', origin = '', cipherId = '', onReceipt = null,
     attestationEntries = [],

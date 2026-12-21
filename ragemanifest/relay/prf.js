@@ -1,10 +1,3 @@
-/*
- * The Ragewarden passkey relay. Passkeys made for ragewarden.decent.foundation
- * (RageDroid's, or one synced to a password manager) can only be asked from a
- * page on that origin, so the extension opens this one. Its content script
- * posts the request into this window; the assertion and the PRF output go back
- * the same way. Nothing leaves the browser: no request is made by this script.
- */
 (() => {
     'use strict';
     const RP_ID = 'ragewarden.decent.foundation';

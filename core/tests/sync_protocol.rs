@@ -463,7 +463,7 @@ fn create_cipher_posts_to_api_ciphers_with_bearer() {
     let mock = MockClient::new(vec![("POST", "/api/ciphers", 201, response_body)]);
     let session = make_session([0xCC; 32], [0xDD; 32]);
 
-    let cipher = build_rage_cipher(&session, "github", "-----BEGIN AGE...END AGE-----")
+    let cipher = build_rage_cipher(&session, "github", "-----BEGIN RAGEWARDEN...END RAGEWARDEN-----")
         .expect("build cipher");
     let out: Cipher =
         block_on(create_cipher(&mock, &server(), &session, &cipher)).expect("create cipher");
@@ -503,7 +503,7 @@ fn update_cipher_names_the_user_it_is_encrypted_for() {
     .unwrap();
     let mock = MockClient::new(vec![("PUT", "/api/ciphers/c-1", 200, response_body)]);
     let session = make_session([0xCC; 32], [0xDD; 32]);
-    let cipher = build_rage_cipher(&session, "github", "-----BEGIN AGE...END AGE-----")
+    let cipher = build_rage_cipher(&session, "github", "-----BEGIN RAGEWARDEN...END RAGEWARDEN-----")
         .expect("build cipher");
     block_on(update_cipher(&mock, &server(), &session, "c-1", &cipher)).expect("update cipher");
 
@@ -515,7 +515,7 @@ fn update_cipher_names_the_user_it_is_encrypted_for() {
 #[test]
 fn end_to_end_build_post_fetch_extract_round_trip() {
     let session = make_session([0x11; 32], [0x22; 32]);
-    let original_blob = "-----BEGIN AGE ENCRYPTED FILE-----\nsome-armored-payload-here\n-----END AGE ENCRYPTED FILE-----\n";
+    let original_blob = "-----BEGIN RAGEWARDEN ENCRYPTED FILE-----\nsome-armored-payload-here\n-----END RAGEWARDEN ENCRYPTED FILE-----\n";
 
     let cipher_in = build_rage_cipher(&session, "round-trip", original_blob).expect("build cipher");
 
@@ -969,6 +969,14 @@ fn require_secure_rejects_hosts_that_merely_look_like_loopback() {
         "http://evil.example/127.0.0.1",
         "http://evil.example?h=127.0.0.1",
         "http://evil.example#127.0.0.1",
+        "http://evil.example\\@127.0.0.1",
+        "http://127.0.0.1\\@evil.example",
+        "http://evil.example\\127.0.0.1",
+        "https://user:pass@vault.example",
+        "https://",
+        "https:///path",
+        "http://127.0.0.1:notaport",
+        "http://127.0.0.1\r\nX-Injected: 1",
         "HTTP://127.EVIL.EXAMPLE",
         "http://[::1].evil.example",
         "http://127.0.0.1.",
@@ -982,6 +990,22 @@ fn require_secure_rejects_hosts_that_merely_look_like_loopback() {
         assert!(
             err.is_err(),
             "require_secure() accepted a non-loopback plaintext URL: {url}"
+        );
+    }
+}
+
+#[test]
+fn require_secure_rejects_malformed_ipv6_ports() {
+    for url in [
+        "http://[::1]:",
+        "http://[::1]:abc",
+        "http://[::1]:80:evil",
+        "https://[2001:db8::1]:",
+        "https://[2001:db8::1]:notaport",
+    ] {
+        assert!(
+            Server::self_hosted(url).require_secure().is_err(),
+            "require_secure() accepted malformed bracketed IPv6 port: {url}"
         );
     }
 }

@@ -1,26 +1,4 @@
 import { bytesToB64 } from '../b64.js';
-/**
- * Software stand-in for a hardware authenticator.
- *
- * NOTHING HERE TOUCHES A DEVICE. Every "tap" below is a pure function of a
- * constant committed to this repository, so anyone holding a blob wrapped by
- * this backend can unwrap it with nothing but the source. It exists so a VM
- * with no USB, no NFC and no platform authenticator can drive the popup end to
- * end -- see `build.mjs --vm`.
- *
- * Three fences keep it out of a shipped extension:
- *   1. `build.mjs` deletes `glue/dev-only/` from any build without
- *      `--allow-mock-tap`, and `assertDistIsSane()` fails if it survives;
- *   2. `hardware-tap.js loadMockBackend()` refuses to import this module unless
- *      the build flags allow it;
- *   3. the module-scope check below throws on import if it is ever loaded into
- *      a build that forbids mock taps, so a strip bug fails hard at load time
- *      instead of silently downgrading a tap.
- *
- * Every receipt is stamped `mock: true`. `sealReceipt()` rejects a mock receipt
- * from the real backend and vice versa, and `assertReceiptIsRealTap()` refuses
- * to release plaintext against a mock receipt unless the build allows one.
- */
 
 import { mockTapAllowed } from '../build-flags.js';
 
@@ -45,21 +23,6 @@ function subtle() {
     return c.subtle;
 }
 
-/**
- * Coerce a credential id or salt to bytes.
- *
- * Both shapes really do arrive. The wasm PRF callback marshals
- * `{credentialId, salt}` as Uint8Array (src/wasm/sync.rs
- * invoke_prf_callback_multi), while the software-identity path in unlock.js
- * passes `software.wrap_credential_id_b64` / `wrap_salt_b64` -- base64 strings.
- *
- * The previous version did `new Uint8Array(value)` for both. On a string that
- * does not throw and does not warn -- it returns a Uint8Array of length ZERO.
- * So on the software-identity path the old mock hashed its domain constant and
- * nothing else, and every credential in every vault derived one single global
- * "PRF" output. It still round-tripped, because wrap and unwrap were wrong in
- * the same direction, so no test noticed and the mock modelled nothing.
- */
 function toBytes(value, what) {
     if (value instanceof Uint8Array) return value;
     if (ArrayBuffer.isView(value)) {
@@ -90,17 +53,6 @@ function announce(what, detail) {
     console.warn(`[ragewarden] ${WARNING}: ${what}`, detail || '');
 }
 
-/**
- * The stand-in's PRF.
- *
- * Deterministic in (credentialId, salt) because a real PRF is: a secret wrapped
- * under one tap must be unwrappable by the next tap of the same credential with
- * the same salt. A random output here would make every wrap a one-way trip and
- * the round-trip half of any VM scenario untestable.
- *
- * Length-prefixed so that (cred=AB, salt=C) and (cred=A, salt=BC) cannot
- * collide the way a bare concatenation lets them.
- */
 export async function mockPrfOutput(credentialId, salt) {
     const cred = toBytes(credentialId, 'credentialId');
     const saltBytes = toBytes(salt, 'salt');
@@ -135,14 +87,6 @@ function receipt(extra) {
     };
 }
 
-/**
- * Stand in for `performPrfTap`'s WebAuthn assertion.
- *
- * The real path hands the browser every (credentialId, salt) pair the blob
- * carries and lets the authenticator answer for the one it holds. There is one
- * stand-in authenticator, so it answers for the first pair -- the same selection
- * `passkeyUnlockMulti` gets from `allowCredentials` ordering.
- */
 export async function mockPrfTap({ pairs, action, destination, origin }) {
     if (!Array.isArray(pairs) || pairs.length === 0) {
         throw new Error('mockPrfTap: pairs must not be empty');
@@ -164,7 +108,6 @@ export async function mockPrfTap({ pairs, action, destination, origin }) {
     };
 }
 
-/** Stand in for `performPresenceTap` -- a receipt, never key material. */
 export async function mockPresenceTap({ credentialIds, action, destination, origin }) {
     const first = Array.isArray(credentialIds) && credentialIds.length > 0
         ? toBytes(credentialIds[0], 'credentialId')
@@ -182,18 +125,6 @@ export async function mockPresenceTap({ credentialIds, action, destination, orig
     };
 }
 
-/**
- * Stand in for `navigator.credentials.create`.
- *
- * Without this there is no fake mode at all: `enrollPasskey` reaches
- * `navigator.credentials.create` directly, so a VM with no authenticator can
- * never enrol, never publish a recipient, and therefore never write a
- * rage-protected item to open. The mock tap had nothing to tap.
- *
- * The credential id is derived from (rpId, seed) rather than drawn at random so
- * a re-run still opens the vault the last run wrote. `opts.mockSeed` is the
- * escape hatch for a scenario that wants two distinct stand-in credentials.
- */
 export async function mockEnroll(opts = {}) {
     const rpId = opts.rpId || 'ragewarden-mock';
     const label = opts.label || 'Mock passkey';

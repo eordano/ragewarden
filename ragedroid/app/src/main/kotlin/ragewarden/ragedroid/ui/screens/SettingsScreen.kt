@@ -41,6 +41,7 @@ import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.LockReset
 import androidx.compose.material.icons.outlined.Preview
+import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Upgrade
 import androidx.compose.material3.Icon
@@ -89,9 +90,11 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onAccount: () -> Unit,
     onAddRecipient: () -> Unit,
+    onPairDevice: () -> Unit = {},
     onOpenRecipient: (Recipient) -> Unit,
     onRecovery: () -> Unit,
     onRecoverFromPhrase: () -> Unit = {},
+    onImportPhrase: () -> Unit = {},
     onListRecipients: () -> Unit = {},
     onFolders: () -> Unit,
     onOpenAuditLog: () -> Unit,
@@ -233,6 +236,13 @@ fun SettingsScreen(
                 )
                 Divider()
                 SettingsRow(
+                    icon = androidx.compose.material.icons.Icons.Outlined.QrCode2,
+                    title = stringResource(R.string.pair_device_title),
+                    subtitle = stringResource(R.string.pair_device_subtitle),
+                    onClick = onPairDevice,
+                )
+                Divider()
+                SettingsRow(
                     icon = Icons.Outlined.Shield,
                     title = stringResource(R.string.manage_recipients),
                     subtitle = stringResource(R.string.every_key_that_can_open_your),
@@ -264,6 +274,13 @@ fun SettingsScreen(
                     title = stringResource(R.string.test_my_paper_backup),
                     subtitle = stringResource(R.string.type_your_phrase_and_open_one),
                     onClick = onRecoverFromPhrase,
+                )
+                Divider()
+                SettingsRow(
+                    icon = Icons.Outlined.Key,
+                    title = stringResource(R.string.import_recovery_phrase),
+                    subtitle = stringResource(R.string.restore_access_with_your_phrase),
+                    onClick = onImportPhrase,
                 )
                 Divider()
                 SettingsRow(
@@ -785,7 +802,7 @@ private fun recipientKindIcon(kind: RecipientKind): ImageVector = when (kind) {
     RecipientKind.YubiKey -> Icons.Outlined.Usb
     RecipientKind.Fido2 -> Icons.Outlined.Fingerprint
     RecipientKind.PasskeyPrf -> Icons.Outlined.Fingerprint
-    RecipientKind.StrongBox -> Icons.Outlined.Memory
+    RecipientKind.DevicePq -> Icons.Outlined.Shield
     RecipientKind.Recovery -> Icons.Outlined.Description
     RecipientKind.Software -> Icons.Outlined.Key
 }
@@ -794,7 +811,7 @@ private fun recipientKindLabel(kind: RecipientKind): String = when (kind) {
     RecipientKind.YubiKey -> uiString(R.string.yubikey_piv)
     RecipientKind.Fido2 -> uiString(R.string.fido2_hmac_secret)
     RecipientKind.PasskeyPrf -> uiString(R.string.passkey_webauthn_prf)
-    RecipientKind.StrongBox -> uiString(R.string.android_strongbox)
+    RecipientKind.DevicePq -> uiString(R.string.device_pq_kind)
     RecipientKind.Recovery -> uiString(R.string.paper_recovery)
     RecipientKind.Software -> uiString(R.string.software_identity)
 }

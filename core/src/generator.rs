@@ -56,7 +56,27 @@ pub fn password(policy: &PasswordPolicy) -> Result<Zeroizing<String>, GeneratorE
 /// `words` BIP39 English words joined by `separator`: 11 bits of entropy per
 /// word.
 pub fn passphrase(words: usize, separator: &str) -> Result<Zeroizing<String>, GeneratorError> {
-    passphrase_from(words, separator, &mut os_u32)
+    passphrase_from(&PassphraseOptions { words, separator, ..Default::default() }, &mut os_u32)
+}
+
+/// A passphrase with Bitwarden's knobs: capitalised words and one digit appended
+/// to one uniformly chosen word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassphraseOptions<'a> {
+    pub words: usize,
+    pub separator: &'a str,
+    pub capitalize: bool,
+    pub include_number: bool,
+}
+
+impl Default for PassphraseOptions<'_> {
+    fn default() -> Self {
+        Self { words: 6, separator: "-", capitalize: false, include_number: false }
+    }
+}
+
+pub fn passphrase_with(opts: &PassphraseOptions<'_>) -> Result<Zeroizing<String>, GeneratorError> {
+    passphrase_from(opts, &mut os_u32)
 }
 
 fn os_u32() -> u32 {
@@ -111,20 +131,42 @@ fn password_from(
 }
 
 fn passphrase_from(
-    words: usize,
-    separator: &str,
+    opts: &PassphraseOptions<'_>,
     next: &mut dyn FnMut() -> u32,
 ) -> Result<Zeroizing<String>, GeneratorError> {
+    let words = opts.words;
     if !(MIN_PASSPHRASE_WORDS..=MAX_PASSPHRASE_WORDS).contains(&words) {
         return Err(GeneratorError::Words(words));
     }
     let list = bip39::Language::English.word_list();
+    let mut picked: Vec<&str> = Vec::with_capacity(words);
+    for _ in 0..words {
+        picked.push(list[(next() & 0x7ff) as usize]);
+    }
+    let numbered = if opts.include_number {
+        Some((uniform(words as u32, next) as usize, b'0' + uniform(10, next) as u8))
+    } else {
+        None
+    };
     let mut out = Zeroizing::new(String::new());
-    for i in 0..words {
+    for (i, w) in picked.iter().enumerate() {
         if i > 0 {
-            out.push_str(separator);
+            out.push_str(opts.separator);
         }
-        out.push_str(list[(next() & 0x7ff) as usize]);
+        if opts.capitalize {
+            let mut chars = w.chars();
+            if let Some(first) = chars.next() {
+                out.extend(first.to_uppercase());
+                out.push_str(chars.as_str());
+            }
+        } else {
+            out.push_str(w);
+        }
+        if let Some((at, digit)) = numbered {
+            if at == i {
+                out.push(digit as char);
+            }
+        }
     }
     Ok(out)
 }
@@ -181,6 +223,26 @@ mod tests {
     }
 
     #[test]
+    fn passphrase_options_capitalise_and_add_one_digit() {
+        for seed in 0..50 {
+            let opts = PassphraseOptions {
+                words: 5,
+                separator: ".",
+                capitalize: true,
+                include_number: true,
+            };
+            let p = passphrase_from(&opts, &mut counter(seed)).unwrap();
+            let parts: Vec<&str> = p.split('.').collect();
+            assert_eq!(parts.len(), 5);
+            assert!(parts.iter().all(|w| w.chars().next().unwrap().is_ascii_uppercase()));
+            assert_eq!(p.chars().filter(|c| c.is_ascii_digit()).count(), 1);
+        }
+        let plain = passphrase_from(&PassphraseOptions::default(), &mut counter(1)).unwrap();
+        assert_eq!(plain.split('-').count(), 6);
+        assert!(plain.chars().all(|c| c.is_ascii_lowercase() || c == '-'));
+    }
+
+    #[test]
     fn uniform_rejects_the_biased_top_bucket() {
         let zone = u32::MAX - (u32::MAX % 10);
         let mut draws = [zone, zone + 1, 7].into_iter();
@@ -213,7 +275,7 @@ mod tests {
         let a = password_from(&PasswordPolicy::default(), &mut counter(1)).unwrap();
         let b = password_from(&PasswordPolicy::default(), &mut counter(1)).unwrap();
         assert_eq!(*a, *b);
-        let p = passphrase_from(6, " ", &mut counter(3)).unwrap();
+        let p = passphrase_from(&PassphraseOptions { words: 6, separator: " ", ..Default::default() }, &mut counter(3)).unwrap();
         assert_eq!(p.split(' ').count(), 6);
         let list = bip39::Language::English.word_list();
         assert!(p.split(' ').all(|w| list.contains(&w)));

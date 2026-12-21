@@ -33,6 +33,7 @@ mod recipients;
 mod recovery;
 mod session;
 mod store;
+mod trust_store;
 mod tui;
 mod vault;
 mod zalloc;
@@ -85,11 +86,13 @@ struct Cli {
     command: Option<Command>,
 }
 
+const DEFAULT_SERVER_URL: &str = "https://vault.bitwarden.com";
+
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Create an account on a Bitwarden/Vaultwarden server.
     Register {
-        #[arg(long)]
+        #[arg(long, default_value = DEFAULT_SERVER_URL)]
         server: String,
 
         #[arg(long)]
@@ -114,7 +117,7 @@ enum Command {
 
     /// Unlock a server session and cache it for later commands.
     Login {
-        #[arg(long)]
+        #[arg(long, default_value = DEFAULT_SERVER_URL)]
         server: String,
 
         #[arg(long)]
@@ -153,6 +156,13 @@ enum Command {
         /// As for enroll-yubikey: record a slot that needs no touch.
         #[arg(long = "i-accept-this-slot-needs-no-touch")]
         allow_untouched_slot: bool,
+
+        /// Re-wrap even when the new copy would lose a recipient the item has
+        /// (a key this machine has not approved, or a passkey only another
+        /// device can reach); they lose access to it. Without this the item
+        /// is refused and the lost keys named.
+        #[arg(long)]
+        allow_drop: bool,
     },
 
     /// Recover a FIDO2 credential's public key with one touch, for a credential
@@ -248,6 +258,13 @@ enum Command {
         /// `--with brand=Visa --with expMonth=12`.
         #[arg(long = "with", value_name = "FIELD=VALUE", value_parser = parse_field_value)]
         with: Vec<(String, String)>,
+
+        /// Re-wrap even when the new copy would lose a recipient the item has
+        /// (a key this machine has not approved, or a passkey only another
+        /// device can reach); they lose access to it. Without this the item
+        /// is refused and the lost keys named.
+        #[arg(long)]
+        allow_drop: bool,
     },
 
     /// List item names (never their contents).
@@ -350,12 +367,6 @@ enum Command {
         #[arg(long = "i-accept-this-slot-needs-no-touch")]
         allow_untouched_slot: bool,
 
-        /// Publish this X25519 slot with `stanzaVersion: 2` (the
-        /// recipient-bound `piv-x25519-v2` stanza). Only once every client
-        /// that opens your items reads v2; until then items stay v1.
-        #[arg(long)]
-        stanza_v2: bool,
-
         /// Accept an X25519 slot (YubiKey firmware 5.7+). New slots are P-256,
         /// which also sign the browser's per-unwrap proof; an X25519 slot
         /// cannot, and `migrate-piv` later moves its items to a P-256 one.
@@ -396,6 +407,14 @@ enum Command {
         save: bool,
     },
 
+    /// Paper Backup public-key export and hardened PQ key-tree derivation.
+    #[command(subcommand)]
+    Recovery(RecoveryCmd),
+
+    /// Bidirectional QR pairing for cross-device trust and batch re-wrap.
+    #[command(subcommand)]
+    Pair(PairCmd),
+
     /// Delete an item from the server. There is no trash: this is permanent.
     Delete { name: String },
 
@@ -419,10 +438,6 @@ enum Command {
         #[arg(long)]
         all: bool,
 
-        /// Re-encrypt only the items `list` marks `[legacy-wrap]`.
-        #[arg(long)]
-        legacy: bool,
-
         /// With --all, limit to items in this folder.
         #[arg(long)]
         folder: Option<String>,
@@ -433,8 +448,10 @@ enum Command {
 
         /// Proceed under --yes even when re-encrypting would DROP a recipient
         /// this machine cannot wrap to (a browser passkey, an unattached
-        /// authenticator), revoking their access. Without this, --yes refuses
-        /// such a run so a revocation can never happen unattended.
+        /// authenticator, a key not approved here), revoking their access.
+        /// Without this, --yes refuses such a run so a revocation can never
+        /// happen unattended, and an item whose re-wrap would lose a recipient
+        /// it has is skipped and named.
         #[arg(long)]
         allow_revoke: bool,
     },
@@ -522,12 +539,82 @@ enum Command {
 }
 
 #[derive(Subcommand, Debug)]
+enum PairCmd {
+    /// Show this device's pairing QR code, visual match code, and rw-pair://v1 URI.
+    Show {
+        /// Select a specific local recipient id when this device holds more than one.
+        #[arg(long)]
+        id: Option<String>,
+        /// Wait for a peer to scan the QR code and complete 1-scan bidirectional pairing
+        /// (defaults to waiting automatically in an interactive terminal unless `--no-wait` is set).
+        #[arg(long)]
+        wait: bool,
+    },
+
+    /// Verify a peer's rw-pair://v1 URI against the vault registry, approve it, and batch-rewrap readable items.
+    Accept {
+        /// The rw-pair://v1?... URI scanned or pasted from the peer device.
+        uri: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RecoveryCmd {
+    /// Export ONLY the public key (and optional 3-frame rw-pub: QR codes) for a derived PQ child key.
+    ExportPub {
+        /// Hardened derivation purpose ([a-z0-9_-], 1..=32 ASCII chars).
+        #[arg(long, default_value = ragewarden_core::recovery::DEFAULT_RECOVERY_PURPOSE)]
+        purpose: String,
+
+        /// Hardened child key index.
+        #[arg(long, default_value_t = 0)]
+        index: u32,
+
+        /// Optional human-readable label for this exported public key.
+        #[arg(long, default_value = "")]
+        label: String,
+
+        /// Also print 3-frame rw-pub: Unicode ASCII QR codes for offline scanning.
+        #[arg(long)]
+        qr: bool,
+    },
+
+    /// Derive a hardened PQ child identity from the 24-word recovery phrase.
+    Derive {
+        /// Hardened derivation purpose ([a-z0-9_-], 1..=32 ASCII chars).
+        #[arg(long, default_value = ragewarden_core::recovery::DEFAULT_RECOVERY_PURPOSE)]
+        purpose: String,
+
+        /// Hardened child key index.
+        #[arg(long, default_value_t = 0)]
+        index: u32,
+
+        /// Write the derived secret key to this path with 0600 permissions (never printed to stdout).
+        #[arg(long, value_name = "PATH")]
+        out: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum RecipientsCmd {
     /// Show every enrolled recipient, and the ones writes from here skip.
     List,
 
-    /// Forget a recipient here and unpublish it from the registry.
+    /// Forget a recipient here and revoke it in the registry, so no device
+    /// publishes or wraps to it again.
     Remove { id: String },
+
+    /// Keys added to the account that this machine has not approved: they are
+    /// not encrypted to until `approve`.
+    Pending,
+
+    /// Approve a pending key (by id, or 8+ hex digits of its fingerprint) so
+    /// writes from this machine wrap to it. Approve only a key you added.
+    Approve { key: String },
+
+    /// "Not mine": revoke a pending key from the account (asks first; --yes
+    /// skips the question).
+    Reject { key: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -718,6 +805,7 @@ fn run_command(cmd: Command, yes: bool, no_wait: bool) -> Result<i32, commands::
             label,
             from,
             allow_untouched_slot,
+            allow_drop,
         } => {
             run_async(commands::cmd_migrate_piv(
                 slot,
@@ -725,6 +813,7 @@ fn run_command(cmd: Command, yes: bool, no_wait: bool) -> Result<i32, commands::
                 label.as_deref(),
                 from.as_deref(),
                 allow_untouched_slot,
+                allow_drop,
                 yes,
                 no_wait,
             ))?;
@@ -755,7 +844,7 @@ fn run_command(cmd: Command, yes: bool, no_wait: bool) -> Result<i32, commands::
             Ok(0)
         }
         Command::EnrollSoftwareIdentity { plaintext } => {
-            commands::cmd_enroll_software_identity(plaintext)?;
+            run_async(commands::cmd_enroll_software_identity_async(plaintext))?;
             Ok(0)
         }
         Command::ProtectIdentity => {
@@ -775,6 +864,7 @@ fn run_command(cmd: Command, yes: bool, no_wait: bool) -> Result<i32, commands::
             field,
             protect,
             with,
+            allow_drop,
         } => {
             let spec = generate.then(|| gen_args.to_generate());
             let login_args = username.is_some() || !urls.is_empty();
@@ -802,6 +892,7 @@ fn run_command(cmd: Command, yes: bool, no_wait: bool) -> Result<i32, commands::
                 field: field.as_deref(),
                 protect,
                 with,
+                allow_drop,
                 yes,
                 no_wait,
             }))?;
@@ -861,7 +952,6 @@ fn run_command(cmd: Command, yes: bool, no_wait: bool) -> Result<i32, commands::
             label,
             public_key,
             allow_untouched_slot,
-            stanza_v2,
             x25519,
         } => {
             run_async(commands::cmd_enroll_yubikey(
@@ -870,7 +960,6 @@ fn run_command(cmd: Command, yes: bool, no_wait: bool) -> Result<i32, commands::
                 public_key.as_deref(),
                 no_wait,
                 allow_untouched_slot,
-                stanza_v2,
                 x25519,
             ))?;
             Ok(0)
@@ -891,7 +980,32 @@ fn run_command(cmd: Command, yes: bool, no_wait: bool) -> Result<i32, commands::
             Ok(0)
         }
         Command::Recover { save } => {
-            commands::cmd_recover(save)?;
+            run_async(commands::cmd_recover_async(save))?;
+            Ok(0)
+        }
+        Command::Recovery(RecoveryCmd::ExportPub {
+            purpose,
+            index,
+            label,
+            qr,
+        }) => {
+            commands::cmd_recovery_export_pub(&purpose, index, &label, qr)?;
+            Ok(0)
+        }
+        Command::Recovery(RecoveryCmd::Derive {
+            purpose,
+            index,
+            out,
+        }) => {
+            commands::cmd_recovery_derive(&purpose, index, out.as_deref())?;
+            Ok(0)
+        }
+        Command::Pair(PairCmd::Show { id, wait }) => {
+            run_async(commands::cmd_pair_show(id.as_deref(), wait, no_wait))?;
+            Ok(0)
+        }
+        Command::Pair(PairCmd::Accept { uri }) => {
+            run_async(commands::cmd_pair_accept(&uri, no_wait))?;
             Ok(0)
         }
         Command::Delete { name } => {
@@ -922,10 +1036,21 @@ fn run_command(cmd: Command, yes: bool, no_wait: bool) -> Result<i32, commands::
             run_async(commands::cmd_recipients_remove(&id))?;
             Ok(0)
         }
+        Command::Recipients(RecipientsCmd::Pending) => {
+            run_async(commands::cmd_recipients_pending())?;
+            Ok(0)
+        }
+        Command::Recipients(RecipientsCmd::Approve { key }) => {
+            run_async(commands::cmd_recipients_approve(&key))?;
+            Ok(0)
+        }
+        Command::Recipients(RecipientsCmd::Reject { key }) => {
+            run_async(commands::cmd_recipients_reject(&key, yes))?;
+            Ok(0)
+        }
         Command::Reencrypt {
             name,
             all,
-            legacy,
             folder,
             only,
             allow_revoke,
@@ -933,7 +1058,6 @@ fn run_command(cmd: Command, yes: bool, no_wait: bool) -> Result<i32, commands::
             run_async(commands::cmd_reencrypt(
                 name.as_deref(),
                 all,
-                legacy,
                 folder.as_deref(),
                 only.as_deref(),
                 allow_revoke,

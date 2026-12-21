@@ -1,5 +1,6 @@
 package ragewarden.ragedroid.ui
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,6 +11,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.test.core.app.ApplicationProvider
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule
@@ -17,6 +19,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import ragewarden.ragedroid.R
 import ragewarden.ragedroid.model.Recipient
 import ragewarden.ragedroid.model.VaultItem
 import ragewarden.ragedroid.ui.screens.RecipientDetailScreen
@@ -56,9 +59,11 @@ class RecipientDetailCoverageTest {
     @get:Rule
     val composeRule = createComposeRule()
 
+    private val context: Context get() = ApplicationProvider.getApplicationContext()
+
     private val yubi = DescriptorFixture.yubiKey("Maya YubiKey", 0x07)
     private val spare = DescriptorFixture.yubiKey("Spare YubiKey", 0x21)
-    private val box = DescriptorFixture.strongBox("Pixel StrongBox", "ragewarden-keystore-fixture")
+    private val box = DescriptorFixture.devicePq("Pixel PQ", "ragewarden-device-pq-fixture")
 
     @After
     fun clearBackend() {
@@ -78,14 +83,8 @@ class RecipientDetailCoverageTest {
         composeRule.waitForIdle()
     }
 
-    /**
-     * The revoke sheet quotes the coverage count in words ("The 7 items already
-     * wrapped to it"), which is the one place the number appears unambiguously
-     * -- the meter renders it as a bare "7" that no query can tell apart from any
-     * other 7 on the page.
-     */
     private fun openRevokeSheet() {
-        composeRule.onNodeWithText("Revoke this recipient").performScrollTo().performClick()
+        composeRule.onNodeWithText(context.getString(R.string.revoke_this_recipient)).performScrollTo().performClick()
         composeRule.waitForIdle()
     }
 
@@ -104,29 +103,21 @@ class RecipientDetailCoverageTest {
         val vault = covered + elsewhere + listOf(DescriptorFixture.plainItem("Family WiFi"))
         render(yubi.ui, vault)
 
-        // Header count: rendered only when the list runs past the six rows shown.
-        composeRule.onNodeWithText("7 items").assertExists()
-        composeRule.onNodeWithText("+ 1 more").assertExists()
-        composeRule.onNodeWithText(" of 9 protected items").assertExists()
+        composeRule.onNodeWithText(context.getString(R.string.items, 7)).assertExists()
+        composeRule.onNodeWithText(context.getString(R.string.more, 1)).assertExists()
+        composeRule.onNodeWithText(context.getString(R.string.of_protected_items, 9)).assertExists()
 
         covered.take(6).forEach { composeRule.onNodeWithText(it.name).assertExists() }
         elsewhere.forEach { composeRule.onNodeWithText(it.name).assertDoesNotExist() }
         composeRule.onNodeWithText("Family WiFi").assertDoesNotExist()
 
-        // Not "no item is protected for this key yet", which is what a screen
-        // comparing ids against descriptors said about every key ever enrolled.
-        composeRule.onNodeWithText("No item is protected for this key yet. Re-encrypt items to add it.")
+        composeRule.onNodeWithText(context.getString(R.string.no_item_is_protected_for_this))
             .assertDoesNotExist()
 
         openRevokeSheet()
-        assertSheetSays("The 7 items already protected with it")
+        assertSheetSays(context.resources.getQuantityString(R.plurals.items_already_protected_with_it, 7, 7))
     }
 
-    /**
-     * SOLE means "rotating this item away from this recipient makes it
-     * unopenable" -- one stanza in the header, and it is this key's. It is the
-     * loudest warning on the screen and it had never been shown to anyone.
-     */
     @Test
     fun the_sole_recipient_of_an_item_is_badged_as_such() {
         val solo = DescriptorFixture.protectedItem(
@@ -143,24 +134,16 @@ class RecipientDetailCoverageTest {
 
         composeRule.onNodeWithText("Solo Cipher").assertExists()
         composeRule.onNodeWithText("Shared Cipher").assertExists()
-        // Row subtitles, so the badge below is pinned to a row of known arity
-        // rather than to whichever row happened to render first.
-        composeRule.onNodeWithText("Work · 1 recipients").assertExists()
-        composeRule.onNodeWithText("Infra · 2 recipients").assertExists()
+        composeRule.onNodeWithText(context.getString(R.string.recipients, "Work", 1)).assertExists()
+        composeRule.onNodeWithText(context.getString(R.string.recipients, "Infra", 2)).assertExists()
 
-        composeRule.onAllNodesWithText("SOLE").assertCountEquals(1)
+        composeRule.onAllNodesWithText(context.getString(R.string.sole)).assertCountEquals(1)
 
-        composeRule.onNodeWithText("This recipient can decrypt every protected item.").assertExists()
+        composeRule.onNodeWithText(context.getString(R.string.this_recipient_can_decrypt_every_protected)).assertExists()
         openRevokeSheet()
-        assertSheetSays("The 2 items already protected with it")
+        assertSheetSays(context.resources.getQuantityString(R.plurals.items_already_protected_with_it, 2, 2))
     }
 
-    /**
-     * The control, and the reason the two tests above are not merely "something
-     * rendered": `spare` is a real, enrolled hardware key that this vault has
-     * never been encrypted to, so an empty list and a zero count are *correct*
-     * here -- and are exactly what the broken screen produced for every key.
-     */
     @Test
     fun a_key_that_opens_nothing_is_shown_as_covering_nothing() {
         val vault = listOf(
@@ -170,26 +153,15 @@ class RecipientDetailCoverageTest {
         )
         render(spare.ui, vault)
 
-        composeRule
-            .onNodeWithText("No items use this key yet. It is added the next time items are re-encrypted.")
-            .assertExists()
-        composeRule.onNodeWithText("No item is protected for this key yet. Re-encrypt items to add it.")
-            .assertExists()
-        composeRule.onNodeWithText(" of 3 protected items").assertExists()
-        composeRule.onAllNodesWithText("SOLE").assertCountEquals(0)
+        composeRule.onAllNodesWithText(context.getString(R.string.no_items_use_this_key_yet)).assertCountEquals(2)
+        composeRule.onNodeWithText(context.getString(R.string.of_protected_items, 3)).assertExists()
+        composeRule.onAllNodesWithText(context.getString(R.string.sole)).assertCountEquals(0)
         composeRule.onNodeWithText("Solo Cipher").assertDoesNotExist()
 
         openRevokeSheet()
-        assertSheetSays("The 0 items already protected with it")
+        assertSheetSays(context.resources.getQuantityString(R.plurals.items_already_protected_with_it, 0, 0))
     }
 
-    /**
-     * A software or paper key's X25519 stanza carries only the ephemeral share,
-     * so no header can name it and its coverage is *unknowable*, not zero.
-     * Saying "0 of 3" about a paper key that may open everything is the same
-     * class of lie as the id/descriptor mismatch, so the screen refuses to say
-     * it -- and the revoke copy drops the number rather than quoting a zero.
-     */
     @Test
     fun an_unnameable_key_reports_unknowable_coverage_not_zero() {
         val paper = DescriptorFixture.software("Paper recovery")
@@ -208,20 +180,16 @@ class RecipientDetailCoverageTest {
         }
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithText(
-            "Items protected with this key can't be listed: an item does not " +
-                "record which key of this kind can open it.",
-        ).assertExists()
-        composeRule.onNodeWithText(
-            "Items do not record this kind of key, so coverage can't be counted " +
-                "from here. It may well open every item.",
-        ).assertExists()
-        composeRule.onNodeWithText("No item is protected for this key yet. Re-encrypt items to add it.")
+        composeRule.onNodeWithText(context.getString(R.string.items_protected_with_this_key_can)).assertExists()
+        composeRule.onNodeWithText(context.getString(R.string.items_do_not_record_this_kind)).assertExists()
+        composeRule.onNodeWithText(context.getString(R.string.no_item_is_protected_for_this))
             .assertDoesNotExist()
 
         openRevokeSheet()
-        assertSheetSays("Items already protected with it stay readable by it until each one is re-encrypted, so")
-        composeRule.onNodeWithText("The 0 items already protected with it", substring = true)
-            .assertDoesNotExist()
+        assertSheetSays(context.getString(R.string.items_already_protected_with_it))
+        composeRule.onNodeWithText(
+            context.resources.getQuantityString(R.plurals.items_already_protected_with_it, 0, 0),
+            substring = true,
+        ).assertDoesNotExist()
     }
 }

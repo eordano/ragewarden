@@ -32,12 +32,15 @@ import ragewarden.ragedroid.data.VaultBridge
 import ragewarden.ragedroid.data.audit.AuditAction
 import ragewarden.ragedroid.data.audit.AuditFeed
 import ragewarden.ragedroid.model.RecipientKind
+import ragewarden.ragedroid.identities.HybridPqUtil
 import ragewarden.ragedroid.identities.YubiKeyX25519UnsupportedException
-import ragewarden.ragedroid.identities.enrollKeystoreIdentity
+import ragewarden.ragedroid.identities.enrollDevicePqIdentity
 import ragewarden.ragedroid.identities.enrollPasskeyWithPrf
 import ragewarden.ragedroid.identities.enrollYubiKeyPiv
 import ragewarden.ragedroid.identities.isStrongBoxAvailable
+import ragewarden.ragedroid.jni.RageNative
 import ragewarden.ragedroid.ui.uiString
+import java.util.UUID
 
 private const val TAG = "AddRecipientViewModel"
 
@@ -47,6 +50,12 @@ enum class EnrollKind(
     val recipientKind: RecipientKind,
     val singleton: Boolean,
 ) {
+    DevicePq(
+        title = R.string.this_phone_device_pq,
+        desc = R.string.device_pq_desc,
+        recipientKind = RecipientKind.DevicePq,
+        singleton = true,
+    ),
     YubiKey(
         title = R.string.yubikey_piv_slot,
         desc = R.string.x25519_keypair_on_the_device_identical,
@@ -59,23 +68,24 @@ enum class EnrollKind(
         recipientKind = RecipientKind.PasskeyPrf,
         singleton = false,
     ),
-    StrongBox(
-        title = R.string.this_phone_strongbox,
-        desc = R.string.tee_backed_key_convenient_but_tied,
-        recipientKind = RecipientKind.StrongBox,
-        singleton = true,
-    ),
     Recovery(
         title = R.string.paper_recovery_identity,
         desc = R.string.paper_recovery_desc,
         recipientKind = RecipientKind.Recovery,
         singleton = true,
     ),
+    BackupPublicKey(
+        title = R.string.backup_pubkey_title,
+        desc = R.string.backup_pubkey_desc,
+        recipientKind = RecipientKind.Recovery,
+        singleton = false,
+    ),
 }
 
 sealed interface AddRecipientPhase {
     object Picker : AddRecipientPhase
     object Listening : AddRecipientPhase
+    object BackupPubkeyImport : AddRecipientPhase
     object Found : AddRecipientPhase
     object Done : AddRecipientPhase
     /** [title] and [detailRes] are string resources; [detail] is text from the failure itself. */
@@ -104,6 +114,7 @@ data class AddRecipientUiState(
 sealed interface AddRecipientAction {
     data class PickKind(val kind: EnrollKind, val activity: FragmentActivity) : AddRecipientAction
     data class SubmitPin(val pin: CharArray, val activity: FragmentActivity) : AddRecipientAction
+    data class ImportBackupPubkey(val armoredPubkey: String, val label: String) : AddRecipientAction
     object CancelEnrollment : AddRecipientAction
     /** Generate the Keystore key without user authentication, after [AddRecipientUiState.unboundKeyConsentOpen]. */
     object ConfirmUnboundKey : AddRecipientAction
@@ -139,12 +150,13 @@ class AddRecipientViewModel @Inject constructor(
         when (action) {
             is AddRecipientAction.PickKind -> handlePickKind(action.kind, action.activity)
             is AddRecipientAction.SubmitPin -> handleSubmitPin(action.pin, action.activity)
+            is AddRecipientAction.ImportBackupPubkey -> handleImportBackupPubkey(action.armoredPubkey, action.label)
             AddRecipientAction.CancelEnrollment -> handleCancel()
             AddRecipientAction.Retry -> handleRetry()
             AddRecipientAction.Back -> handleBack()
             AddRecipientAction.ConfirmUnboundKey -> {
                 _state.value = _state.value.copy(unboundKeyConsentOpen = false, phase = AddRecipientPhase.Listening)
-                launchStrongBox(allowUnbound = true)
+                launchDevicePq(allowUnbound = true)
             }
             AddRecipientAction.DeclineUnboundKey ->
                 _state.value = _state.value.copy(unboundKeyConsentOpen = false, phase = AddRecipientPhase.Picker, pickedKind = null)
@@ -154,9 +166,16 @@ class AddRecipientViewModel @Inject constructor(
     /** Whether a Keystore key can be bound to user authentication here; replaced in tests. */
     internal var authBindable: () -> Boolean = { ragewarden.ragedroid.identities.isBiometricEnrollable(appContext) }
 
-    /** Generates the Keystore key; replaced in tests, which have no AndroidKeyStore. */
+    /** Generates the Keystore-sealed PQ device key; replaced in tests, which have no AndroidKeyStore. */
     internal var keystoreEnroll: suspend (displayName: String, useStrongBox: Boolean, requireBiometric: Boolean) -> StoredRecipient =
-        { name, strongBox, biometric -> enrollKeystoreIdentity(displayName = name, useStrongBox = strongBox, requireBiometric = biometric).first }
+        { name, strongBox, biometric ->
+            enrollDevicePqIdentity(
+                displayName = name,
+                activity = activityRef.get(),
+                useStrongBox = strongBox,
+                requireBiometric = biometric,
+            ).first
+        }
 
     private fun handlePickKind(kind: EnrollKind, activity: FragmentActivity) {
         activityRef = WeakReference(activity)
@@ -165,6 +184,14 @@ class AddRecipientViewModel @Inject constructor(
             return
         }
         enrollJob?.cancel()
+        if (kind == EnrollKind.BackupPublicKey) {
+            _state.value = _state.value.copy(
+                pickedKind = kind,
+                phase = AddRecipientPhase.BackupPubkeyImport,
+                pinPromptOpen = false,
+            )
+            return
+        }
         _state.value = _state.value.copy(
             pickedKind = kind,
             phase = AddRecipientPhase.Listening,
@@ -173,10 +200,58 @@ class AddRecipientViewModel @Inject constructor(
         startEnrollment(kind, activity)
     }
 
+    private fun handleImportBackupPubkey(armoredPubkey: String, label: String) {
+        val trimmed = armoredPubkey.trim()
+        val validationError = validateBackupPubkey(trimmed)
+        if (validationError != null) {
+            _events.trySend(AddRecipientEvent.Toast(validationError))
+            return
+        }
+        enrollJob?.cancel()
+        _state.value = _state.value.copy(phase = AddRecipientPhase.Listening)
+        enrollJob = viewModelScope.launch {
+            val result = safeRun {
+                // Double-check with native validator when JNI is loaded.
+                runCatching { RageNative.validateHybridPqPubkey(trimmed) }.onFailure { t ->
+                    if (t !is UnsatisfiedLinkError) throw t
+                }
+                val now = System.currentTimeMillis()
+                StoredRecipient(
+                    id = UUID.randomUUID().toString(),
+                    kind = RecipientKind.Recovery,
+                    displayName = label.trim().ifEmpty { uiString(R.string.backup_pubkey_default_label) },
+                    createdAt = now,
+                    lastUsedAt = now,
+                    defaultEncrypt = true,
+                    recoveryArmoredPubkey = trimmed,
+                )
+            }
+            result.onSuccess { recipient ->
+                persist(recipient)
+                _state.value = _state.value.copy(phase = AddRecipientPhase.Done)
+            }.onFailure { e ->
+                applyFailure(EnrollKind.BackupPublicKey, e)
+            }
+        }
+    }
+
+    internal fun validateBackupPubkey(input: String): String? {
+        val s = input.trim()
+        if (s.isEmpty()) return uiString(R.string.backup_pubkey_empty)
+        if (HybridPqUtil.isClassicalAgeX25519(s)) return uiString(R.string.backup_pubkey_classical_refused)
+        if (HybridPqUtil.isForbiddenMlkem768(s)) return uiString(R.string.backup_pubkey_mlkem768_refused)
+        if (!HybridPqUtil.isValidPubkey(s)) return uiString(R.string.backup_pubkey_invalid)
+        return null
+    }
+
     private fun handleRetry() {
         val current = _state.value
         val kind = current.pickedKind ?: return
         enrollJob?.cancel()
+        if (kind == EnrollKind.BackupPublicKey) {
+            _state.value = current.copy(phase = AddRecipientPhase.BackupPubkeyImport)
+            return
+        }
         _state.value = current.copy(
             phase = AddRecipientPhase.Listening,
             retryNonce = current.retryNonce + 1,
@@ -187,8 +262,8 @@ class AddRecipientViewModel @Inject constructor(
 
     private fun startEnrollment(kind: EnrollKind, activityHint: FragmentActivity?) {
         when (kind) {
-            EnrollKind.StrongBox -> if (authBindable()) {
-                launchStrongBox(allowUnbound = false)
+            EnrollKind.DevicePq -> if (authBindable()) {
+                launchDevicePq(allowUnbound = false)
             } else {
                 _state.value = _state.value.copy(unboundKeyConsentOpen = true, phase = AddRecipientPhase.Picker)
             }
@@ -221,21 +296,19 @@ class AddRecipientViewModel @Inject constructor(
                     launchFido2(activityHint)
                 }
             }
-            EnrollKind.Recovery -> Unit
+            EnrollKind.Recovery, EnrollKind.BackupPublicKey -> Unit
         }
     }
 
-    private fun launchStrongBox(allowUnbound: Boolean) {
+    private fun launchDevicePq(allowUnbound: Boolean) {
         enrollJob = viewModelScope.launch {
             val result = safeRun {
                 val biometric = authBindable()
                 check(biometric || allowUnbound) { "an unbound Keystore key needs the user's consent first" }
                 val useStrongBox = runCatching { isStrongBoxAvailable(appContext) }.getOrDefault(false)
-                // Named for what protects it: a key with no user authentication
-                // is not "StrongBox" in any sense a user would rely on.
                 val displayName = when {
                     !biometric -> uiString(R.string.this_phone_no_confirmation)
-                    useStrongBox -> uiString(R.string.this_phone_strongbox)
+                    useStrongBox -> uiString(R.string.this_phone_device_pq)
                     else -> uiString(R.string.this_phone_tee)
                 }
                 keystoreEnroll(displayName, useStrongBox, biometric).copy(defaultEncrypt = biometric)
@@ -247,13 +320,13 @@ class AddRecipientViewModel @Inject constructor(
                 } catch (ce: CancellationException) {
                     Log.w(
                         TAG,
-                        "Cancelled before persisting Keystore recipient ${recipient.id} " +
-                            "(handle=${recipient.keystoreHandle}); orphan key may remain in AndroidKeyStore.",
+                        "Cancelled before persisting DevicePq recipient ${recipient.id} " +
+                            "(alias=${recipient.keystoreAlias}); orphan key may remain in AndroidKeyStore.",
                     )
                     throw ce
                 }
             }.onFailure { e ->
-                applyFailure(EnrollKind.StrongBox, e)
+                applyFailure(EnrollKind.DevicePq, e)
             }
         }
     }

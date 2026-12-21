@@ -35,7 +35,9 @@ export function checkReceiptShape(receipt, { allowMock }) {
     }
 }
 
-export async function verifyReceipt(receipt, { allowMock, request = null, publicKeys = {} }) {
+export async function verifyReceipt(receipt, {
+    allowMock, request = null, publicKeys = {},
+}) {
     checkReceiptShape(receipt, { allowMock });
     if (receipt.mock === true) return { mock: true, signatureVerified: false };
     if (request && !samePurpose(receipt.purpose, request)) {
@@ -50,11 +52,24 @@ export async function verifyReceipt(receipt, { allowMock, request = null, public
     }
     await checkClientData(b64ToBytes(receipt.clientDataJSON), receipt.purpose);
     const flags = authenticatorFlags(b64ToBytes(receipt.authenticatorData));
+    if (!flags.known) {
+        throw new Error('WebAuthn receipt authenticatorData is malformed or truncated -- refusing');
+    }
     if (!flags.userPresent || !flags.userVerified) {
         throw new Error('WebAuthn receipt authenticatorData lacks user presence or verification');
     }
-    const pk = publicKeys[receipt.credentialIdB64];
-    if (!pk || !pk.spkiB64) return { mock: false, signatureVerified: false };
+    const credId = typeof receipt.credentialIdB64 === 'string' ? receipt.credentialIdB64 : '';
+    const hasEntry = credId.length > 0
+        && publicKeys != null
+        && typeof publicKeys === 'object'
+        && Object.prototype.hasOwnProperty.call(publicKeys, credId);
+    const pk = hasEntry ? publicKeys[credId] : null;
+    if (hasEntry && (!pk || typeof pk.spkiB64 !== 'string' || pk.spkiB64.length === 0)) {
+        throw new Error('WebAuthn receipt credential entry has no public key -- refusing');
+    }
+    if (!pk) {
+        throw new Error('WebAuthn receipt cannot be verified: credential public key is unknown -- refusing');
+    }
     const ok = await verifyAssertionSignature({
         publicKeySpki: pk.spkiB64,
         alg: pk.alg,

@@ -21,7 +21,6 @@ export function requestServerPermission(serverUrl, api = permissionsApi()) {
     });
 }
 
-/** The origin the session talks to, when this profile has not granted it. */
 export async function missingServerOrigin(sessionBlob, api = permissionsApi()) {
     if (!sessionBlob || !api || !api.contains) return null;
     let origin;

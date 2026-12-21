@@ -4,12 +4,6 @@ import { fileURLToPath } from 'node:url';
 import type { BrowserContext, Page } from '@playwright/test';
 import { test, expect, attachAuthenticator, signIn, waitForBootstrap } from './fixtures';
 
-/*
- * I14: a passkey made for ragewarden.decent.foundation -- the phone's -- opens
- * an item in this browser through the relay page. The page is the real
- * relay/ source, served on its real origin by route interception with the
- * headers vpnhead sends; the phone is a virtual authenticator on that tab.
- */
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const RELAY_DIR = resolve(__dirname, '..', '..', '..', 'relay');
 const RP_ID = 'ragewarden.decent.foundation';
@@ -36,7 +30,6 @@ async function serveRelay(context: BrowserContext) {
 
 type Phone = { idB64: string; idHex: string; spkiB64: string; saltB64: string; saltHex: string; prfB64: string };
 
-/** What RageDroid does at enrolment: a passkey for the rp id, its public key and one PRF output. */
 async function enrolPhonePasskey(relay: Page): Promise<Phone> {
   return relay.evaluate(async (rpId) => {
     const b64 = (b: ArrayBuffer | Uint8Array) => btoa(String.fromCharCode(...new Uint8Array(b)));
@@ -70,7 +63,6 @@ async function worker(context: BrowserContext) {
 test('a phone passkey opens an item in this browser through the relay page, bound to that reveal', async ({ context, popupUrl, vaultwardenUrl }) => {
   test.setTimeout(180_000);
   await serveRelay(context);
-  // No passkey and no software identity here: only the phone can open the item.
   const { page } = await signIn(context, popupUrl, vaultwardenUrl);
 
   const relay = await context.newPage();

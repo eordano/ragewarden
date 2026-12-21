@@ -34,7 +34,7 @@ class PasskeyIdentity(
         stanzaBody: ByteArray,
     ): ByteArray? {
         if (stanzaTag != StanzaTags.WEBAUTHN_PRF_V1) return null
-        // 3 args = pre-wrap-salt blobs, 4 = current. See StanzaTags.isPrfArity.
+        // Current 4-arg (wrap-salt) format only; 3-arg legacy stanzas are retired. See StanzaTags.isPrfArity.
         if (!StanzaTags.isPrfArity(stanzaArgs.size)) return null
         val stanzaCred = runCatching { StanzaCrypto.b64UrlDecode(stanzaArgs[0]) }.getOrNull() ?: return null
         if (!stanzaCred.contentEquals(credentialId)) return null

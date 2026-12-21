@@ -30,15 +30,28 @@ async function launchWith(dist: string): Promise<BrowserContext> {
   const userDataDir = mkdtempSync(join(tmpdir(), 'ragewarden-pw-'));
   return chromium.launchPersistentContext(userDataDir, {
     headless: false,
+    slowMo: slowMo(),
     executablePath: resolveChromiumExecutable(),
     args: [
-      '--headless=new',
+      ...windowArgs(),
       `--disable-extensions-except=${dist}`,
       `--load-extension=${dist}`,
       '--no-sandbox',
       '--disable-gpu',
     ],
   });
+}
+
+export function windowArgs(): string[] {
+  if (!process.env.RAGEWARDEN_HEADED) return ['--headless=new'];
+  const args = ['--window-size=1300,820', '--window-position=0,0'];
+  if (process.env.WAYLAND_DISPLAY) args.push('--ozone-platform=wayland');
+  return args;
+}
+
+export function slowMo(): number | undefined {
+  const n = Number(process.env.RAGEWARDEN_SLOWMO || '');
+  return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
 function resolveChromiumExecutable(): string | undefined {
@@ -67,9 +80,10 @@ export const test = base.extend<Fixtures>({
     const executablePath = resolveChromiumExecutable();
     const ctx = await chromium.launchPersistentContext(userDataDir, {
       headless: false,
+      slowMo: slowMo(),
       executablePath,
       args: [
-        '--headless=new',
+        ...windowArgs(),
         `--disable-extensions-except=${EXTENSION_DIST}`,
         `--load-extension=${EXTENSION_DIST}`,
         '--no-sandbox',
@@ -137,7 +151,7 @@ export async function fillOnboarding(
   await page.waitForSelector('.ragewarden-onb-root');
   if (opts.mode === 'register') {
     await page.click('.ragewarden-onb-toggle button');
-    await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Create a Bitwarden account');
+    await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Create account');
   }
   const inputs = page.locator('.ragewarden-onb-card input');
   await inputs.nth(0).fill(opts.server);
@@ -150,7 +164,7 @@ export async function fillOnboarding(
 
   if (opts.dismissProtectionWizard !== false) {
     const wizardTitle = page.locator('.ragewarden-onb-card h1', {
-      hasText: 'Set up Ragewarden protection',
+      hasText: 'Enroll passkey',
     });
     try {
       await wizardTitle.waitFor({ state: 'visible', timeout: 15_000 });
@@ -158,15 +172,11 @@ export async function fillOnboarding(
       return;
     }
     await page.click('.ragewarden-onb-secondary');
-    await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Not protected yet');
+    await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Master password only');
     await page.click('.ragewarden-onb-secondary');
   }
 }
 
-/**
- * Remove every Recovery entry from the registry, for specs that assert the exact
- * wrap set of a write and do not want the wizard's paper recipient in it.
- */
 export async function dropRecoveryRecipients(page: Page): Promise<void> {
   await page.evaluate(async () => {
     const w = window as unknown as { RagewardenVault: {
@@ -179,9 +189,10 @@ export async function dropRecoveryRecipients(page: Page): Promise<void> {
   });
 }
 
-/** Type the three requested words of the phrase shown in the wizard and confirm. */
 export async function confirmWizardPhrase(page: Page): Promise<string> {
   const words = await page.locator('.ragewarden-onb-phrase li').allTextContents();
+  await page.click('.ragewarden-onb-primary');
+  await expect(page.locator('.ragewarden-onb-phrase'), 'the check hides the words').toHaveCount(0);
   const labels = await page.locator('.ragewarden-onb-card .ragewarden-onb-field span').allTextContents();
   const inputs = page.locator('.ragewarden-onb-card .ragewarden-onb-field input');
   for (let n = 0; n < labels.length; n++) {
@@ -192,14 +203,10 @@ export async function confirmWizardPhrase(page: Page): Promise<string> {
   return words.map(w => w.trim()).join(' ');
 }
 
-/**
- * After the first passkey: skip the backup passkey, which makes the paper step
- * mandatory, and complete it. Returns the phrase.
- */
 export async function finishWizardWithPaper(page: Page): Promise<string> {
-  await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Add a backup passkey');
+  await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Backup key');
   await page.click('.ragewarden-onb-secondary');
-  await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Write down your recovery phrase');
+  await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Write on paper');
   return confirmWizardPhrase(page);
 }
 
@@ -212,6 +219,10 @@ export async function waitForBootstrap(page: Page): Promise<void> {
       }),
     { timeout: 60_000, intervals: [200, 500, 1000] },
   ).toBe(true);
+  await page.evaluate(async () => {
+    const w = window as unknown as { RagewardenVault?: { whenSynced?: () => Promise<void> } };
+    if (w.RagewardenVault?.whenSynced) await w.RagewardenVault.whenSynced();
+  });
 }
 
 export function randomSuffix(): string {
@@ -229,7 +240,6 @@ export async function attachAuthenticator(page: Page): Promise<void> {
   });
 }
 
-/** A fresh account in a new popup page; with `passkey`, through the wizard's passkey and paper steps. */
 export async function signIn(context: BrowserContext, popupUrl: string, server: string, opts: { passkey?: boolean } = {}) {
   const page = await context.newPage();
   if (opts.passkey) await attachAuthenticator(page);
@@ -240,7 +250,7 @@ export async function signIn(context: BrowserContext, popupUrl: string, server: 
     dismissProtectionWizard: !opts.passkey,
   });
   if (opts.passkey) {
-    await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Set up Ragewarden protection');
+    await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Enroll passkey');
     await page.click('.ragewarden-onb-primary');
     await finishWizardWithPaper(page);
   }

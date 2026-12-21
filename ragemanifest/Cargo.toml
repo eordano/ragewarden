@@ -12,9 +12,6 @@ description = "Ragewarden browser extension WASM core"
 name = "ragemanifest"
 crate-type = ["cdylib", "rlib"]
 
-[dev-dependencies]
-age = { workspace = true }
-
 [dependencies]
 ragewarden-core = { workspace = true }
 zeroize = { workspace = true }
@@ -26,11 +23,10 @@ base64 = { workspace = true }
 async-trait = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "=0.2.127"
-wasm-bindgen-futures = "=0.4.77"
-js-sys = "=0.3.104"
-age-core = { workspace = true }
-web-sys = { version = "=0.3.104", features = [
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+js-sys = "=0.3.107"
+web-sys = { version = "=0.3.107", features = [
     "Headers",
     "Request",
     "RequestInit",
@@ -41,16 +37,14 @@ web-sys = { version = "=0.3.104", features = [
 ] }
 
 send_wrapper = { version = "0.6", features = ["futures"] }
-age = { workspace = true }
 
 getrandom = { version = "0.4", features = ["wasm_js"] }
-getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 
 uuid = { workspace = true, features = ["js"] }
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = [
-    "-O",
+    "-Oz",
     "--enable-bulk-memory",
     "--enable-nontrapping-float-to-int",
     "--enable-sign-ext",

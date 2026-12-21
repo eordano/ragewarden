@@ -4,7 +4,7 @@ use jni::strings::{JNIStr, JNIString};
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use jni::sys::{jbyteArray, jint, jobject};
+use jni::sys::{JNI_FALSE, jboolean, jbyteArray, jint, jobject};
 use jni::{AttachGuard, Env, EnvUnowned, jni_str};
 
 #[derive(Debug)]
@@ -55,6 +55,12 @@ impl JniDefault for jobject {
 impl JniDefault for jint {
     fn jni_default() -> Self {
         0
+    }
+}
+
+impl JniDefault for jboolean {
+    fn jni_default() -> Self {
+        JNI_FALSE
     }
 }
 

@@ -12,7 +12,7 @@ test('onboarding registers, logs in, exposes RagewardenVault, dispatches vault-u
 
   await page.goto(popupUrl);
 
-  await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Sign in to Bitwarden');
+  await expect(page.locator('.ragewarden-onb-card h1')).toHaveText('Sign in');
 
   const suffix = randomSuffix();
   const email = `e2e-${suffix}@ragewarden.test`;

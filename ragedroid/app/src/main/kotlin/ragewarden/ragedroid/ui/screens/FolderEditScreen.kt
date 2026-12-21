@@ -55,20 +55,10 @@ import ragewarden.ragedroid.ui.components.ButtonVariant
 import ragewarden.ragedroid.ui.components.Field
 import ragewarden.ragedroid.ui.components.RageButton
 import ragewarden.ragedroid.ui.components.TextInput
+import ragewarden.ragedroid.ui.theme.FolderPalette
 import ragewarden.ragedroid.ui.theme.RageType
 import ragewarden.ragedroid.ui.theme.rageColors
 import ragewarden.ragedroid.ui.uiString
-
-private val FOLDER_PALETTE: ImmutableList<Color> = persistentListOf(
-    Color(0xFFC8552B),
-    Color(0xFF6B8E5A),
-    Color(0xFF3A6B8E),
-    Color(0xFFB57A2A),
-    Color(0xFF8C7B6B),
-    Color(0xFF7C5A8E),
-    Color(0xFFC99A3F),
-    Color(0xFF5A8E8E),
-)
 
 private val FolderFooterStyle = RageType.sansBody.copy(fontSize = 11.5.sp, lineHeight = 17.sp)
 
@@ -90,7 +80,7 @@ fun FolderEditScreen(
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
     var name by remember(existing?.id) { mutableStateOf(existing?.name ?: "") }
-    var color by remember(existing?.id) { mutableStateOf(existing?.color ?: FOLDER_PALETTE[0]) }
+    var color by remember(existing?.id) { mutableStateOf(existing?.color ?: FolderPalette[0]) }
     fun toast(msg: String) {
         Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
     }
@@ -149,7 +139,7 @@ fun FolderEditScreen(
                     Icon(
                         imageVector = Icons.Outlined.Folder,
                         contentDescription = null,
-                        tint = Color(0xFFFAF6EE),
+                        tint = c.onFilled,
                         modifier = Modifier.size(36.dp),
                     )
                 }
@@ -165,7 +155,7 @@ fun FolderEditScreen(
 
             Field(label = stringResource(R.string.colour)) {
                 ColorSwatchGrid(
-                    palette = FOLDER_PALETTE,
+                    palette = FolderPalette,
                     selected = color,
                     onPick = { color = it },
                 )

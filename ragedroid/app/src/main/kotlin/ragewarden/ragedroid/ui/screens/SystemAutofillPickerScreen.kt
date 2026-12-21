@@ -74,7 +74,7 @@ fun SystemAutofillPickerScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0x66000000)),
+            .background(c.backdrop),
     ) {
         Box(
             modifier = Modifier

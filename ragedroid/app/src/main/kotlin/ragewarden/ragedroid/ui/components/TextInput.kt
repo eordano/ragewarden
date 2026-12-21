@@ -12,12 +12,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import ragewarden.ragedroid.ui.theme.RageTheme
 import ragewarden.ragedroid.ui.theme.RageType
 import ragewarden.ragedroid.ui.theme.rageColors
 
@@ -29,9 +28,14 @@ fun TextInput(
     placeholder: String? = null,
     mono: Boolean = false,
     password: Boolean = false,
+    minLines: Int = 1,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    autoCorrect: Boolean = true,
+    textStyle: TextStyle? = null,
 ) {
     val c = rageColors
-    val style = if (mono) RageType.mono.copy(color = c.fgPrimary) else RageType.sansBody.copy(color = c.fgPrimary)
+    val style = (textStyle ?: if (mono) RageType.mono else RageType.sansBody).copy(color = c.fgPrimary)
+    val resolvedKeyboardType = if (password) KeyboardType.Password else keyboardType
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -42,14 +46,14 @@ fun TextInput(
         BasicTextField(
             value = value,
             onValueChange = onValueChange,
-            singleLine = true,
+            singleLine = minLines == 1,
+            minLines = minLines,
             textStyle = style,
             cursorBrush = SolidColor(c.accent),
-            keyboardOptions = if (password) {
-                KeyboardOptions(keyboardType = KeyboardType.Password)
-            } else {
-                KeyboardOptions.Default
-            },
+            keyboardOptions = KeyboardOptions(
+                keyboardType = resolvedKeyboardType,
+                autoCorrectEnabled = autoCorrect,
+            ),
             visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
             modifier = Modifier.fillMaxWidth(),
             decorationBox = { inner ->

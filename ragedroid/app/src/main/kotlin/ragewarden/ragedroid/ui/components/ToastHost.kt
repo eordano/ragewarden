@@ -49,8 +49,8 @@ fun ToastHost(
         ) {
             val current = toast ?: return@AnimatedVisibility
             val (bg, fg) = when (current.kind) {
-                ToastKind.Error -> c.dangerStrong to Color(0xFFFAF6EE)
-                ToastKind.Success -> c.success to Color(0xFFFAF6EE)
+                ToastKind.Error -> c.dangerStrong to c.onFilled
+                ToastKind.Success -> c.success to c.onFilled
                 ToastKind.Default -> c.fgEmphasis to c.background
             }
             Row(

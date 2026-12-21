@@ -53,30 +53,21 @@ class RecipientPolicyConformanceTest {
     fun kotlin_decodes_the_recipient_set_core_produces() {
         val sel = selection("no_local_authenticator")
 
-        // Software + Recovery both become software_passphrase; plus the
-        // YubiKey and the StrongBox key. ragedroid used to drop Software
-        // entirely, so this count was 3 on Android and 2 in the browser for the
-        // very same registry.
+        // Software + Recovery + DevicePq all become software_passphrase (ML-KEM-1024+X25519);
+        // plus the YubiKey PIV key.
         assertEquals("recipients: ${sel.recipients}", 4, sel.recipients.size)
 
         val software = sel.recipients.filterIsInstance<WireRecipient.SoftwarePassphrase>()
-        assertEquals(2, software.size)
+        assertEquals(3, software.size)
         assertTrue(
-            "the Software entry must survive into ragedroid's wrap set",
-            software.any {
-                it.armored_pubkey ==
-                    "age1nukguzqzgkpd087j2ju3v54x9rdhzfq6gwms9cw35lvdwq3chpuq6xz32k"
-            },
+            "every software/recovery/device-pq entry must carry an mlkem1024x25519 pubkey",
+            software.all { it.armored_pubkey.startsWith("age1mlkem1024x255191") },
         )
 
         val piv = sel.recipients.filterIsInstance<WireRecipient.YubiKeyPiv>().single()
         assertEquals(32, piv.public_key.size)
         assertEquals(0x123456L, piv.serial)
         assertEquals(0x95, piv.slot)
-
-        val keystore = sel.recipients.filterIsInstance<WireRecipient.AndroidKeystore>().single()
-        assertEquals(33, keystore.public_key.size)
-        assertEquals("ragewarden-keystore-fixture", keystore.key_handle)
     }
 
     @Test
@@ -124,20 +115,20 @@ class RecipientPolicyConformanceTest {
     @Test
     fun stored_recipients_project_onto_registry_entries_without_loss() {
         val stored = StoredRecipient(
-            id = "local-strongbox",
-            kind = RecipientKind.StrongBox,
+            id = "local-device-pq",
+            kind = RecipientKind.DevicePq,
             displayName = "This phone",
             createdAt = 42L,
             lastUsedAt = 0L,
-            keystorePubkey = ByteArray(33) { if (it == 0) 0x03 else 0x11 },
-            keystoreHandle = "handle-1",
+            recoveryArmoredPubkey = "age1mlkem1024x255191fixturekey",
+            keystoreAlias = "alias-1",
+            sealedSeedIvB64 = "AAAAAAAAAAAAAAAA",
+            sealedSeedCtB64 = "BBBBBBBBBBBBBBBB",
         )
         val wire = stored.toPolicyWire("Pixel")
-        assertEquals("local-strongbox", wire.id)
-        assertEquals("StrongBox", wire.kind)
-        assertEquals("handle-1", wire.keystoreHandle)
-        assertEquals(66, wire.keystorePubkey?.length)
-        assertTrue("hex must be lower case", wire.keystorePubkey!!.none { it.isUpperCase() })
+        assertEquals("local-device-pq", wire.id)
+        assertEquals("DevicePq", wire.kind)
+        assertEquals("age1mlkem1024x255191fixturekey", wire.recoveryArmoredPubkey)
         assertTrue(wire.defaultEncrypt)
     }
 

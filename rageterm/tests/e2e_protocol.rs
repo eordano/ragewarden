@@ -413,7 +413,6 @@ fn sealed_blob(
     cipher_type: u8,
     fields: &[(&str, &str)],
 ) -> (String, Vec<Box<dyn ragewarden_core::Identity>>) {
-    use age::secrecy::ExposeSecret;
     let generated = ragewarden_core::recovery::generate().unwrap();
     let recipients = vec![ragewarden_core::Recipient::SoftwarePassphrase {
         armored_pubkey: generated.armored_pubkey.clone(),
@@ -430,8 +429,7 @@ fn sealed_blob(
     let payload = ragewarden_core::protected::seal(cipher_type, &map).unwrap();
     let blob = ragewarden_core::encrypt(&payload, &recipients).unwrap();
     let id = ragewarden_core::recovery::from_mnemonic(&generated.mnemonic).unwrap();
-    let secret =
-        ragewarden_core::ArmoredAgeSecret::from_trusted(id.to_string().expose_secret().to_string());
+    let secret = id.to_armored_secret();
     let identity = ragewarden_core::software_passphrase_identity(&secret).unwrap();
     (String::from_utf8(blob.0).unwrap(), vec![Box::new(identity)])
 }

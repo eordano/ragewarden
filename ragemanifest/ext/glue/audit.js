@@ -2,19 +2,6 @@ const KEY = 'ragewarden:audit:v1';
 const AUDIT_CAP = 1000;
 
 /*
- * What the log is for: the handful of actions a reader of this log would want
- * to have been told about -- a secret leaving the vault, a recipient changing,
- * an item going away. It is capped at AUDIT_CAP entries, so anything else in
- * here is not free: it evicts those.
- *
- * `ListRecipients` and `Refresh` used to be in this list. Both were emitted by
- * merely *looking* -- opening the Recipients screen logged that the Recipients
- * screen had been opened, and every vault refresh wrote a row carrying the
- * account email. On the one screen that renders this log they buried
- * RevealPassword and DeleteCipher, which are the entries that screen exists to
- * show. Reads that do not decrypt anything do not belong here.
- */
-/*
  * The names are core's shared audit vocabulary (core/tests/vectors/
  * audit_vocabulary_v1.json), so rageterm, ragedroid and this log speak the same
  * words; entries written under the older browser names are read back under

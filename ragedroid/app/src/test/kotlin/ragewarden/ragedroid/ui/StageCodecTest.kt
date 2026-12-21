@@ -11,7 +11,7 @@ class StageCodecTest {
         val stages = listOf(
             Stage.FirstRun, Stage.Vault, Stage.Search, Stage.Settings, Stage.Account, Stage.AddRecipient,
             Stage.Folders, Stage.FolderEdit, Stage.AddItemTypePicker, Stage.AuditLog, Stage.BackfillWizard,
-            Stage.BulkProtect, Stage.PaperRecovery, Stage.RecoverFromPhrase, Stage.RecipientsList,
+            Stage.BulkProtect, Stage.PaperRecovery, Stage.RecoverFromPhrase, Stage.CheckPhrase, Stage.KeyApproval, Stage.RecipientsList,
             Stage.TokenExpired, Stage.AutofillPickerPreview, Stage.ImePreview,
             Stage.RecipientDetail("r-1"), Stage.ItemHistory("i-1"),
             Stage.TapFailure("i-2", TapFailureKind.WrongKey),

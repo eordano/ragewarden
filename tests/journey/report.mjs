@@ -1,51 +1,4 @@
 #!/usr/bin/env node
-/*
- * Render a journey manifest into an annotated HTML page.
- *
- * Input is one or more directories containing a `manifest.json` written by
- * ragedroid's Journal.kt (or by another client emitting the same shape). Output
- * is a single self-contained page: every step is a row showing the state BEFORE
- * the interaction beside the state AFTER it.
- *
- * The before/after pairing is the whole point. A gallery of "after" states shows
- * what the app looks like; only the pair shows what a tap actually did -- and,
- * more usefully for a UX review, the steps where the two are IDENTICAL. Those
- * are the taps that gave the user no feedback at all, and the report flags them
- * rather than leaving you to spot them by eye.
- *
- * TWO ARTIFACT KINDS. `manifest.artifact` says which:
- *
- *   "semantics"  before/after are .txt dumps of the accessibility (Compose
- *                semantics) tree. This is what the Android journey emits.
- *   "screenshot" before/after are .png frames. Kept for any client that can
- *                actually be photographed.
- *
- * WHY ANDROID EMITS TEXT -- AND A CORRECTION. This file used to warn that blank
- * Android frames were an emulator bug: that under `-gpu swiftshader_indirect
- * -no-window` the in-process screenshot APIs return a constant frame while
- * host-side `adb exec-out screencap` captures correctly. THAT WAS WRONG, and
- * it is recorded here because it cost someone a hunt for an emulator bug that
- * does not exist.
- *
- * The real cause is `ragedroid/app/src/main/kotlin/ragewarden/ragedroid/ui/
- * SecureWindow.kt`: MainActivity sets FLAG_SECURE, and Android blanks screen
- * capture of secure windows BY DESIGN. Not the GPU, not headless mode, not the
- * capture API. `adb exec-out screencap` only looked like it worked because it
- * had only ever been pointed at the launcher and the Settings app. Pointed at
- * ragedroid -- launch it, wait for `mCurrentFocus=...ragewarden.ragedroid...`, then
- * capture -- it returns 15,580 bytes of solid black, while the launcher captured
- * seconds later on the same emulator with the same command returns a 1.3 MB
- * screenshot. `dumpsys window` shows that window as `fl=... SECURE ...`, and a
- * `uiautomator dump` taken at the same instant returns the fully drawn screen:
- * the content is there, the pixels are not.
- *
- * FLAG_SECURE is correct for a password manager and is not the thing to change.
- * The journey annotates from the semantics tree instead, which diffs far better
- * than screenshots did anyway.
- *
- * Screenshots, where a client does produce them, are inlined as data URIs so the
- * artifact survives being copied off the machine or attached to an issue.
- */
 
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { join, basename, resolve } from 'node:path';
@@ -59,7 +12,6 @@ if (args.length < 2) {
 const outPath = args[0];
 const dirs = args.slice(1);
 
-/* A tree dump is long; collapse runs of untouched lines to this many either side. */
 const DIFF_CONTEXT = 3;
 
 /* Above this, the O(n*m) LCS below stops being worth the wait. Trees are ~200
@@ -77,21 +29,12 @@ function dataUri(file) {
     return `data:image/png;base64,${buf.toString('base64')}`;
 }
 
-/** Identical content before and after means the interaction changed nothing. */
 function digest(file) {
     return createHash('sha256').update(readFileSync(file)).digest('hex');
 }
 
 const isImage = (f) => !!f && f.toLowerCase().endsWith('.png');
 
-/**
- * Longest-common-subsequence line diff.
- *
- * A set difference would be cheaper and wrong: semantics dumps repeat lines
- * (dozens of identical `Actions = [OnClick]` entries), so "which lines are in b
- * but not a" reports nothing where a real change moved a node. The LCS keeps
- * position, which is what makes the output readable.
- */
 function diffLines(a, b) {
     if (a.length + b.length > DIFF_MAX_LINES) return null;
     const n = a.length, m = b.length;
@@ -115,7 +58,6 @@ function diffLines(a, b) {
     return out;
 }
 
-/** Drop long runs of unchanged lines so the change is the thing you see. */
 function collapse(rows) {
     const keep = new Array(rows.length).fill(false);
     rows.forEach((r, idx) => {
@@ -141,8 +83,6 @@ function collapse(rows) {
 function loadJourney(dir) {
     const manifestPath = join(dir, 'manifest.json');
     if (!existsSync(manifestPath)) {
-        // Be specific: an empty journey dir almost always means the artifacts
-        // were written to getExternalFilesDir() and died with the uninstall.
         throw new Error(
             `${manifestPath} not found. If this is an Android run, check the Journal wrote to ` +
             `the additionalTestOutputDir argument -- artifacts under ` +
@@ -161,8 +101,6 @@ function loadJourney(dir) {
     const handoffs = readdirSync(dir)
         .filter(f => f.startsWith('handoff-') && f.endsWith('.txt'))
         .map(f => ({ name: f.replace(/^handoff-|\.txt$/g, ''), size: statSync(join(dir, f)).size }));
-    // Trust the manifest, but a directory of PNGs from an older run should still
-    // render rather than being shown as text.
     const artifact = manifest.artifact
         || (steps.some(s => isImage(s.afterFile)) ? 'screenshot' : 'semantics');
     return { name: manifest.journey || basename(dir), dir, steps, handoffs, artifact };
@@ -170,17 +108,6 @@ function loadJourney(dir) {
 
 const journeys = dirs.map(d => loadJourney(resolve(d)));
 
-/*
- * Distinguish "this tap produced no feedback" from "the journey never went
- * anywhere", because they look identical in the data and mean opposite things.
- *
- * If EVERY capture in a journey is byte-identical, the per-step "no change"
- * flags are worthless -- reporting them as UX findings would send someone
- * hunting for five bugs that do not exist. For a semantics journey it means the
- * run never left one screen; for a screenshot journey it means the frames are
- * stale or the window is capture-blocked (which, for ragedroid, is exactly what
- * FLAG_SECURE does -- see the header).
- */
 for (const j of journeys) {
     const captures = new Set(
         j.steps.flatMap(s => [s.beforeFile, s.afterFile])
@@ -190,7 +117,6 @@ for (const j of journeys) {
     j.distinctCaptures = captures.size;
     j.stuck = captures.size <= 1 && j.steps.length > 1;
     if (j.stuck) {
-        // Do not let one frozen screen masquerade as a row of findings.
         for (const s of j.steps) s.unchanged = false;
     }
 }
@@ -274,7 +200,6 @@ function renderTrees(s) {
     const full = `<details class="tree"><summary>full tree after this step (${after.length} lines)</summary>` +
         `<pre>${esc(after.join('\n'))}</pre></details>`;
     if (!before) {
-        // A snapshot has no "before"; the tree itself is the record.
         return `<div class="tree"><div class="cap">state</div><pre>${esc(after.join('\n'))}</pre></div>`;
     }
     const rows = diffLines(before, after);

@@ -1,11 +1,6 @@
 #![forbid(unsafe_code)]
 #![warn(rust_2018_idioms)]
 
-use std::collections::HashSet;
-use std::io::{Read, Write};
-
-use age::armor::{ArmoredReader, ArmoredWriter, Format};
-use age_core_compat::{age_filekey_from_bytes, age_stanza_to_ours, our_stanza_to_age};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -14,14 +9,19 @@ pub mod audit;
 pub mod bech32;
 #[cfg(feature = "bitwarden")]
 pub mod bitwarden;
+pub mod container;
 pub mod generator;
 #[cfg(feature = "history")]
 pub mod history;
 #[cfg(feature = "reqwest-client")]
 pub mod http_reqwest;
+pub mod hybrid_pq;
 pub mod identity;
 #[cfg(feature = "bitwarden")]
 pub mod kdf;
+#[cfg(feature = "sync")]
+pub mod offline;
+pub mod pairing;
 #[cfg(feature = "policy")]
 pub mod policy;
 pub mod protected;
@@ -36,6 +36,8 @@ pub mod sync;
 #[cfg(feature = "bitwarden")]
 pub mod tokens;
 pub mod totp;
+#[cfg(feature = "policy")]
+pub mod trust;
 #[cfg(feature = "bitwarden")]
 pub mod type2;
 
@@ -43,6 +45,10 @@ pub mod type2;
 mod tests;
 
 pub use armored::{ArmoredAgeRecipient, ArmoredAgeSecret, ArmoredKeyError};
+pub use container::{
+    TAG_ARGON2ID_V2, decrypt_with_passphrase, encrypt_with_passphrase, visit_header_stanzas_bytes,
+};
+pub use hybrid_pq::{HybridPqError, HybridPqIdentity, HybridPqRecipient, TAG_MLKEM1024_X25519_SHA512};
 pub use identity::{FileKey, Identity, IdentityError};
 pub use recipient::Recipient;
 pub use stanza::Stanza;
@@ -76,7 +82,7 @@ impl AgeBlob {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error(
-    "age blob is not valid UTF-8 (first bad byte at offset {valid_up_to}); ASCII-armored age output always is, so this blob is not armored age output"
+    "encrypted blob is not valid UTF-8 (first bad byte at offset {valid_up_to}); ASCII-armored ragewarden output always is"
 )]
 pub struct AgeBlobUtf8Error {
     pub valid_up_to: usize,
@@ -144,10 +150,6 @@ pub type PrfTable<'a> = &'a [PrfEntry<'a>];
 /// what the stanza carries, so drawing a fresh one per secret
 /// ([`prf_requests_for`]) makes every secret need its own evaluation -- one
 /// captured output opens one secret, not the vault.
-///
-/// An empty `credential_id` names the recipient whose enrolment salt equals
-/// `salt`: the per-recipient form every client wrote before, still accepted
-/// (and still siphonable) until that client evaluates fresh salts.
 #[derive(Debug, Clone, Copy)]
 pub struct PrfEntry<'a> {
     pub rp_id: &'a str,
@@ -198,42 +200,81 @@ pub fn prf_requests_for(recipients: &[Recipient]) -> Vec<PrfRequest> {
         .collect()
 }
 
-pub fn encrypt_with_prf(
-    plaintext: &[u8],
-    recipients: &[Recipient],
-    prf_table: PrfTable<'_>,
-) -> Result<AgeBlob, EncryptError> {
+/// Pre-parsed and validated recipient set for amortized multi-item encryption
+/// (e.g., vault rewrap or batch import).
+///
+/// Constructing this once via [`prepare_recipients`] parses Bech32 armor,
+/// validates ML-KEM-1024 encapsulation keys, checks X25519 low-order points,
+/// and validates compressed P-256 curve points up front so repeated calls to
+/// [`encrypt_prepared`] skip all parsing and key-validation work.
+#[derive(Debug, Clone)]
+pub struct PreparedRecipients {
+    recipients: Vec<PreparedRecipient>,
+}
+
+impl PreparedRecipients {
+    pub fn len(&self) -> usize {
+        self.recipients.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.recipients.is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PreparedRecipient {
+    HybridPq(hybrid_pq::HybridPqRecipient),
+    PivX25519 {
+        public_key: [u8; 32],
+    },
+    PivP256 {
+        public_key: [u8; 33],
+    },
+    Fido2 {
+        credential_id: Vec<u8>,
+        rp_id: String,
+    },
+    WebauthnPrf {
+        credential_id: Vec<u8>,
+        rp_id: String,
+    },
+}
+
+/// Parse and validate `recipients` once for repeated [`encrypt_prepared`] calls.
+pub fn prepare_recipients(recipients: &[Recipient]) -> Result<PreparedRecipients, EncryptError> {
     if recipients.is_empty() {
         return Err(EncryptError::NoRecipients);
     }
 
-    let mut age_recipients: Vec<Box<dyn age::Recipient + Send>> = Vec::new();
-    let mut hardware_recipients: Vec<HardwareRecipient<'_>> = Vec::new();
+    let mut prepared = Vec::with_capacity(recipients.len());
     for r in recipients {
-        match r {
-            Recipient::X25519 { public_key } => {
-                let armored = encode_x25519_recipient(public_key);
-                let parsed: age::x25519::Recipient = armored
-                    .parse()
-                    .map_err(|e: &str| EncryptError::Recipient(e.to_string()))?;
-                age_recipients.push(Box::new(parsed));
-            }
+        let entry = match r {
             Recipient::SoftwarePassphrase { armored_pubkey } => {
-                let parsed: age::x25519::Recipient = armored_pubkey
-                    .as_str()
-                    .parse()
-                    .map_err(|e: &str| EncryptError::Recipient(e.to_string()))?;
-                age_recipients.push(Box::new(parsed));
+                let s = armored_pubkey.as_str();
+                if hybrid_pq::is_forbidden_mlkem768_key(s) {
+                    return Err(EncryptError::Recipient(
+                        "mlkem768 is not accepted; use mlkem1024x25519-sha512".to_string(),
+                    ));
+                }
+                let recip = hybrid_pq::HybridPqRecipient::from_armored(s)
+                    .map_err(|e| EncryptError::Recipient(e.to_string()))?;
+                PreparedRecipient::HybridPq(recip)
             }
-            Recipient::YubiKeyPiv {
-                public_key,
-                stanza_version,
-                ..
-            } => {
-                hardware_recipients.push(HardwareRecipient::PivX25519 {
-                    pubkey: *public_key,
-                    version: stanza_version_of(*stanza_version)?,
-                });
+            Recipient::YubiKeyPiv { public_key, .. } => {
+                use subtle::ConstantTimeEq;
+                use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
+                let probe = X25519Secret::from([1u8; 32])
+                    .diffie_hellman(&X25519Public::from(*public_key));
+                if bool::from(probe.as_bytes().ct_eq(&[0u8; 32])) {
+                    return Err(EncryptError::Recipient(
+                        "YubiKeyPiv X25519 public key is all zeros or a low-order point"
+                            .to_string(),
+                    ));
+                }
+                PreparedRecipient::PivX25519 {
+                    public_key: *public_key,
+                }
             }
             Recipient::YubiKeyPivP256 { public_key, .. } => {
                 if !stanza_format::is_valid_p256_sec1_compressed(public_key) {
@@ -242,118 +283,126 @@ pub fn encrypt_with_prf(
                             .to_string(),
                     ));
                 }
-                hardware_recipients.push(HardwareRecipient::PivP256 { pubkey: public_key });
-            }
-            Recipient::AndroidKeystore {
-                public_key,
-                key_handle,
-                stanza_version,
-            } => {
-                if public_key.len() != 33 {
-                    return Err(EncryptError::Recipient(format!(
-                        "AndroidKeystore pubkey must be 33 SEC1-compressed bytes, got {}",
-                        public_key.len()
-                    )));
-                }
-                if !stanza_format::is_valid_p256_sec1_compressed(public_key) {
-                    return Err(EncryptError::Recipient(
-                        "AndroidKeystore pubkey is 33 bytes but not a valid SEC1-compressed \
-                         P-256 point"
+                let arr: [u8; 33] = public_key.as_slice().try_into().map_err(|_| {
+                    EncryptError::Recipient(
+                        "YubiKeyPivP256 pubkey must be a 33-byte SEC1-compressed P-256 point"
                             .to_string(),
-                    ));
-                }
-                hardware_recipients.push(HardwareRecipient::Keystore {
-                    pubkey: public_key,
-                    key_handle,
-                    version: stanza_version_of(*stanza_version)?,
-                });
+                    )
+                })?;
+                PreparedRecipient::PivP256 { public_key: arr }
             }
             Recipient::Fido2HmacSecret {
                 credential_id,
-                salt,
-                rp_id,
-            } => {
-                let (salt, prf) = lookup_prf(prf_table, rp_id, credential_id, salt)
-                    .ok_or(EncryptError::NeedsPrfOutput(stanza_format::TAG_FIDO2_HMAC))?;
-                hardware_recipients.push(HardwareRecipient::Fido2 {
-                    credential_id,
-                    salt,
-                    rp_id,
-                    prf_output: prf,
-                });
-            }
-            Recipient::PasskeyPrf {
-                credential_id,
-                salt,
                 rp_id,
                 ..
+            } => PreparedRecipient::Fido2 {
+                credential_id: credential_id.clone(),
+                rp_id: rp_id.clone(),
+            },
+            Recipient::PasskeyPrf {
+                credential_id,
+                rp_id,
+                ..
+            } => PreparedRecipient::WebauthnPrf {
+                credential_id: credential_id.clone(),
+                rp_id: rp_id.clone(),
+            },
+        };
+        prepared.push(entry);
+    }
+
+    Ok(PreparedRecipients {
+        recipients: prepared,
+    })
+}
+
+/// Encrypt `plaintext` to a pre-parsed [`PreparedRecipients`] set without
+/// re-decoding Bech32 keys or re-validating ML-KEM-1024 / curve keys.
+pub fn encrypt_prepared(
+    plaintext: &[u8],
+    prepared: &PreparedRecipients,
+    prf_table: PrfTable<'_>,
+) -> Result<AgeBlob, EncryptError> {
+    if prepared.recipients.is_empty() {
+        return Err(EncryptError::NoRecipients);
+    }
+
+    let file_key = container::generate_file_key();
+    let mut stanzas = Vec::with_capacity(prepared.recipients.len());
+
+    for r in &prepared.recipients {
+        let stanza = match r {
+            PreparedRecipient::HybridPq(recip) => recip
+                .encrypt_stanza(&file_key)
+                .map_err(|e| EncryptError::Recipient(e.to_string()))?,
+            PreparedRecipient::PivX25519 { public_key } => {
+                stanza_format::encrypt_piv_x25519_stanza(&file_key, public_key)
+            }
+            PreparedRecipient::PivP256 { public_key } => {
+                stanza_format::encrypt_piv_ec_p256_stanza(&file_key, public_key)
+                    .map_err(|e| EncryptError::Recipient(e.to_string()))?
+            }
+            PreparedRecipient::Fido2 {
+                credential_id,
+                rp_id,
             } => {
-                let (salt, prf) = lookup_prf(prf_table, rp_id, credential_id, salt).ok_or(
-                    EncryptError::NeedsPrfOutput(stanza_format::TAG_WEBAUTHN_PRF_V1),
-                )?;
-                hardware_recipients.push(HardwareRecipient::WebauthnPrf {
+                let (salt, prf) = lookup_prf(prf_table, rp_id, credential_id)
+                    .ok_or(EncryptError::NeedsPrfOutput(stanza_format::TAG_FIDO2_HMAC))?;
+                stanza_format::encrypt_fido2_hmac_with_prf(
+                    &file_key,
                     credential_id,
                     salt,
                     rp_id,
-                    prf_output: prf,
-                });
+                    prf,
+                )
             }
-        }
+            PreparedRecipient::WebauthnPrf {
+                credential_id,
+                rp_id,
+            } => {
+                let (salt, prf) = lookup_prf(prf_table, rp_id, credential_id).ok_or(
+                    EncryptError::NeedsPrfOutput(stanza_format::TAG_WEBAUTHN_PRF_V1),
+                )?;
+                stanza_format::encrypt_webauthn_prf_with_prf(
+                    &file_key,
+                    credential_id,
+                    salt,
+                    rp_id,
+                    prf,
+                )
+            }
+        };
+        stanzas.push(stanza);
     }
 
-    let adapters: Vec<HardwareAdapter<'_>> = hardware_recipients
-        .into_iter()
-        .map(HardwareAdapter)
-        .collect();
-
-    let mut all_refs: Vec<&dyn age::Recipient> = Vec::new();
-    for r in &age_recipients {
-        all_refs.push(r.as_ref() as &dyn age::Recipient);
-    }
-    for a in &adapters {
-        all_refs.push(a as &dyn age::Recipient);
-    }
-
-    let encryptor = age::Encryptor::with_recipients(all_refs.into_iter())
-        .map_err(|e| EncryptError::Age(format!("{e}")))?;
-
-    let mut output = Vec::new();
-    {
-        let armor = ArmoredWriter::wrap_output(&mut output, Format::AsciiArmor)
-            .map_err(EncryptError::Io)?;
-        let mut writer = encryptor
-            .wrap_output(armor)
-            .map_err(|e| EncryptError::Age(format!("{e}")))?;
-        writer.write_all(plaintext)?;
-        writer
-            .finish()
-            .map_err(|e| EncryptError::Age(format!("{e}")))?
-            .finish()
-            .map_err(EncryptError::Io)?;
-    }
-    Ok(AgeBlob(output))
+    container::seal(plaintext, &stanzas, &file_key)
 }
 
-fn stanza_version_of(v: u8) -> Result<stanza_format::EcdhStanzaVersion, EncryptError> {
-    stanza_format::EcdhStanzaVersion::from_wire(v)
-        .map_err(|e| EncryptError::Recipient(e.to_string()))
+pub fn encrypt_with_prf(
+    plaintext: &[u8],
+    recipients: &[Recipient],
+    prf_table: PrfTable<'_>,
+) -> Result<AgeBlob, EncryptError> {
+    let prepared = prepare_recipients(recipients)?;
+    encrypt_prepared(plaintext, &prepared, prf_table)
 }
 
 fn lookup_prf<'a>(
     table: PrfTable<'a>,
     rp_id: &str,
     credential_id: &[u8],
-    enrolment_salt: &[u8; 32],
 ) -> Option<(&'a [u8; 32], &'a [u8; 32])> {
     use subtle::ConstantTimeEq;
+    if credential_id.is_empty() {
+        return None;
+    }
     table.iter().find_map(|e| {
+        if e.credential_id.is_empty() {
+            return None;
+        }
         let rp_match: bool = e.rp_id.as_bytes().ct_eq(rp_id.as_bytes()).into();
-        let names_this_recipient = if e.credential_id.is_empty() {
-            bool::from(e.salt.ct_eq(enrolment_salt))
-        } else {
-            e.credential_id == credential_id
-        };
-        (rp_match && names_this_recipient).then_some((e.salt, e.prf_output))
+        let cred_match: bool = e.credential_id.ct_eq(credential_id).into();
+        (rp_match && cred_match).then_some((e.salt, e.prf_output))
     })
 }
 
@@ -361,49 +410,89 @@ pub fn decrypt(
     blob: &AgeBlob,
     identities: &[Box<dyn Identity>],
 ) -> Result<Plaintext, DecryptError> {
-    let armored = ArmoredReader::new(blob.as_bytes());
-    let decryptor = age::Decryptor::new(armored).map_err(|e| DecryptError::Age(format!("{e}")))?;
+    let binary = container::unarmor(blob.as_bytes())?;
+    let parsed = container::parse_container(&binary)?;
 
-    let failures = std::cell::RefCell::new(Vec::new());
-    let mut adapters: Vec<IdentityAdapter<'_>> = Vec::new();
-    for id in identities {
-        adapters.push(IdentityAdapter {
-            identity: id.as_ref(),
-            failures: &failures,
-        });
-    }
-
-    let mut id_refs: Vec<&dyn age::Identity> = Vec::new();
-    for id in identities {
-        if let Some(sw) = id.as_ref().as_software_age_identity() {
-            id_refs.push(sw as &dyn age::Identity);
+    // Reject forbidden or retired stanza types before invoking any identity.
+    for s in &parsed.stanzas {
+        if hybrid_pq::is_forbidden_mlkem768_tag(&s.tag) {
+            return Err(DecryptError::Age(
+                "mlkem768 stanzas are not accepted; use mlkem1024x25519-sha512".to_string(),
+            ));
+        }
+        if hybrid_pq::is_legacy_mlkem1024_sha256_tag(&s.tag) {
+            return Err(DecryptError::Age(
+                "mlkem1024x25519-sha256 (v1) stanzas are not accepted; use mlkem1024x25519-sha512 (v2)"
+                    .to_string(),
+            ));
+        }
+        if s.tag.eq_ignore_ascii_case("ragedroid-keystore-v1")
+            || s.tag.eq_ignore_ascii_case("ragedroid-keystore-v2")
+        {
+            return Err(DecryptError::Age(
+                "classical ragedroid-keystore P-256 stanzas are no longer accepted; use mlkem1024x25519-sha512"
+                    .to_string(),
+            ));
+        }
+        if s.tag.eq_ignore_ascii_case("X25519") {
+            return Err(DecryptError::Age(
+                "classical X25519 stanzas are not accepted; use mlkem1024x25519-sha512".to_string(),
+            ));
+        }
+        if s.tag.eq_ignore_ascii_case("scrypt") {
+            return Err(DecryptError::Age(
+                "legacy scrypt passphrase stanzas are not accepted; use argon2id-v2".to_string(),
+            ));
+        }
+        if stanza_format::is_legacy_piv_x25519_v1(s) {
+            return Err(DecryptError::Age(
+                "legacy piv-p256 X25519 v1 stanzas are not accepted; use piv-x25519-v2".to_string(),
+            ));
+        }
+        if stanza_format::is_malformed_prf_stanza(s) {
+            return Err(DecryptError::Age(
+                "legacy or malformed PRF stanzas without 4 arguments (wrap_salt) are not accepted"
+                    .to_string(),
+            ));
         }
     }
-    for a in &adapters {
-        id_refs.push(a as &dyn age::Identity);
-    }
 
-    if id_refs.is_empty() {
+    if identities.is_empty() {
         return Err(DecryptError::NoMatchingIdentity);
     }
 
-    let result = decryptor.decrypt(id_refs.into_iter());
-    let failure = most_telling_failure(std::mem::take(&mut *failures.borrow_mut()));
-    let mut reader = match result {
-        Ok(reader) => reader,
-        Err(age::DecryptError::NoMatchingKeys) => {
-            return Err(failure.map_or(DecryptError::NoMatchingIdentity, DecryptError::Identity));
+    let mut failures = Vec::new();
+    let mut unwrapped: Option<FileKey> = None;
+
+    'search: for id in identities {
+        for stanza in &parsed.stanzas {
+            match id.try_unwrap_stanza(stanza) {
+                Ok(Some(fk)) => {
+                    unwrapped = Some(fk);
+                    break 'search;
+                }
+                Ok(None) => {}
+                Err(IdentityError::Cancelled) => {
+                    return Err(DecryptError::Identity(IdentityError::Cancelled));
+                }
+                Err(e) => {
+                    failures.push(e);
+                }
+            }
         }
-        Err(other) => {
-            return Err(failure.map_or_else(
-                || DecryptError::Age(format!("{other}")),
-                DecryptError::Identity,
-            ));
+    }
+
+    let file_key = match unwrapped {
+        Some(fk) => fk,
+        None => {
+            return Err(most_telling_failure(failures)
+                .map_or(DecryptError::NoMatchingIdentity, DecryptError::Identity));
         }
     };
-    let mut buf = Zeroizing::new(Vec::with_capacity(blob.as_bytes().len()));
-    reader.read_to_end(&mut buf)?;
-    Ok(buf)
+
+    // Verify header HMAC-SHA512 in constant time BEFORE decrypting any payload chunk.
+    container::verify_header_mac(&file_key, parsed.header_mac_input, &parsed.mac)?;
+    container::decrypt_payload(&file_key, parsed.payload)
 }
 
 /// The failure to report when no identity produced the file key: a refusal
@@ -422,48 +511,32 @@ fn most_telling_failure(failures: Vec<IdentityError>) -> Option<IdentityError> {
     failures.into_iter().min_by_key(rank)
 }
 
-/// Parse an armored age blob far enough to record every recipient stanza in
-/// its header, without unwrapping any of them. Cheap (header only, no payload
-/// key derivation, no hardware) -- this is the primitive behind "is this item
-/// even openable here?" checks done at snapshot time.
-pub fn parse_header_stanzas(blob: &AgeBlob) -> Result<Vec<Stanza>, DecryptError> {
-    #[derive(Default)]
-    struct StanzaRecorder {
-        inner: std::cell::RefCell<Vec<Stanza>>,
-    }
-
-    impl age::Identity for StanzaRecorder {
-        fn unwrap_stanza(
-            &self,
-            stanza: &age_core_compat::AgeStanza,
-        ) -> Option<Result<age_core_compat::AgeFileKey, age::DecryptError>> {
-            self.inner
-                .borrow_mut()
-                .push(age_core_compat::age_stanza_to_ours(stanza));
-            None
+/// The recipients an armored blob is wrapped to, one descriptor per stanza in
+/// header order (see [`stanza_format::stanza_descriptor`]); empty when the
+/// header does not parse.
+pub fn recipient_descriptors(armored: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if visit_header_stanzas_bytes(armored.as_bytes(), |tag, args| {
+        if let Some(desc) = stanza_format::stanza_descriptor_parts(tag, args) {
+            out.push(desc);
         }
+        true
+    })
+    .is_ok()
+    {
+        out
+    } else {
+        Vec::new()
     }
-
-    let mut armored = ArmoredReader::new(blob.as_bytes());
-    let mut buf = Vec::new();
-    armored.read_to_end(&mut buf)?;
-
-    let decryptor =
-        age::Decryptor::new(buf.as_slice()).map_err(|e| DecryptError::Age(format!("{e}")))?;
-    let recorder = StanzaRecorder::default();
-    let _ = decryptor.decrypt(std::iter::once(&recorder as &dyn age::Identity));
-    Ok(recorder.inner.into_inner())
 }
 
-/// How many PRF stanzas in `blob`'s header use the pre-`wrap_salt` format,
-/// whose body key every secret wrapped to that authenticator shares. Header
-/// only: no unwrap, no hardware. Any such secret should be rotated; [`rewrap`]
-/// writes the current format.
-pub fn legacy_prf_wraps(blob: &AgeBlob) -> Result<usize, DecryptError> {
-    Ok(parse_header_stanzas(blob)?
-        .iter()
-        .filter(|s| stanza_format::is_legacy_prf_wrap(s))
-        .count())
+pub fn parse_header_stanzas(blob: &AgeBlob) -> Result<Vec<Stanza>, DecryptError> {
+    parse_header_stanzas_bytes(blob.as_bytes())
+}
+
+/// Fast header-only stanza parser for ASCII-armored or binary `ragewarden.org/v2` blobs.
+pub fn parse_header_stanzas_bytes(bytes: &[u8]) -> Result<Vec<Stanza>, DecryptError> {
+    container::parse_header_stanzas_bytes(bytes)
 }
 
 #[derive(Debug, Error)]
@@ -488,165 +561,6 @@ pub fn rewrap(
     Ok(encrypt_with_prf(&plaintext, recipients, prf_table)?)
 }
 
-struct IdentityAdapter<'a> {
-    identity: &'a dyn Identity,
-    failures: &'a std::cell::RefCell<Vec<IdentityError>>,
-}
-
-/// An identity's failure on one stanza does not end the search: the next
-/// stanza or identity may still produce the file key, which is the
-/// multi-recipient fall-through. The failure is kept so that, when nothing
-/// matches, the caller gets it instead of `NoMatchingIdentity` -- an absent
-/// or refusing device must never read as "no device was named", which is
-/// what lets a caller offer the software key. A cancellation is the user
-/// saying no to this decryption, so it ends the search at once.
-impl<'a> age::Identity for IdentityAdapter<'a> {
-    fn unwrap_stanza(
-        &self,
-        stanza: &age_core_compat::AgeStanza,
-    ) -> Option<Result<age_core_compat::AgeFileKey, age::DecryptError>> {
-        let our_stanza = age_stanza_to_ours(stanza);
-        match self.identity.try_unwrap_stanza(&our_stanza) {
-            Ok(Some(file_key)) => Some(Ok(age_filekey_from_bytes(*file_key))),
-            Ok(None) => None,
-            Err(IdentityError::Cancelled) => {
-                self.failures.borrow_mut().push(IdentityError::Cancelled);
-                Some(Err(age::DecryptError::Io(std::io::Error::other(
-                    "cancelled by user",
-                ))))
-            }
-            Err(e) => {
-                self.failures.borrow_mut().push(e);
-                None
-            }
-        }
-    }
-}
-
-enum HardwareRecipient<'a> {
-    PivX25519 {
-        pubkey: [u8; 32],
-        version: stanza_format::EcdhStanzaVersion,
-    },
-    PivP256 {
-        pubkey: &'a [u8],
-    },
-    Keystore {
-        pubkey: &'a [u8],
-        key_handle: &'a str,
-        version: stanza_format::EcdhStanzaVersion,
-    },
-    Fido2 {
-        credential_id: &'a [u8],
-        salt: &'a [u8; 32],
-        rp_id: &'a str,
-        prf_output: &'a [u8; 32],
-    },
-    WebauthnPrf {
-        credential_id: &'a [u8],
-        salt: &'a [u8; 32],
-        rp_id: &'a str,
-        prf_output: &'a [u8; 32],
-    },
-}
-
-struct HardwareAdapter<'a>(HardwareRecipient<'a>);
-
-fn invalid_input(e: stanza_format::StanzaFormatError) -> age::EncryptError {
-    age::EncryptError::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        e.to_string(),
-    ))
-}
-
-impl<'a> age::Recipient for HardwareAdapter<'a> {
-    fn wrap_file_key(
-        &self,
-        file_key: &age_core_compat::AgeFileKey,
-    ) -> Result<(Vec<age_core_compat::AgeStanza>, HashSet<String>), age::EncryptError> {
-        let fk_bytes = age_core_compat::age_filekey_to_bytes(file_key);
-        let stanza = match &self.0 {
-            HardwareRecipient::PivX25519 { pubkey, version } => {
-                stanza_format::encrypt_piv_x25519_stanza(&fk_bytes, pubkey, *version)
-            }
-            HardwareRecipient::PivP256 { pubkey } => {
-                stanza_format::encrypt_piv_ec_p256_stanza(&fk_bytes, pubkey)
-                    .map_err(invalid_input)?
-            }
-            HardwareRecipient::Keystore {
-                pubkey,
-                key_handle,
-                version,
-            } => stanza_format::encrypt_ragedroid_keystore_stanza(
-                &fk_bytes, pubkey, key_handle, *version,
-            )
-            .map_err(invalid_input)?,
-            HardwareRecipient::Fido2 {
-                credential_id,
-                salt,
-                rp_id,
-                prf_output,
-            } => stanza_format::encrypt_fido2_hmac_with_prf(
-                &fk_bytes,
-                credential_id,
-                salt,
-                rp_id,
-                prf_output,
-            ),
-            HardwareRecipient::WebauthnPrf {
-                credential_id,
-                salt,
-                rp_id,
-                prf_output,
-            } => stanza_format::encrypt_webauthn_prf_with_prf(
-                &fk_bytes,
-                credential_id,
-                salt,
-                rp_id,
-                prf_output,
-            ),
-        };
-        Ok((vec![our_stanza_to_age(&stanza)], HashSet::new()))
-    }
-}
-
-mod age_core_compat {
-    use crate::stanza::Stanza as OurStanza;
-
-    pub type AgeStanza = age_core::format::Stanza;
-
-    pub type AgeFileKey = age_core::format::FileKey;
-
-    pub fn age_stanza_to_ours(s: &AgeStanza) -> OurStanza {
-        OurStanza {
-            tag: s.tag.clone(),
-            args: s.args.clone(),
-            body: s.body.clone(),
-        }
-    }
-
-    pub fn our_stanza_to_age(s: &OurStanza) -> AgeStanza {
-        AgeStanza {
-            tag: s.tag.clone(),
-            args: s.args.clone(),
-            body: s.body.clone(),
-        }
-    }
-
-    pub fn age_filekey_from_bytes(bytes: [u8; 16]) -> AgeFileKey {
-        AgeFileKey::new(Box::new(bytes))
-    }
-
-    pub fn age_filekey_to_bytes(fk: &AgeFileKey) -> [u8; 16] {
-        use age_core::secrecy::ExposeSecret;
-        *fk.expose_secret()
-    }
-}
-
-fn encode_x25519_recipient(pubkey: &[u8; 32]) -> String {
-    bech32::encode_age_x25519(pubkey)
-}
-
 pub fn no_hardware_identities() -> Vec<Box<dyn Identity>> {
     Vec::new()
 }
@@ -654,27 +568,141 @@ pub fn no_hardware_identities() -> Vec<Box<dyn Identity>> {
 pub fn software_passphrase_identity(
     armored_secret: &ArmoredAgeSecret,
 ) -> Result<SoftwareIdentity, DecryptError> {
-    let parsed: age::x25519::Identity = armored_secret
-        .expose_secret()
-        .parse()
-        .map_err(|e: &str| DecryptError::Age(e.to_string()))?;
+    let s = armored_secret.expose_secret();
+    if hybrid_pq::is_forbidden_mlkem768_key(s) {
+        return Err(DecryptError::Age(
+            "mlkem768 is not accepted; use mlkem1024x25519-sha512".to_string(),
+        ));
+    }
+    let parsed = hybrid_pq::HybridPqIdentity::from_armored_secret(s)
+        .map_err(|e| DecryptError::Age(e.to_string()))?;
     Ok(SoftwareIdentity { inner: parsed })
 }
 
 pub struct SoftwareIdentity {
-    inner: age::x25519::Identity,
+    inner: hybrid_pq::HybridPqIdentity,
+}
+
+impl SoftwareIdentity {
+    pub fn generate() -> Self {
+        Self {
+            inner: hybrid_pq::HybridPqIdentity::generate(),
+        }
+    }
+
+    pub fn from_hybrid_pq(id: hybrid_pq::HybridPqIdentity) -> Self {
+        Self { inner: id }
+    }
+
+    pub fn armored_pubkey(&self) -> ArmoredAgeRecipient {
+        self.inner.armored_pubkey()
+    }
+
+    pub fn to_armored_secret(&self) -> ArmoredAgeSecret {
+        self.inner.to_armored_secret()
+    }
 }
 
 impl Identity for SoftwareIdentity {
-    fn try_unwrap_stanza(&self, _stanza: &Stanza) -> Result<Option<FileKey>, IdentityError> {
-        Ok(None)
+    fn try_unwrap_stanza(&self, stanza: &Stanza) -> Result<Option<FileKey>, IdentityError> {
+        self.inner.try_unwrap_stanza(stanza)
     }
 
     fn display(&self) -> &str {
-        "software age identity"
+        self.inner.display()
+    }
+}
+
+#[cfg(test)]
+mod security_unit_tests {
+    use super::*;
+
+    #[test]
+    fn decrypt_refuses_all_retired_and_legacy_stanzas() {
+        let id = HybridPqIdentity::generate();
+        let ids: Vec<Box<dyn Identity>> = vec![Box::new(id)];
+        let mac86 = "A".repeat(container::HEADER_MAC_B64_LEN);
+
+        let cases = [
+            ("mlkem768x25519 AAAA", "mlkem768"),
+            ("mlkem1024x25519-sha256 AAAA BBBB", "mlkem1024x25519-sha256"),
+            ("ragedroid-keystore-v1 AAAA BBBB", "ragedroid-keystore"),
+            ("ragedroid-keystore-v2 AAAA BBBB", "ragedroid-keystore"),
+            ("X25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "X25519"),
+            ("scrypt AAAAAAAAAAAAAAAAAAAAAA 18", "scrypt"),
+            (
+                "piv-p256 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA BBBBBB",
+                "piv-p256 X25519 v1",
+            ),
+            (
+                "webauthn-prf-v1 Y3JlZA example.com AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "4 arguments",
+            ),
+            (
+                "fido2-hmac Y3JlZA AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA example.com",
+                "4 arguments",
+            ),
+        ];
+
+        for (header, expected_substr) in cases {
+            let blob = AgeBlob::from_bytes(
+                format!("ragewarden.org/v2\n-> {header}\nBBBB\n--- {mac86}\nDDDD").into_bytes(),
+            );
+            let err = decrypt(&blob, &ids).unwrap_err();
+            assert!(
+                err.to_string().contains(expected_substr),
+                "for `{header}`, expected `{expected_substr}`, got `{err}`"
+            );
+        }
     }
 
-    fn as_software_age_identity(&self) -> Option<&age::x25519::Identity> {
-        Some(&self.inner)
+    #[test]
+    fn encrypt_rejects_low_order_yubikey_piv_x25519_pubkey() {
+        let mut u1 = [0u8; 32];
+        u1[0] = 1;
+        for low_order in [[0u8; 32], u1] {
+            let r = Recipient::YubiKeyPiv {
+                public_key: low_order,
+                serial: 1,
+                slot: 0x9a,
+            };
+            assert!(matches!(
+                encrypt(b"secret", &[r]).unwrap_err(),
+                EncryptError::Recipient(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn prepared_recipients_round_trip_multiple_items_and_descriptors() {
+        let id1 = HybridPqIdentity::generate();
+        let id2 = HybridPqIdentity::generate();
+        let recipients = vec![
+            Recipient::SoftwarePassphrase {
+                armored_pubkey: id1.armored_pubkey(),
+            },
+            Recipient::SoftwarePassphrase {
+                armored_pubkey: id2.armored_pubkey(),
+            },
+        ];
+        let prepared = prepare_recipients(&recipients).unwrap();
+        assert_eq!(prepared.len(), 2);
+        assert!(!prepared.is_empty());
+
+        let ids1: Vec<Box<dyn Identity>> = vec![Box::new(id1.clone())];
+        let ids2: Vec<Box<dyn Identity>> = vec![Box::new(id2.clone())];
+        for i in 0..5 {
+            let msg = format!("prepared-secret-{i}");
+            let blob = encrypt_prepared(msg.as_bytes(), &prepared, &[]).unwrap();
+            assert_eq!(decrypt(&blob, &ids1).unwrap().as_slice(), msg.as_bytes());
+            assert_eq!(decrypt(&blob, &ids2).unwrap().as_slice(), msg.as_bytes());
+            let descs = recipient_descriptors(blob.as_str().unwrap());
+            assert_eq!(descs, vec![id1.to_public().descriptor(), id2.to_public().descriptor()]);
+        }
+
+        assert!(matches!(
+            prepare_recipients(&[]).unwrap_err(),
+            EncryptError::NoRecipients
+        ));
     }
 }

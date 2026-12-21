@@ -38,4 +38,4 @@ data class Recipient(
  * this side collapsing it was how the two disagreed.
  */
 @Serializable
-enum class RecipientKind { YubiKey, Fido2, PasskeyPrf, StrongBox, Recovery, Software }
+enum class RecipientKind { YubiKey, Fido2, PasskeyPrf, DevicePq, Recovery, Software }

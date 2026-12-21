@@ -24,21 +24,23 @@ const registry = (page: Page) =>
 
 async function openRecoveryNew(page: Page) {
   await page.getByTitle('Settings').click();
-  await page.getByText('Paper recovery', { exact: true }).click();
-  await page.getByRole('button', { name: 'Create a recovery phrase' }).click();
-  await page.getByRole('button', { name: 'Generate a phrase' }).click();
+  await page.getByText('Paper backup', { exact: true }).click();
+  await page.getByRole('button', { name: 'Create backup phrase' }).click();
+  await page.getByRole('button', { name: 'Generate phrase' }).click();
   await expect(page.locator('.phrase-grid')).toBeVisible();
 }
 
 async function confirmPopupPhrase(page: Page): Promise<string> {
   const words = (await page.locator('.phrase-word .mono').allTextContents()).map(w => w.trim());
-  const labels = page.locator('label.field > .eyebrow', { hasText: /^Word \d+$/ });
+  await page.getByRole('button', { name: 'Saved on paper' }).click();
+  await expect(page.locator('.phrase-grid'), 'the check hides the words').toHaveCount(0);
+  const labels = page.locator('label.field > .field-label', { hasText: /^Word \d+$/ });
   const n = await labels.count();
   for (let i = 0; i < n; i++) {
     const idx = Number((await labels.nth(i).textContent())!.replace(/\D+/g, '')) - 1;
     await page.getByLabel(`Word ${idx + 1}`, { exact: true }).fill(words[idx]);
   }
-  await page.getByRole('button', { name: 'I have written it down' }).click();
+  await page.getByRole('button', { name: 'Confirm & publish' }).click();
   return words.join(' ');
 }
 
@@ -60,17 +62,20 @@ test('a recovery phrase reaches the registry only after three words are confirme
   await expect(page.locator('#vault-list')).toBeVisible({ timeout: 30_000 });
   await openRecoveryNew(page);
   const phrase = await confirmPopupPhrase(page);
-  await expect(page.getByText('Recovery phrase published')).toBeVisible();
+  await expect(page.getByText('Backup active')).toBeVisible();
   expect(await recoveries(), 'confirming publishes exactly one entry').toBe(1);
 
-  const secret = `paper-${randomSuffix()}`;
-  await page.evaluate(([n, s]) => (window as unknown as Vault).RagewardenVault.setCipher(n, s), [`paper-item`, secret]);
-  await page.getByRole('button', { name: 'Test it now' }).click();
-  await expect(page.getByText('Test your paper backup')).toBeVisible();
+  await page.getByRole('button', { name: 'Check paper copy' }).click();
+  await expect(page.getByText('Check copy')).toBeVisible();
+  const words = phrase.split(' ');
+  const swapped = [words[1], words[0], ...words.slice(2)].join(' ');
+  await page.locator('textarea').fill(swapped);
+  await page.getByRole('button', { name: 'Check', exact: true }).click();
+  await expect(page.getByText(/No match|Check spelling against paper|not a valid recovery phrase/)).toBeVisible({ timeout: 15_000 });
   await page.locator('textarea').fill(phrase);
-  await page.getByRole('button', { name: 'Open the item' }).click();
-  await expect(page.locator('.secret-value')).toHaveText(secret, { timeout: 30_000 });
-  await expect(page.locator('.secret-value'), 'the recovered value hides itself').toHaveCount(0, { timeout: 13_000 });
+  await page.getByRole('button', { name: 'Check', exact: true }).click();
+  await expect(page.getByText('Match confirmed')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('.secret-value'), 'checking decrypts nothing').toHaveCount(0);
   await page.close();
 });
 
@@ -94,22 +99,22 @@ test('popup ceremonies name action, item and destination before the authenticato
   await popup.locator('.vrow-name', { hasText: name }).click();
 
   const password = popup.getByRole('group', { name: 'Password' });
-  for (const name of ['Autofill', 'Copy', 'Reveal']) {
-    await expect(password.getByRole('button', { name, exact: true }),
-      `the ${name} button is named "${name}", not by the field label`).toHaveCount(1);
+  for (const label of ['Fill', 'Copy', 'Reveal']) {
+    await expect(password.getByRole('button', { name: label, exact: true }),
+      `the ${label} button is named "${label}", not by the field label`).toHaveCount(1);
   }
-  await expect(popup.getByRole('group', { name: 'One-time code' })
-    .getByRole('button', { name: 'Show TOTP code', exact: true })).toHaveCount(1);
+  await expect(popup.getByRole('button', { name: 'Code', exact: true }),
+    'no TOTP field: no one-time code row before the secret is open').toHaveCount(0);
 
   await popup.evaluate(() => { (window as unknown as { __askedWith: string[] }).__askedWith = []; });
   await popup.getByRole('button', { name: 'Reveal', exact: true }).click();
-  await expect(popup.locator('.secret-value')).toHaveText(TOTP_SEED, { timeout: 30_000 });
+  await expect(popup.locator('.secret-value:not(.totp-code)')).toHaveText(TOTP_SEED, { timeout: 30_000 });
   const asked = await popup.evaluate(() => (window as unknown as { __askedWith: string[] }).__askedWith);
   expect(asked.length, 'the reveal went through the authenticator').toBeGreaterThan(0);
-  expect(asked[0]).toContain(`Reveal ${name}`);
-  expect(asked[0]).toContain('to this screen');
+  expect(asked[0]).toContain('Reveal');
+  expect(asked[0]).toContain(name);
+  expect(asked[0]).toContain('This screen');
 
-  await popup.getByRole('button', { name: 'Show TOTP code', exact: true }).click();
   const code = (await popup.locator('.totp-code').textContent({ timeout: 30_000 }))!.trim();
   const expected = await popup.evaluate(async (seed) => {
     const wasm = await (window as unknown as Vault).RagewardenVault.crypto.init();
@@ -118,6 +123,16 @@ test('popup ceremonies name action, item and destination before the authenticato
   }, TOTP_SEED);
   expect(code).toMatch(/^\d{6}$/);
   expect(code).toBe(expected);
+
+  const plain = `plain-${randomSuffix()}`;
+  await popup.evaluate(([n, s]) => (window as unknown as Vault).RagewardenVault.setCipher(n, s), [plain, 'correct horse battery staple']);
+  await popup.reload();
+  await waitForBootstrap(popup);
+  await popup.locator('.vrow-name', { hasText: plain }).click();
+  await popup.getByRole('button', { name: 'Reveal', exact: true }).click();
+  await expect(popup.locator('.secret-value')).toHaveText('correct horse battery staple', { timeout: 30_000 });
+  await expect(popup.locator('.totp-code'), 'a password is not a seed').toHaveCount(0);
+  await expect(popup.getByRole('group', { name: 'TOTP' })).toBeHidden();
   await popup.close();
 });
 
@@ -127,7 +142,7 @@ test('popup sheets are modal dialogs: focus inside, Escape closes, focus returns
   const toggle = first.locator('.ragewarden-onb-toggle button');
   await toggle.focus();
   await first.keyboard.press('Enter');
-  await expect(first.locator('.ragewarden-onb-card h1')).toHaveText('Create a Bitwarden account');
+  await expect(first.locator('.ragewarden-onb-card h1')).toHaveText('Create account');
   await first.close();
 
   const { page } = await signIn(context, popupUrl, vaultwardenUrl);
@@ -161,7 +176,7 @@ test('the vault list puts the active tab\'s items first', async ({ context, popu
   await site.bringToFront();
   await page.reload();
   await waitForBootstrap(page);
-  await expect(page.locator('#vault-list .eyebrow').first()).toHaveText(/For this site · login\.example\.test/, { timeout: 30_000 });
+  await expect(page.locator('#vault-list .section-heading').first()).toHaveText('login.example.test', { timeout: 30_000 });
   await expect(page.locator('#vault-list .vrow-name').first()).toHaveText('zzz-here');
   await site.close();
   await page.close();
@@ -194,7 +209,7 @@ test('edits send only what changed: a rename or folder move needs no tap; a new 
   await page.locator('.vrow-name', { hasText: 'edit-me' }).click();
   await page.getByTitle('Edit').click();
   await page.getByLabel('Name', { exact: true }).fill('edited');
-  await page.locator('label.field', { has: page.locator('.eyebrow', { hasText: /^Folder$/ }) }).locator('select').selectOption(folderId);
+  await page.locator('label.field', { has: page.locator('.field-label', { hasText: /^Folder$/ }) }).locator('select').selectOption(folderId);
   const before = await gets();
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.locator('.appbar-title')).toHaveText('edited', { timeout: 30_000 });
@@ -230,7 +245,7 @@ test('a write wraps to this browser\'s own passkey with one tap and fresh salts'
   const { page } = await signIn(context, popupUrl, vaultwardenUrl, { passkey: true });
   type Bridge = { RagewardenVault: {
     setCipher(n: string, s: string): Promise<{ id?: string; Id?: string }>;
-    stanzaSummary(id: string): Promise<{ prfCredentialIdsB64: string[]; x25519: number }>;
+    stanzaSummary(id: string): Promise<{ prfCredentialIdsB64: string[]; mlkem1024x25519: number }>;
     revealPassword(id: string): Promise<string>;
     hardware: { inventory(): Promise<{ passkeys: unknown[] }> };
   } };
@@ -249,29 +264,45 @@ test('a write wraps to this browser\'s own passkey with one tap and fresh salts'
   await waitForBootstrap(page);
   const summary = await page.evaluate((cid) => (window as unknown as Bridge).RagewardenVault.stanzaSummary(cid), id);
   expect(summary.prfCredentialIdsB64.some(c => own.includes(c)), 'the item carries a stanza for this browser\'s passkey').toBe(true);
-  expect(summary.x25519, 'and still the public-key recipients').toBeGreaterThan(0);
+  expect(summary.mlkem1024x25519, 'and still the mlkem1024x25519-sha512 public-key recipients').toBeGreaterThan(0);
+  expect((summary as Record<string, unknown>).x25519, 'no legacy X25519 field in greenfield summary').toBeUndefined();
   expect(await page.evaluate((cid) => (window as unknown as Bridge).RagewardenVault.revealPassword(cid), id)).toBe('own-secret');
   await page.close();
 });
 
-test('an item in the pre-wrap-salt format is flagged and Re-save rewrites it', async ({ context, popupUrl, vaultwardenUrl }) => {
+test('pair device shows QR + SAS and paper backup exports 3-frame public-key QR without private keys', async ({ context, popupUrl, vaultwardenUrl }) => {
   test.setTimeout(150_000);
   const { page } = await signIn(context, popupUrl, vaultwardenUrl, { passkey: true });
-  const saved = await page.evaluate(() => (window as unknown as { RagewardenVault: {
-    setCipher(n: string, s: string): Promise<{ id?: string; Id?: string }> } }).RagewardenVault.setCipher('legacy-item', 'legacy-secret'));
-  const id = (saved.id ?? saved.Id)!;
-  await page.reload();
-  await waitForBootstrap(page);
-  // No writer produces the old format any more; flag the row the way a snapshot of one does.
-  await page.evaluate((cid) => (window as unknown as { __ragewardenMarkLegacyWrap(id: string): void }).__ragewardenMarkLegacyWrap(cid), id);
-  await page.evaluate(() => window.dispatchEvent(new Event('ragewarden:vault-updated')));
-  const row = page.locator('.vrow', { hasText: 'legacy-item' });
-  await expect(row.locator('.tag', { hasText: 're-save' })).toBeVisible();
-  await row.click();
-  await expect(page.getByText('Older wrapping')).toBeVisible();
-  await page.getByRole('button', { name: 'Re-save' }).click();
-  await expect(page.getByText('Re-saved in the current format.')).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByText('Older wrapping'), 'the fresh snapshot no longer flags it').toHaveCount(0);
+
+  await page.getByTestId('pair-btn').click();
+  const dialog = page.getByRole('dialog', { name: 'Pair device' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('.qr-box svg')).toBeVisible({ timeout: 15_000 });
+  await expect(dialog.locator('.sas-code')).toHaveText(/^[0-9A-F]{4} · [0-9A-F]{4}$/);
+  await expect(dialog.getByRole('button', { name: 'Copy code' })).toBeVisible();
+
+  await dialog.getByRole('button', { name: 'Pair another' }).click();
+  await expect(dialog.getByPlaceholder('rw-pair://v1?...')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Verify', exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await expect(dialog).toHaveCount(0);
+
+  await openRecoveryNew(page);
+  await page.getByRole('button', { name: 'Export key' }).click();
+  await expect(page.locator('.qr-box svg')).toBeVisible({ timeout: 15_000 });
+  const pills = page.locator('.frame-pill');
+  await expect(pills).toHaveCount(3);
+  await expect(pills.nth(0)).toHaveText('1 / 3');
+  await expect(page.getByRole('button', { name: 'Copy public key' })).toBeVisible();
+
+  const deriveDrawer = page.locator('details.drawer-details', { hasText: 'Derive key' });
+  await expect(deriveDrawer).toBeVisible();
+  await deriveDrawer.locator('summary').click();
+  await deriveDrawer.getByLabel('Purpose', { exact: true }).fill('workstation');
+  await deriveDrawer.getByLabel('Index', { exact: true }).fill('1');
+  await deriveDrawer.getByRole('button', { name: 'Derive', exact: true }).click();
+  await expect(page.getByText('workstation #1', { exact: true })).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('body')).not.toContainText('AGE-SECRET-KEY');
   await page.close();
 });
 
@@ -279,13 +310,35 @@ test('the generator fills the secret from core\'s generator', async ({ context, 
   const { page } = await signIn(context, popupUrl, vaultwardenUrl);
   await page.getByTitle('Add item').click();
   const secret = page.locator('textarea');
-  await page.getByRole('button', { name: 'Generate password', exact: true }).click();
+  await page.getByRole('button', { name: 'Password', exact: true }).click();
   await expect(secret).toHaveValue(/^.{20}$/);
   const pw = await secret.inputValue();
   for (const cls of [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/]) expect(pw).toMatch(cls);
-  await page.getByRole('button', { name: 'Generate password', exact: true }).click();
+  await page.getByRole('button', { name: 'Password', exact: true }).click();
   await expect(secret, 'every press draws a new one').not.toHaveValue(pw);
-  await page.getByRole('button', { name: 'Generate passphrase', exact: true }).click();
+  await page.getByRole('button', { name: 'Passphrase', exact: true }).click();
   expect((await secret.inputValue()).split('-')).toHaveLength(6);
+
+  await page.getByText('Options', { exact: true }).click();
+  await page.getByLabel('Words', { exact: true }).fill('8');
+  await page.getByLabel('Words', { exact: true }).press('Tab');
+  await page.getByLabel('Separator', { exact: true }).fill('.');
+  await page.getByLabel('Separator', { exact: true }).press('Tab');
+  await page.getByLabel('Caps', { exact: true }).check();
+  await page.getByLabel('Digit', { exact: true }).check();
+  await expect(secret, 'a changed option regenerates').toHaveValue(/^([A-Z][a-z]*\d?\.){7}[A-Z][a-z]*\d?$/);
+  expect((await secret.inputValue()).replace(/\D/g, '')).toHaveLength(1);
+
+  await page.getByLabel('Length', { exact: true }).fill('32');
+  await page.getByLabel('Length', { exact: true }).press('Tab');
+  await page.getByLabel('!@#', { exact: true }).uncheck();
+  await page.getByRole('button', { name: 'Password', exact: true }).click();
+  await expect(secret).toHaveValue(/^[A-Za-z0-9]{32}$/);
+
+  await page.reload();
+  await waitForBootstrap(page);
+  await page.getByTitle('Add item').click();
+  await page.getByRole('button', { name: 'Passphrase', exact: true }).click();
+  await expect(page.locator('textarea'), 'the options are remembered').toHaveValue(/^([A-Z][a-z]*\d?\.){7}[A-Z][a-z]*\d?$/);
   await page.close();
 });

@@ -9,11 +9,10 @@ import ragewarden.ragedroid.jni.RageNative
 @RunWith(AndroidJUnit4::class)
 class KeystoreMockRoundTripTest {
     @Test
-    fun mock_keystore_identity_opens_a_real_ragedroid_keystore_v1_stanza() {
+    fun mock_device_pq_identity_opens_a_real_mlkem1024x25519_stanza() {
         System.setProperty(MockHardware.ENV_VAR, "1")
-        val identity = AndroidKeystoreIdentity.enrollMock("mock-ks")
-        val pub = identity.expectedPublicKey.joinToString(",") { (it.toInt() and 0xFF).toString() }
-        val recipients = """[{"type":"android_keystore","public_key":[$pub],"key_handle":"mock-ks"}]"""
+        val identity = DevicePqIdentity.enrollMock("mock-pq")
+        val recipients = """[{"type":"software_passphrase","armored_pubkey":"${identity.armoredPubkey}"}]"""
         val plaintext = "correct horse battery staple".toByteArray()
         val blob = RageNative.encryptToRecipients(plaintext, recipients.toByteArray(), "[]".toByteArray())
         val opened = RageNative.decryptWithIdentities(blob, arrayOf<KotlinIdentity>(identity))
@@ -22,11 +21,19 @@ class KeystoreMockRoundTripTest {
 
     @Test
     fun a_kotlin_identity_is_called_back_through_the_jni_and_opens_its_stanza() {
-        val identity = SoftwareP256Identity("test-ks")
-        val pub = identity.publicKey.joinToString(",") { (it.toInt() and 0xFF).toString() }
-        val recipients = """[{"type":"android_keystore","public_key":[$pub],"key_handle":"test-ks"}]"""
+        System.setProperty(MockHardware.ENV_VAR, "1")
+        val identity = DevicePqIdentity.enrollMock("callback-pq")
+        val wrapper = object : KotlinIdentity {
+            override val displayLabel: String get() = "test callback PQ key"
+            override suspend fun tryUnwrap(
+                stanzaTag: String,
+                stanzaArgs: Array<String>,
+                stanzaBody: ByteArray,
+            ): ByteArray? = identity.tryUnwrap(stanzaTag, stanzaArgs, stanzaBody)
+        }
+        val recipients = """[{"type":"software_passphrase","armored_pubkey":"${identity.armoredPubkey}"}]"""
         val plaintext = "minified callbacks still resolve".toByteArray()
         val blob = RageNative.encryptToRecipients(plaintext, recipients.toByteArray(), "[]".toByteArray())
-        assertArrayEquals(plaintext, RageNative.decryptWithIdentities(blob, arrayOf<KotlinIdentity>(identity)))
+        assertArrayEquals(plaintext, RageNative.decryptWithIdentities(blob, arrayOf<KotlinIdentity>(wrapper)))
     }
 }

@@ -46,6 +46,13 @@ pub struct SessionDto {
 #[serde(rename_all = "camelCase")]
 pub struct VaultDto {
     pub items: Vec<VaultItemDto>,
+    pub folders: Vec<FolderNameDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FolderNameDto {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -153,4 +160,8 @@ pub struct VaultItemDto {
     /// What the rage blob holds, by Bitwarden field name; those fields are
     /// absent above and need a tap.
     pub protected_fields: Vec<String>,
+
+    /// The server revision this copy is of; a write made from it names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }

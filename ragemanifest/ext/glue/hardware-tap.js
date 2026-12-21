@@ -11,26 +11,6 @@ import {
 
 export { mockTapAllowed, BACKEND_MOCK, BACKEND_NATIVE_HOST, BACKEND_WEBAUTHN_PRF, NATIVE_HOST_TAP_BACKENDS };
 
-/*
- * A ceremony performed by a device this browser cannot reach, narrated back by
- * the rageterm native host (glue/native-host.js). The browser never sees the
- * authenticator here: it sees a `tap` block on a JSON reply. That is weaker
- * evidence than a WebAuthn assertion -- nothing here is signed, and a host
- * process that lied would not be caught by this file -- so the receipt is built
- * strictly from what the host claimed, with no field allowed to default to the
- * flattering value, and is then put through the same sealReceipt()/
- * assertReceiptIsRealTap() gate as everything else.
- */
-
-/*
- * `tap.backend` values a native-host reply may carry. These are the stanza
- * families rageterm gates on a physical touch (`tag_is_hardware_gated` in
- * rageterm/src/native_host.rs). Anything else -- including a reply that names
- * `webauthn-prf-v1`, which this browser opens itself with a real assertion -- is
- * a malformed reply, not a new backend to trust.
- */
-
-
 export class NoHardwareError extends Error {
     constructor(message, detail = {}) {
         super(message);
@@ -139,14 +119,28 @@ async function knownPublicKeys() {
     }
 }
 
-async function sealVerified(receipt) {
+function mergePublicKeys(base, extra) {
+    const out = Object.create(null);
+    for (const src of [extra, base]) {
+        if (!src || typeof src !== 'object') continue;
+        for (const k of Object.keys(src)) {
+            if (Object.prototype.hasOwnProperty.call(src, k)) {
+                out[k] = src[k];
+            }
+        }
+    }
+    return out;
+}
+
+async function sealVerified(receipt, extraPublicKeys = null) {
+    const publicKeys = mergePublicKeys(await knownPublicKeys(), extraPublicKeys);
     const { signatureVerified } = await verifyReceipt(receipt, {
-        allowMock: false, publicKeys: await knownPublicKeys(),
+        allowMock: false, publicKeys,
     });
     return sealReceipt({ ...receipt, signatureVerified }, false);
 }
 
-export async function performPrfTap({ pairs, rpId, action, destination, origin, cipherId }) {
+export async function performPrfTap({ pairs, rpId, action, destination, origin, cipherId, extraPublicKeys = null }) {
     if (!Array.isArray(pairs) || pairs.length === 0) {
         throw new NoHardwareError(
             'performPrfTap: this blob carries no webauthn-prf recipient stanza, '
@@ -186,7 +180,7 @@ export async function performPrfTap({ pairs, rpId, action, destination, origin, 
             userPresent: !!(r.flags && r.flags.userPresent),
             userVerified: !!(r.flags && r.flags.userVerified),
             ...r.evidence,
-        }),
+        }, extraPublicKeys),
     };
 }
 
@@ -204,12 +198,6 @@ function askWorker(message) {
     });
 }
 
-/**
- * A phone passkey (rp id ragewarden.decent.foundation) through the relay page:
- * the worker opens it, checks the answer, and the answer is checked again here
- * against the passkey's published key before its PRF output is used.
- * `credentials` are the registry's phone passkeys (relayCredentialsFromRegistry).
- */
 export async function performRelayPrfTap({ pairs, credentials, action, destination, origin, cipherId }) {
     const asked = [];
     for (const p of pairs || []) {
@@ -299,14 +287,6 @@ export async function performPresenceTap({ credentialIds, rpId, action, destinat
     };
 }
 
-/**
- * Refusal raised when a native-host reply cannot be turned into a receipt.
- *
- * Distinct from NoHardwareError on purpose: "there is no key here" is a state a
- * caller may recover from by trying another identity, whereas "a host answered
- * and its answer does not evidence a ceremony" must never be retried into a
- * success. Callers propagate this; nothing swallows it.
- */
 export class NativeTapRefusedError extends Error {
     constructor(message) {
         super(`hardware-tap: ${message}`);
@@ -315,25 +295,6 @@ export class NativeTapRefusedError extends Error {
     }
 }
 
-/**
- * Build a receipt for a ceremony performed by the rageterm native host.
- *
- * `tap` is CONTRACT 1: the block rageterm attaches to an `unwrap_stanza` reply
- * -- `{ backend, touched, verified, device, slot, at }`. Everything read out of
- * it is read strictly: `touched`/`verified` must be actual booleans, not
- * truthy, so an absent field cannot arrive as "yes" and a string "false" cannot
- * arrive as "yes" either. The truth VALUES are not judged here -- `touched:
- * false` produces `userPresent: false` and is refused by sealReceipt()'s
- * pre-existing real-backend rule, which is the rule this bridge was required to
- * pass rather than route around.
- *
- * Nothing in this receipt is verifiable by the browser. The host is a separate
- * process reached over a pipe, and a compromised or patched host can put
- * `touched: true` on a reply it read off disk. What this function buys is that
- * the browser fails closed on every reply that does NOT claim a ceremony, and
- * that the claim is recorded in the same evidence trail as a real assertion so
- * an audit can see which unlocks rested on it.
- */
 export function performNativeHostTap({
     tap, attested = false, host = '', action = '', destination = '', origin = '', cipherId = '',
 } = {}) {
@@ -379,18 +340,6 @@ export function performNativeHostTap({
     }, false);
 }
 
-/**
- * Create a credential, through the same backend gate as every other ceremony.
- *
- * Enrolment used to bypass this file entirely -- `vault.enrollPasskey` called
- * `navigator.credentials.create` directly. That left mock builds half-built: a
- * VM could fabricate a tap but could not fabricate the credential to tap, so it
- * could never publish a recipient, never write a rage-protected item, and never
- * reach the tap path the mock existed to exercise.
- *
- * The returned receipt is not a decrypt authorisation and no caller treats it
- * as one; it is here so an enrolment shows up in the same evidence trail.
- */
 export async function performPrfEnroll(opts = {}) {
     const backend = selectedBackend();
     if (backend === BACKEND_MOCK) {

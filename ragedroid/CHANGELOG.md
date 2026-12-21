@@ -7,6 +7,28 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Keys added to the account are approved per phone. A key someone adds to the shared key
+  list (anyone with the master password can) is not encrypted to until it is approved on
+  this phone; the vault shows a banner, and the review screen lists each key's name,
+  device, date and fingerprint with Approve and Not mine (which revokes it everywhere).
+- Removing a key revokes it: no device, the one holding it included, publishes it again,
+  and an older copy of the key list that still has it shows it as waiting for approval.
+- A re-wrap that would remove access for another key (one not approved here, or a passkey
+  only another device holds) is refused: editing asks first, re-encrypting and background
+  rotation leave the item as it is, and the phrase import reports such items.
+- Offline changes: creating, editing, moving and deleting items and folders works without
+  a network. The changes, already encrypted, wait in a sealed queue and show at once; they
+  are sent in order when the server is back. A change to an item edited or deleted on
+  another device meanwhile is set aside and reported on the vault screen, never sent over
+  the other edit. Folder pickers read the saved copy offline.
+- Importing a paper recovery phrase (Settings -> Import recovery phrase, or from an item
+  this phone cannot open): every item the phrase opens is re-wrapped to this phone's keys
+  with one passkey tap, and a phrase missing from the account's key list is restored to
+  it. "Test my paper backup" now only checks the words against the account's keys.
+- Items wrapped only to keys this phone does not hold are tagged "not here" in the list,
+  with a banner offering the phrase import; the item screen says so before any tap.
+- Passphrase generator settings: 3 to 12 words, capitals, a number, and the separator,
+  remembered between uses.
 - Cards, identities and SSH keys as typed Bitwarden items, with a Protect toggle per
   field (several protected fields sealed in one blob); a login's TOTP seed and notes can
   be protected too.
@@ -35,6 +57,23 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Instrumented delivery-flow tests and a macrobenchmark against a real signed-in vault.
 
 ### Changed
+- Edits, re-wraps and phrase imports name the revision they were made from; the server
+  refuses one made from an older copy, and the app says the item changed on another
+  device instead of overwriting it. A re-wrap records the replaced value in history.
+- The key list is updated with a revision check and redone on a fresh copy when another
+  device wrote in between; two key lists are refused. Recipients for a write are chosen
+  from the key list read just before it.
+- The phrase field turns off suggestions, autocorrect and keyboard learning and is cleared
+  after every attempt; the phrase-derived secret is kept in a wiped byte array and items
+  are opened and re-wrapped one at a time.
+- Background rotation never asks for a passkey tap.
+
+### Fixed
+- Importing or checking a phrase never recognised it from the key list (the public key was
+  compared in the wrong form), so each import listed it again as a new entry.
+- The recipient registry is rewritten only when it changed, not on every unlock (that
+  cost a write and a second full sync each time), and the vault list refreshes behind
+  the saved copy after an unlock.
 - Writes go through core's field-preserving cipher builders, so every field of the
   server copy survives an edit, rotation or protect.
 - New writes use a fresh PRF salt per secret, and passkeys wrap as `webauthn-prf-v1`
@@ -45,7 +84,7 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   test fails on any human-text literal in `ui/`, `ime/` or `autofill/`. The vault's errors
   reach toasts as plain sentences ("You're signed out. Sign in and try again."). The lock
   and account screens name the account's real KDF.
-- AGP 9.4.1 on Gradle 9.7.1, compileSdk 37, Kotlin 2.4.20, yubikit 3.2.1; R8 on release.
+- AGP 9.5.2 on Gradle 9.9.2, compileSdk 37, Kotlin 2.4.21, yubikit 3.3.0; R8 on release.
 
 ### Fixed
 - Edits, rotations and protect no longer drop login fields, TOTP, notes or favourites.

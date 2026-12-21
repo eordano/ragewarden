@@ -1,8 +1,6 @@
 #![allow(unsafe_code)]
 #![warn(rust_2018_idioms)]
 
-use std::str::FromStr;
-
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD as B64};
 use jni::objects::{JByteArray, JClass, JObject, JObjectArray, JString};
 use jni::strings::JNIString;
@@ -10,8 +8,8 @@ use jni::sys::{jbyteArray, jobject};
 use jni::{Env, EnvUnowned, jni_str};
 
 use ragewarden_core::stanza_format::{
-    PivStanzaKind, TAG_FIDO2_HMAC, TAG_PIV_P256, TAG_PIV_X25519_V2, TAG_RAGEDROID_KEYSTORE_V1,
-    TAG_RAGEDROID_KEYSTORE_V2, TAG_SCRYPT, TAG_WEBAUTHN_PRF_V1, TAG_X25519, piv_stanza_kind,
+    PivStanzaKind, TAG_FIDO2_HMAC, TAG_PIV_P256, TAG_PIV_X25519_V2, TAG_WEBAUTHN_PRF_V1,
+    piv_stanza_kind,
 };
 use ragewarden_core::sync::{
     self as core_sync, CipherIn, Server, Session, build_meta_cipher, build_rage_cipher,
@@ -25,7 +23,10 @@ mod http;
 mod items_jni;
 mod jni_identity;
 mod lock_jni;
+mod offline_jni;
+mod pq_pairing_jni;
 mod sync_jni;
+mod trust_jni;
 
 use error::{ExKind, guarded, throw_kind};
 use http::{run_async, shared_client};
@@ -170,20 +171,26 @@ pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_encrypt<'local>(
             return std::ptr::null_mut();
         };
 
-        if pubkey_bytes.len() != 32 {
+        let recipient = if pubkey_bytes.len() == ragewarden_core::hybrid_pq::PUBLIC_KEY_BYTES_LEN {
+            match ragewarden_core::HybridPqRecipient::from_bytes(&pubkey_bytes) {
+                Ok(r) => Recipient::SoftwarePassphrase {
+                    armored_pubkey: r.to_armored(),
+                },
+                Err(e) => {
+                    return throw_kind(env, ExKind::MalformedStanza, format!("hybrid pubkey: {e}"));
+                }
+            }
+        } else {
             return throw_kind(
                 env,
                 ExKind::MalformedStanza,
                 format!(
-                    "recipient pubkey must be 32 bytes, got {}",
+                    "recipient pubkey must be {} bytes (mlkem1024x25519-sha512), got {}",
+                    ragewarden_core::hybrid_pq::PUBLIC_KEY_BYTES_LEN,
                     pubkey_bytes.len()
                 ),
             );
-        }
-        let mut pubkey = [0u8; 32];
-        pubkey.copy_from_slice(&pubkey_bytes);
-
-        let recipient = Recipient::X25519 { public_key: pubkey };
+        };
         let blob = match encrypt(&plaintext_bytes, &[recipient]) {
             Ok(b) => b,
             Err(e) => return throw_kind(env, ExKind::AeadFailure, format!("encrypt: {e}")),
@@ -385,8 +392,9 @@ pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_generateSoftware
     _class: JClass<'local>,
 ) -> jni::sys::jstring {
     guarded(env, |env| {
-        let secret = age::x25519::Identity::generate();
-        match env.new_string(secret.to_string().expose_secret()) {
+        let secret = ragewarden_core::SoftwareIdentity::generate();
+        let armored = secret.to_armored_secret();
+        match env.new_string(armored.expose_secret()) {
             Ok(s) => s.into_raw(),
             Err(e) => {
                 let _ = env.throw_new(
@@ -407,20 +415,28 @@ pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_pubkeyFromArmore
 ) -> jbyteArray {
     guarded(env, |env| {
         let armored: String = or_throw!(env, armored_secret.try_to_string(env), "get_string");
-        let secret = match age::x25519::Identity::from_str(armored.trim()) {
+        let parsed = match ragewarden_core::ArmoredAgeSecret::try_new(armored.trim().to_string()) {
             Ok(s) => s,
             Err(e) => {
                 return throw_kind(env, ExKind::MalformedStanza, format!("identity parse: {e}"));
             }
         };
-        let pubkey_armored = secret.to_public().to_string();
-        let raw = match ragewarden_core::bech32::decode_age_x25519(&pubkey_armored) {
-            Some(r) => r,
-            None => {
+        let secret = match ragewarden_core::software_passphrase_identity(&parsed) {
+            Ok(s) => s,
+            Err(e) => {
+                return throw_kind(env, ExKind::MalformedStanza, format!("identity parse: {e}"));
+            }
+        };
+        let pubkey_armored = secret.armored_pubkey();
+        let raw: Vec<u8> = match ragewarden_core::HybridPqRecipient::from_armored(
+            pubkey_armored.as_str(),
+        ) {
+            Ok(h) => h.to_bytes(),
+            Err(e) => {
                 return throw_kind(
                     env,
                     ExKind::MalformedStanza,
-                    "could not bech32-decode age public key from secret",
+                    format!("could not decode hybrid PQ public key from secret: {e}"),
                 );
             }
         };
@@ -509,6 +525,27 @@ pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_generatePassphra
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_generatePassphraseWith<'local>(
+    env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    words: jni::sys::jint,
+    separator: JString<'local>,
+    capitalize: jni::sys::jboolean,
+    include_number: jni::sys::jboolean,
+) -> jni::sys::jstring {
+    guarded(env, |env| {
+        let separator: String = or_throw!(env, separator.try_to_string(env), "separator");
+        let opts = ragewarden_core::generator::PassphraseOptions {
+            words: usize::try_from(words).unwrap_or(0),
+            separator: &separator,
+            capitalize: capitalize == jni::sys::JNI_TRUE,
+            include_number: include_number == jni::sys::JNI_TRUE,
+        };
+        generated_to_jstring(env, ragewarden_core::generator::passphrase_with(&opts))
+    })
+}
+
 fn generated_to_jstring(
     env: &mut Env<'_>,
     generated: Result<zeroize::Zeroizing<String>, ragewarden_core::generator::GeneratorError>,
@@ -533,8 +570,6 @@ fn generated_to_jstring(
         }
     }
 }
-
-use secrecy::ExposeSecret;
 
 fn build_server_or_throw(env: &mut Env<'_>, api_url: &str, identity_url: &str) -> Option<Server> {
     let server = Server::new(api_url, identity_url);
@@ -643,8 +678,48 @@ fn session_from_dto_or_throw(env: &mut Env<'_>, dto: &SessionDto) -> Option<(Ser
     Some((server, session))
 }
 
+struct CachedJniSession {
+    blob_len: usize,
+    blob_hash: [u8; 32],
+    server: Server,
+    session: Session,
+}
+
+static SESSION_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedJniSession>>> =
+    std::sync::OnceLock::new();
+
+fn session_cache() -> &'static std::sync::Mutex<Option<CachedJniSession>> {
+    SESSION_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn hash_blob(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
+/// Drops the cached outer Bitwarden session keys from native memory when the
+/// vault locks or signs out. Rage-layer keys are never cached here.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_clearSessionCache<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    if let Ok(mut guard) = session_cache().lock() {
+        *guard = None;
+    }
+}
+
 fn parse_session_blob(env: &mut Env<'_>, blob: &JByteArray<'_>) -> Option<(Server, Session)> {
-    let bytes = jbyte_array_to_vec(env, blob)?;
+    let bytes = zeroize::Zeroizing::new(jbyte_array_to_vec(env, blob)?);
+    let len = bytes.len();
+    let digest = hash_blob(&bytes);
+    if let Ok(guard) = session_cache().lock() {
+        if let Some(hit) = guard.as_ref() {
+            if hit.blob_len == len && hit.blob_hash == digest {
+                return Some((hit.server.clone(), hit.session.clone()));
+            }
+        }
+    }
     let dto: SessionDto = match serde_json::from_slice(&bytes) {
         Ok(d) => d,
         Err(e) => {
@@ -655,7 +730,16 @@ fn parse_session_blob(env: &mut Env<'_>, blob: &JByteArray<'_>) -> Option<(Serve
             return None;
         }
     };
-    session_from_dto_or_throw(env, &dto)
+    let (server, session) = session_from_dto_or_throw(env, &dto)?;
+    if let Ok(mut guard) = session_cache().lock() {
+        *guard = Some(CachedJniSession {
+            blob_len: len,
+            blob_hash: digest,
+            server: server.clone(),
+            session: session.clone(),
+        });
+    }
+    Some((server, session))
 }
 
 fn cipher_in_from_json(bytes: &[u8]) -> Result<CipherIn, serde_json::Error> {
@@ -665,149 +749,81 @@ fn cipher_in_from_json(bytes: &[u8]) -> Result<CipherIn, serde_json::Error> {
 fn build_vault_dto(session: &Session, vault: &core_sync::Vault) -> VaultDto {
     use rayon::prelude::*;
 
+    let user_keys = core_sync::ItemKeys::user(session).ok();
     let folder_names: std::collections::BTreeMap<String, String> = vault
         .folders
         .par_iter()
         .filter_map(|f| {
-            core_sync::decrypt_string(session, &f.name)
-                .ok()
+            user_keys
+                .as_ref()
+                .and_then(|k| k.decrypt(&f.name).ok())
                 .map(|n| (f.id.clone(), n))
         })
         .collect();
     let items: Vec<VaultItemDto> = vault
         .ciphers
         .par_iter()
-        .map(|c| shape_cipher(session, c, &folder_names))
+        .map(|c| shape_cipher(user_keys.as_ref(), c, &folder_names))
         .collect();
-    VaultDto { items }
+    let folders = folder_names
+        .iter()
+        .map(|(id, name)| sync_jni::FolderNameDto {
+            id: id.clone(),
+            name: name.clone(),
+        })
+        .collect();
+    VaultDto { items, folders }
 }
 
-/// Recipient descriptors parsed out of an armored age blob's header.
-///
-/// Replaces a hardcoded `vec!["software-demo"]`, which matched no recipient id
-/// the Kotlin side had ever seen. Because `VaultItem.recipients` was therefore
-/// always empty after the lookup in `ItemDetailScreen`, every rage-protected
-/// item rendered the "Set up this device" card instead of the reveal controls --
-/// the main reveal path was unreachable for exactly the items the product exists
-/// to protect -- and the multi-identity picker (`recipients.size > 1`) could
-/// never open.
-///
-/// Descriptors are `"<stanza tag>:<identifying arg>"` and are matched against
-/// locally derivable values on the Kotlin side
-/// (`data/RecipientDescriptors.kt`); no key material or private state is
-/// involved, everything here is already public in the blob header.
-///
-/// `X25519` stanzas are emitted bare: age's X25519 arg is the *ephemeral* share,
-/// so a software/paper recipient genuinely cannot be identified from the header
-/// without its private key. Reporting them as an anonymous count is the honest
-/// answer; inventing an id for them would be worse than saying nothing.
-///
-/// The result is a **list, not a set**: one entry per recognised stanza, in
-/// header order, duplicates kept. Two software recipients must not look like
-/// one -- the length is user-visible (`recipients.size > 1` opens the
-/// multi-identity picker, and the reveal sheet says "N software or paper
-/// recipient(s)"), and `RecipientDescriptors.resolve` on the Kotlin side counts
-/// anonymous recipients per element. A previous `if !out.contains(&descriptor)`
-/// dedup collapsed every `X25519` stanza into one, so an item wrapped to two
-/// software keys reported one.
-///
-/// Unrecognised tags are **dropped, not reported**. age writes a random
-/// anti-ossification GREASE stanza into every non-scrypt header
-/// (`age-core::format::grease_the_joint`, tag `"<1-8 random printable>-grease"`,
-/// 0-4 random args), and a catch-all `other => other.to_string()` turned it into
-/// a recipient: a single-recipient item rendered "RAGE · 2", and because the
-/// grease tag is fresh per encryption the miscount was not reproducible. It
-/// would also have surfaced as a phantom hardware key via
-/// `Resolution.unknownHardware`. Only tags this project or age itself defines
-/// name a real recipient, so only those are emitted.
 fn rage_recipient_descriptors(armored: &str) -> Vec<String> {
-    let recorder = StanzaRecorder::default();
-    let seen = recorder.seen();
-    let identities: Vec<Box<dyn Identity>> = vec![Box::new(recorder)];
-    let _ = decrypt(&AgeBlob::from_bytes(armored.as_bytes()), &identities);
-
-    let stanzas = seen.lock().unwrap_or_else(|e| e.into_inner());
-    stanzas.iter().filter_map(stanza_descriptor).collect()
-}
-
-/// The descriptor a single header stanza contributes, or `None` if the stanza
-/// does not name a recipient (GREASE, or a tag from some future age plugin we
-/// cannot speak for). A descriptor names the recipient, not the stanza
-/// format: every PIV shape reads `piv-p256:<recipient tag>` and both keystore
-/// versions read `ragedroid-keystore-v1:<handle>`, so `RecipientDescriptors`
-/// matches a recipient whichever version wrapped it.
-fn stanza_descriptor(s: &ragewarden_core::Stanza) -> Option<String> {
-    let args = &s.args;
-    match s.tag.as_str() {
-        TAG_X25519 | TAG_SCRYPT => Some(s.tag.clone()),
-        TAG_PIV_P256 | TAG_PIV_X25519_V2 => match piv_stanza_kind(s)? {
-            PivStanzaKind::X25519V1 | PivStanzaKind::X25519V2 => {
-                Some(format!("{TAG_PIV_P256}:{}", args[1]))
-            }
-            PivStanzaKind::P256 => Some(format!("{TAG_PIV_P256}:{}", args[0])),
-        },
-        TAG_RAGEDROID_KEYSTORE_V1 | TAG_RAGEDROID_KEYSTORE_V2 if args.len() == 2 => {
-            Some(format!("{TAG_RAGEDROID_KEYSTORE_V1}:{}", args[0]))
+    let mut descriptors = Vec::new();
+    if ragewarden_core::visit_header_stanzas_bytes(armored.as_bytes(), |tag, args| {
+        if let Some(desc) = ragewarden_core::stanza_format::stanza_descriptor_parts(tag, args) {
+            descriptors.push(desc);
         }
-        TAG_FIDO2_HMAC if !args.is_empty() => Some(format!("{TAG_FIDO2_HMAC}:{}", args[0])),
-        TAG_WEBAUTHN_PRF_V1 if !args.is_empty() => {
-            Some(format!("{TAG_WEBAUTHN_PRF_V1}:{}", args[0]))
-        }
-        _ => None,
-    }
-}
-
-/// An identity that unwraps nothing and remembers every stanza it was offered.
-///
-/// `core::decrypt` hands each header stanza to each identity in turn until one
-/// claims it; answering "not mine" to all of them yields the full recipient
-/// list as a side effect, which is the only way to read an age header through
-/// age's parser without a private key. `Identity` is `Send + Sync`, hence the
-/// `Mutex` rather than a `RefCell`.
-#[derive(Default)]
-struct StanzaRecorder {
-    seen: std::sync::Arc<std::sync::Mutex<Vec<ragewarden_core::Stanza>>>,
-}
-
-impl StanzaRecorder {
-    fn seen(&self) -> std::sync::Arc<std::sync::Mutex<Vec<ragewarden_core::Stanza>>> {
-        std::sync::Arc::clone(&self.seen)
-    }
-}
-
-impl Identity for StanzaRecorder {
-    fn try_unwrap_stanza(
-        &self,
-        stanza: &ragewarden_core::Stanza,
-    ) -> Result<Option<ragewarden_core::FileKey>, ragewarden_core::IdentityError> {
-        self.seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(stanza.clone());
-        Ok(None)
-    }
-
-    fn display(&self) -> &str {
-        "stanza-recorder"
+        true
+    })
+    .is_ok()
+    {
+        descriptors
+    } else {
+        Vec::new()
     }
 }
 
 fn shape_cipher(
-    session: &Session,
+    user_keys: Option<&core_sync::ItemKeys>,
     c: &core_sync::Cipher,
     folder_names: &std::collections::BTreeMap<String, String>,
 ) -> VaultItemDto {
+    let owned_cipher_keys;
+    let cipher_keys = match (user_keys, c.key.as_ref()) {
+        (Some(uk), Some(_)) => {
+            owned_cipher_keys = uk.resolve_cipher_key(c.key.as_ref()).ok();
+            owned_cipher_keys.as_ref()
+        }
+        (Some(uk), None) => Some(uk),
+        (None, _) => None,
+    };
+    let dec_str = |s: &ragewarden_core::Type2EncString| -> Option<String> {
+        cipher_keys
+            .and_then(|k| k.decrypt(s).ok())
+            .or_else(|| user_keys.and_then(|uk| uk.decrypt(s).ok()))
+    };
     let id = c.id.clone().unwrap_or_default();
-    let name = core_sync::decrypt_string(session, &c.name).unwrap_or_default();
+    let name = dec_str(&c.name).unwrap_or_default();
     let folder = c
         .folder_id
         .as_ref()
         .and_then(|fid| folder_names.get(fid).cloned())
         .unwrap_or_else(|| "All".to_string());
-    let rage_blob = extract_rage_blob(session, c).ok().flatten();
+    let rage_fields = user_keys
+        .and_then(|uk| uk.extract_rage_fields(c).ok())
+        .unwrap_or_default();
+    let rage_blob = rage_fields.blob;
     let rage = rage_blob.is_some();
     let protected_fields = if rage {
-        core_sync::protected_field_names(session, c).unwrap_or_default()
+        rage_fields.protected_fields
     } else {
         Vec::new()
     };
@@ -817,24 +833,13 @@ fn shape_cipher(
         })
     };
     let (username, plain_password, totp_seed) = if let Some(login) = &c.login {
-        let u = login
-            .username
-            .as_ref()
-            .and_then(|s| core_sync::decrypt_string(session, s).ok())
-            .unwrap_or_default();
+        let u = login.username.as_ref().and_then(dec_str).unwrap_or_default();
         let p = if rage {
             String::new()
         } else {
-            login
-                .password
-                .as_ref()
-                .and_then(|s| core_sync::decrypt_string(session, s).ok())
-                .unwrap_or_default()
+            login.password.as_ref().and_then(dec_str).unwrap_or_default()
         };
-        let t = login
-            .totp
-            .as_ref()
-            .and_then(|s| core_sync::decrypt_string(session, s).ok());
+        let t = login.totp.as_ref().and_then(dec_str);
         (u, p, open("totp", t))
     } else {
         (String::new(), String::new(), None)
@@ -844,21 +849,27 @@ fn shape_cipher(
         .as_ref()
         .and_then(|l| l.uris.as_ref())
         .and_then(|uris| uris.first())
-        .and_then(|u| core_sync::decrypt_string(session, &u.uri).ok())
+        .and_then(|u| dec_str(&u.uri))
         .unwrap_or_default();
-    let notes = open(
-        "notes",
-        c.notes
-            .as_ref()
-            .and_then(|s| core_sync::decrypt_string(session, s).ok()),
-    );
-    let recipients: Vec<String> = match &rage_blob {
+    let mut notes = open("notes", c.notes.as_ref().and_then(dec_str));
+    if notes.is_none() && name == core_sync::RECIPIENTS_META_CIPHER_NAME {
+        if let Some(fields) = &c.fields {
+            for f in fields {
+                if dec_str(&f.name).as_deref() == Some(core_sync::META_DOC_FIELD_NAME) {
+                    if let Some(val) = f.value.as_ref().and_then(dec_str) {
+                        notes = Some(val);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let recipients = match &rage_blob {
         Some(armored) => rage_recipient_descriptors(armored),
         None => Vec::new(),
     };
     let dec = |t: &Option<ragewarden_core::Type2EncString>| -> Option<String> {
-        t.as_ref()
-            .and_then(|s| core_sync::decrypt_string(session, s).ok())
+        t.as_ref().and_then(dec_str)
     };
     let card = c.card.as_ref().map(|cc| CardDto {
         cardholder_name: open("cardholderName", dec(&cc.cardholder_name)),
@@ -917,7 +928,43 @@ fn shape_cipher(
         identity,
         ssh,
         protected_fields,
+        revision: c.revision_date.clone(),
     }
+}
+
+/// Shapes a single raw server `Cipher` JSON (returned by create/update/setFolder)
+/// into a `VaultItemDto` JSON so Kotlin can patch its in-memory snapshot in place
+/// without a full `/sync` roundtrip.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_shapeCipher<'local>(
+    env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    session_blob: JByteArray<'local>,
+    cipher_json: JByteArray<'local>,
+    folder_name: JString<'local>,
+) -> jbyteArray {
+    guarded(env, |env| {
+        let Some((_server, session)) = parse_session_blob(env, &session_blob) else {
+            return std::ptr::null_mut();
+        };
+        let Some(bytes) = jbyte_array_to_vec(env, &cipher_json) else {
+            return std::ptr::null_mut();
+        };
+        let cipher: core_sync::Cipher =
+            or_throw!(env, serde_json::from_slice(&bytes), "parse cipher");
+        let folder_override = or_throw!(
+            env,
+            optional_jstring(env, &folder_name),
+            "get_string(folderName)"
+        );
+        let mut folders = std::collections::BTreeMap::new();
+        if let (Some(fid), Some(fname)) = (cipher.folder_id.as_ref(), folder_override) {
+            folders.insert(fid.clone(), fname);
+        }
+        let user_keys = core_sync::ItemKeys::user(&session).ok();
+        let dto = shape_cipher(user_keys.as_ref(), &cipher, &folders);
+        json_out(env, &dto, "VaultItemDto")
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1138,6 +1185,7 @@ pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_updateCipherPres
     cipher_id: JString<'local>,
     armored_blob: JString<'local>,
     edit_json: JByteArray<'local>,
+    expected_revision: JString<'local>,
 ) -> jbyteArray {
     guarded(env, |env| {
         let Some((server, session)) = parse_session_blob(env, &session_blob) else {
@@ -1149,6 +1197,11 @@ pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_updateCipherPres
             optional_jstring(env, &armored_blob),
             "get_string(armoredBlob)"
         );
+        let expected = or_throw!(
+            env,
+            optional_jstring(env, &expected_revision),
+            "get_string(expectedRevision)"
+        );
         let Some(bytes) = jbyte_array_to_vec(env, &edit_json) else {
             return std::ptr::null_mut();
         };
@@ -1156,8 +1209,16 @@ pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_updateCipherPres
             or_throw!(env, serde_json::from_slice(&bytes), "parse CipherEdit");
         let client = or_throw!(env, shared_client(), "http client");
         let res = run_async(async {
-            core_sync::update_preserving(&client, &server, &session, &id, armored.as_deref(), &edit)
-                .await
+            core_sync::update_preserving_at(
+                &client,
+                &server,
+                &session,
+                &id,
+                armored.as_deref(),
+                &edit,
+                expected.as_deref(),
+            )
+            .await
         });
         let saved = or_throw!(env, res, "update_preserving");
         json_out(env, &saved, "Cipher")
@@ -1208,10 +1269,9 @@ pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_unwrapStanza<'lo
 }
 
 /// `unwrapStanza` for the stanzas that bind the recipient's own public key
-/// into their body key (`piv-x25519-v2`, `ragedroid-keystore-v2`, and
-/// `age-plugin-yubikey`'s P-256 `piv-p256`): `recipientPublicKey` is the
-/// device key's public key (32 raw bytes for X25519, 33 compressed SEC1 bytes
-/// for P-256). The v1 formats ignore it.
+/// into their body key (`piv-x25519-v2` and `age-plugin-yubikey`'s P-256
+/// `piv-p256`): `recipientPublicKey` is the device key's public key (32 raw
+/// bytes for X25519, 33 compressed SEC1 bytes for P-256).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_unwrapStanzaForRecipient<'local>(
     env: EnvUnowned<'local>,
@@ -1276,8 +1336,7 @@ fn unwrap_with_secret(
 ) -> Result<ragewarden_core::FileKey, (ExKind, String)> {
     use ragewarden_core::stanza_format::{
         StanzaFormatError, decrypt_fido2_hmac_with_prf, decrypt_piv_ec_p256_with_ecdh_share,
-        decrypt_piv_x25519_with_ecdh_share, decrypt_ragedroid_keystore_with_ecdh_share,
-        decrypt_webauthn_prf_with_prf,
+        decrypt_piv_x25519_with_ecdh_share, decrypt_webauthn_prf_with_prf,
     };
     let malformed = |m: String| (ExKind::MalformedStanza, m);
     let result = match stanza.tag.as_str() {
@@ -1288,23 +1347,20 @@ fn unwrap_with_secret(
                 })?;
                 decrypt_piv_ec_p256_with_ecdh_share(stanza, secret, recipient)
             }
-            Some(_) => {
-                let recipient: Option<[u8; 32]> = match recipient_public_key {
-                    None => None,
-                    Some(k) => Some(k.try_into().map_err(|_| {
-                        malformed(format!(
-                            "X25519 slot public key must be 32 bytes, got {}",
-                            k.len()
-                        ))
-                    })?),
-                };
-                decrypt_piv_x25519_with_ecdh_share(stanza, secret, recipient.as_ref())
+            Some(PivStanzaKind::X25519V2) => {
+                let raw = recipient_public_key.ok_or_else(|| {
+                    malformed("piv-x25519-v2 stanza needs the 32-byte slot public key".into())
+                })?;
+                let recipient: [u8; 32] = raw.try_into().map_err(|_| {
+                    malformed(format!(
+                        "X25519 slot public key must be 32 bytes, got {}",
+                        raw.len()
+                    ))
+                })?;
+                decrypt_piv_x25519_with_ecdh_share(stanza, secret, &recipient)
             }
             None => return Err(malformed("not a PIV stanza shape this build reads".into())),
         },
-        TAG_RAGEDROID_KEYSTORE_V1 | TAG_RAGEDROID_KEYSTORE_V2 => {
-            decrypt_ragedroid_keystore_with_ecdh_share(stanza, secret, recipient_public_key)
-        }
         TAG_WEBAUTHN_PRF_V1 => decrypt_webauthn_prf_with_prf(stanza, secret),
         TAG_FIDO2_HMAC => decrypt_fido2_hmac_with_prf(stanza, secret),
         other => return Err(malformed(format!("unknown stanza tag: {other}"))),
@@ -1318,28 +1374,6 @@ fn unwrap_with_secret(
         };
         (kind, e.to_string())
     })
-}
-
-/// How many pre-`wrap_salt` PRF stanzas the armored rage blob's header
-/// carries (`core::legacy_prf_wraps`); non-zero means the secret should be
-/// rotated and the item re-saved. -1 when the header does not parse.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_legacyPrfWraps<'local>(
-    env: EnvUnowned<'local>,
-    _class: JClass<'local>,
-    armored: JString<'local>,
-) -> jni::sys::jint {
-    guarded(env, |env| {
-        let Ok(armored) = armored.try_to_string(env) else {
-            return -1;
-        };
-        legacy_prf_wraps_of(&armored)
-    })
-}
-
-fn legacy_prf_wraps_of(armored: &str) -> jni::sys::jint {
-    ragewarden_core::legacy_prf_wraps(&AgeBlob::from_bytes(armored.as_bytes()))
-        .map_or(-1, |n| n.try_into().unwrap_or(jni::sys::jint::MAX))
 }
 
 #[unsafe(no_mangle)]
@@ -1397,7 +1431,7 @@ pub extern "system" fn Java_ragewarden_ragedroid_jni_RageNative_recoveryFromPhra
             ragewarden_core::recovery::from_phrase(phrase.trim()),
             "recovery::from_phrase"
         );
-        let armored = identity.to_string().expose_secret().to_string();
+        let armored = identity.to_armored_secret().expose_secret().to_string();
         vec_to_jbyte_array(env, armored.as_bytes())
     })
 }
@@ -1465,7 +1499,7 @@ fn jbyte_array_to_fixed<const N: usize>(
     arr: &JByteArray<'_>,
     name: &str,
 ) -> Option<[u8; N]> {
-    let v = jbyte_array_to_vec(env, arr)?;
+    let v = zeroize::Zeroizing::new(jbyte_array_to_vec(env, arr)?);
     if v.len() != N {
         let _ = env.throw_new(
             jni_str!("java/lang/RuntimeException"),
@@ -1644,57 +1678,39 @@ mod tests {
 
     #[test]
     fn software_round_trip_via_helpers() {
-        let secret = age::x25519::Identity::generate();
-        let secret_str = secret.to_string().expose_secret().to_string();
-        let pubkey_armored = secret.to_public().to_string();
-        let raw_pubkey =
-            ragewarden_core::bech32::decode_age_x25519(&pubkey_armored).expect("decode");
+        let secret = ragewarden_core::HybridPqIdentity::generate();
+        let secret_armored = secret.to_armored_secret();
+        let pubkey_armored = secret.armored_pubkey();
 
         let plaintext = b"hello ragedroid";
         let blob = ragewarden_core::encrypt(
             plaintext,
-            &[Recipient::X25519 {
-                public_key: raw_pubkey,
+            &[Recipient::SoftwarePassphrase {
+                armored_pubkey: pubkey_armored,
             }],
         )
         .expect("encrypt");
 
-        let secret = ragewarden_core::ArmoredAgeSecret::from_trusted(secret_str.clone());
         let identity =
-            ragewarden_core::software_passphrase_identity(&secret).expect("parse identity");
+            ragewarden_core::software_passphrase_identity(&secret_armored).expect("parse identity");
         let identities: Vec<Box<dyn Identity>> = vec![Box::new(identity)];
         let recovered = ragewarden_core::decrypt(&blob, &identities).expect("decrypt");
         assert_eq!(&recovered[..], plaintext);
     }
 
-    fn software_recipient() -> Recipient {
-        let sw = age::x25519::Identity::generate();
-        Recipient::X25519 {
-            public_key: ragewarden_core::bech32::decode_age_x25519(&sw.to_public().to_string())
-                .expect("decode"),
-        }
+    fn pq_recipient(seed_byte: u8) -> (Recipient, String) {
+        let id = ragewarden_core::HybridPqIdentity::from_seed([seed_byte; 32]);
+        let desc = id.to_public().descriptor();
+        let recip = Recipient::SoftwarePassphrase {
+            armored_pubkey: id.armored_pubkey(),
+        };
+        (recip, desc)
     }
 
-    /// The Kotlin conformance test's golden vectors, read in at compile time.
-    ///
-    /// `RecipientDescriptorsTest.kt` is the consumer half of this contract, and
-    /// its vectors are copies of what the tests below emit. Embedding the file
-    /// turns "copied by hand, hopefully still in sync" into a checked claim:
-    /// before this, both halves could pass while disagreeing -- the Kotlin side
-    /// was feeding `resolve()` two `"X25519"` entries at a time when the
-    /// producer deduped and could only ever emit one.
     const KOTLIN_CONFORMANCE_TEST: &str = include_str!(
         "../../app/src/test/kotlin/ragewarden/ragedroid/data/RecipientDescriptorsTest.kt"
     );
 
-    /// Fails if a descriptor this producer emits is absent from the Kotlin
-    /// golden vectors, so an encoding change (base32 of the key handle, the
-    /// truncated-sha256 PIV tag, url-safe-unpadded credential ids) cannot land
-    /// on one side alone.
-    ///
-    /// Matches on the quoted literal because the Kotlin side spells the hardware
-    /// descriptors as `const val`s and builds its lists from those -- the literal
-    /// is the shared text, the rendered list is not.
     fn assert_kotlin_goldens_agree(descriptors: &[String]) {
         for d in descriptors {
             assert!(
@@ -1705,32 +1721,31 @@ mod tests {
         }
     }
 
-    /// age pushes a random GREASE stanza into every non-scrypt header it writes
-    /// (`age-core::format::grease_the_joint`). A catch-all in the descriptor
-    /// parser turned it into a recipient, so a one-recipient item rendered
-    /// "RAGE · 2" and -- because the tag is fresh per encryption
-    /// (`["X25519", "6-grease"]`, `["X25519", ")d8-grease"]`, ...) -- the miscount
-    /// moved around and never reproduced twice the same way.
-    ///
-    /// Length is the assertion that matters here: `contains` could not have
-    /// caught this, which is exactly why it went unnoticed in both languages.
     #[test]
     fn grease_stanza_is_not_a_recipient() {
-        for _ in 0..32 {
-            let blob = ragewarden_core::encrypt(b"x", &[software_recipient()]).expect("encrypt");
-            let armored = blob.as_str().expect("armor is UTF-8");
-            assert!(
-                armored_header_has_grease(armored),
-                "age stopped writing grease; this test no longer proves anything",
-            );
-            let descriptors = rage_recipient_descriptors(armored);
-            assert_eq!(descriptors, vec!["X25519".to_string()], "{descriptors:?}");
-        }
+        let fk = ragewarden_core::container::generate_file_key();
+        let id = ragewarden_core::HybridPqIdentity::from_seed([0x01u8; 32]);
+        let pq_stanza = id.to_public().encrypt_stanza(&fk).expect("pq stanza");
+        let grease_stanza = ragewarden_core::Stanza {
+            tag: "6-grease".to_string(),
+            args: vec!["ignored".to_string()],
+            body: vec![0x42u8; 16],
+        };
+        let blob = ragewarden_core::container::seal(b"x", &[pq_stanza, grease_stanza], &fk)
+            .expect("seal");
+        let armored = blob.as_str().expect("armor is UTF-8");
+        assert!(
+            armored.contains("-----BEGIN RAGEWARDEN ENCRYPTED FILE-----"),
+            "expected RAGEWARDEN armor header",
+        );
+        assert!(
+            armored_header_has_grease(armored),
+            "test fixture must contain a grease stanza",
+        );
+        let descriptors = rage_recipient_descriptors(armored);
+        assert_eq!(descriptors, vec![id.to_public().descriptor()], "{descriptors:?}");
     }
 
-    /// Decodes the armor far enough to see the stanza tags, so the grease test
-    /// can assert its own precondition without going through the parser under
-    /// test.
     fn armored_header_has_grease(armored: &str) -> bool {
         use base64::engine::general_purpose::STANDARD as B64_PAD;
 
@@ -1743,21 +1758,14 @@ mod tests {
         String::from_utf8_lossy(&raw).contains("-grease")
     }
 
-    /// Two software recipients must report as two. The producer used to dedup
-    /// descriptors (`if !out.contains(&descriptor)`), which collapsed every
-    /// `X25519` stanza into one entry -- so an item wrapped to two software keys
-    /// told the user about one, and the Kotlin conformance test asserted a
-    /// two-`X25519` input the producer could not emit.
     #[test]
-    fn two_software_recipients_are_two_descriptors() {
-        let blob = ragewarden_core::encrypt(b"x", &[software_recipient(), software_recipient()])
-            .expect("encrypt");
+    fn two_pq_recipients_are_two_descriptors() {
+        let (r1, d1) = pq_recipient(0x01);
+        let (r2, d2) = pq_recipient(0x02);
+        let blob = ragewarden_core::encrypt(b"x", &[r1, r2]).expect("encrypt");
         let descriptors = rage_recipient_descriptors(blob.as_str().expect("armor is UTF-8"));
-        assert_eq!(
-            descriptors,
-            vec!["X25519".to_string(), "X25519".to_string()],
-            "{descriptors:?}",
-        );
+        assert_eq!(descriptors, vec![d1, d2], "{descriptors:?}");
+        assert_kotlin_goldens_agree(&descriptors);
     }
 
     #[test]
@@ -1765,25 +1773,21 @@ mod tests {
         let credential_id = b"test-credential";
         let salt = [0x44u8; 32];
         let prf = [0x55u8; 32];
-        let sw = age::x25519::Identity::generate();
-        let raw_pubkey = ragewarden_core::bech32::decode_age_x25519(&sw.to_public().to_string())
-            .expect("decode");
+        let (pq, pq_desc) = pq_recipient(0x01);
         let blob = ragewarden_core::encrypt_with_prf(
             b"secret",
             &[
+                pq,
                 Recipient::PasskeyPrf {
                     credential_id: credential_id.to_vec(),
                     salt,
                     rp_id: "ragewarden".to_string(),
                     label: "test".to_string(),
                 },
-                Recipient::X25519 {
-                    public_key: raw_pubkey,
-                },
             ],
             &[ragewarden_core::PrfEntry {
                 rp_id: "ragewarden",
-                credential_id: &[],
+                credential_id,
                 salt: &salt,
                 prf_output: &prf,
             }],
@@ -1795,7 +1799,7 @@ mod tests {
         assert_eq!(
             descriptors,
             vec![
-                "X25519".to_string(),
+                pq_desc,
                 format!("{TAG_WEBAUTHN_PRF_V1}:{expected_cred}"),
             ],
             "{descriptors:?}",
@@ -1803,73 +1807,42 @@ mod tests {
         assert_kotlin_goldens_agree(&descriptors);
     }
 
-    /// Golden values for the cross-language descriptor contract. The Kotlin half
-    /// consumes exactly this vector -- see
-    /// `app/src/test/kotlin/.../RecipientDescriptorsTest.kt`, whose
-    /// `GOLDEN_MIXED` is a copy of the list asserted here -- and
-    /// `RecipientDescriptors.forStored` must derive the same strings from the
-    /// same inputs.
-    ///
-    /// The order is header order, and the length is part of the contract: this
-    /// blob has four recipients, so four descriptors, no more (grease) and no
-    /// fewer (the two `X25519` stanzas must not collapse into one).
-    ///
-    /// Header order is not argument order: `core::encrypt_with_prf` partitions
-    /// recipients into age-native ones and hardware ones and writes the
-    /// age-native stanzas first (`core/src/lib.rs:131-132`), so the `X25519`
-    /// pair leads.
     #[test]
     fn recipient_descriptors_are_stable_for_fixed_inputs() {
-        const KEYSTORE_FIXTURE_DESCRIPTOR: &str =
-            "ragedroid-keystore-v1:OJQWOZLXMFZGIZLOFVVWK6LTORXXEZJNMZUXQ5DVOJSQ"; // gitleaks:allow
-        for stanza_version in [1u8, 2] {
-            let piv_pubkey = [0x07u8; 32];
-            let keystore_pubkey =
-                hex_to_bytes("036B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296");
-            let blob = ragewarden_core::encrypt(
-                b"x",
-                &[
-                    Recipient::YubiKeyPiv {
-                        public_key: piv_pubkey,
-                        serial: 1,
-                        slot: 0x9a,
-                        stanza_version,
-                    },
-                    Recipient::AndroidKeystore {
-                        public_key: keystore_pubkey.clone(),
-                        key_handle: "ragewarden-keystore-fixture".to_string(),
-                        stanza_version,
-                    },
-                    software_recipient(),
-                    software_recipient(),
-                ],
-            )
-            .expect("encrypt");
+        let piv_pubkey = [0x07u8; 32];
+        let (pq1, d1) = pq_recipient(0x01);
+        let (pq2, d2) = pq_recipient(0x02);
+        let blob = ragewarden_core::encrypt(
+            b"x",
+            &[
+                pq1,
+                pq2,
+                Recipient::YubiKeyPiv {
+                    public_key: piv_pubkey,
+                    serial: 1,
+                    slot: 0x9a,
+                },
+            ],
+        )
+        .expect("encrypt");
 
-            let descriptors = rage_recipient_descriptors(blob.as_str().expect("armor is UTF-8"));
-            assert_eq!(
-                descriptors,
-                vec![
-                    "X25519".to_string(),
-                    "X25519".to_string(),
-                    "piv-p256:S7Bvjg".to_string(),
-                    KEYSTORE_FIXTURE_DESCRIPTOR.to_string(),
-                ],
-                "descriptor contract drifted at stanza version {stanza_version}: {descriptors:?}",
-            );
-            assert_kotlin_goldens_agree(&descriptors);
-        }
+        let descriptors = rage_recipient_descriptors(blob.as_str().expect("armor is UTF-8"));
+        assert_eq!(
+            descriptors,
+            vec![d1, d2, "piv-x25519-v2:S7Bvjg".to_string()],
+            "descriptor contract drifted: {descriptors:?}",
+        );
+        assert_kotlin_goldens_agree(&descriptors);
     }
 
     #[test]
-    fn unwrap_with_secret_reads_every_stanza_version_given_the_recipient_key() {
+    fn unwrap_with_secret_reads_every_supported_stanza_given_the_recipient_key() {
         use p256::elliptic_curve::{Generate, sec1::ToSec1Point};
         use ragewarden_core::stanza_format::{
-            EcdhStanzaVersion, encrypt_piv_ec_p256_stanza, encrypt_piv_x25519_stanza,
-            encrypt_ragedroid_keystore_stanza, piv_ec_p256_ephemeral_pub, piv_x25519_ephemeral_pub,
-            ragedroid_keystore_ephemeral_pub,
+            encrypt_piv_ec_p256_stanza, encrypt_piv_x25519_stanza, piv_ec_p256_ephemeral_pub,
+            piv_x25519_ephemeral_pub,
         };
-        let fk = [0x5au8; 16];
+        let fk = [0x5au8; 32];
         let p256_share = |sk: &p256::SecretKey, peer: &[u8]| -> [u8; 32] {
             let peer = p256::PublicKey::from_sec1_bytes(peer).unwrap();
             let shared = p256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), peer.as_affine());
@@ -1878,29 +1851,20 @@ mod tests {
 
         let x = x25519_dalek::StaticSecret::from([0x19u8; 32]);
         let x_pub = *x25519_dalek::PublicKey::from(&x).as_bytes();
-        for version in [EcdhStanzaVersion::V1, EcdhStanzaVersion::V2] {
-            let stanza = encrypt_piv_x25519_stanza(&fk, &x_pub, version);
-            let eph = x25519_dalek::PublicKey::from(piv_x25519_ephemeral_pub(&stanza).unwrap());
-            let share = *x.diffie_hellman(&eph).as_bytes();
-            assert_eq!(
-                *unwrap_with_secret(&stanza, &share, Some(&x_pub)).unwrap(),
-                fk
-            );
-            assert_eq!(
-                unwrap_with_secret(&stanza, &share, None).is_ok(),
-                version == EcdhStanzaVersion::V1,
-                "only v1 opens without the recipient key"
-            );
-        }
+        let stanza = encrypt_piv_x25519_stanza(&fk, &x_pub);
+        let eph = x25519_dalek::PublicKey::from(piv_x25519_ephemeral_pub(&stanza).unwrap());
+        let share = *x.diffie_hellman(&eph).as_bytes();
+        assert_eq!(
+            *unwrap_with_secret(&stanza, &share, Some(&x_pub)).unwrap(),
+            fk
+        );
+        assert!(matches!(
+            unwrap_with_secret(&stanza, &share, None),
+            Err((ExKind::MalformedStanza, _))
+        ));
 
         let sk = p256::SecretKey::generate_from_rng(&mut rand::rng());
         let pk = sk.public_key().to_sec1_point(true).as_bytes().to_vec();
-        for version in [EcdhStanzaVersion::V1, EcdhStanzaVersion::V2] {
-            let stanza = encrypt_ragedroid_keystore_stanza(&fk, &pk, "h", version).unwrap();
-            let share = p256_share(&sk, &ragedroid_keystore_ephemeral_pub(&stanza).unwrap());
-            assert_eq!(*unwrap_with_secret(&stanza, &share, Some(&pk)).unwrap(), fk);
-        }
-
         let stanza = encrypt_piv_ec_p256_stanza(&fk, &pk).unwrap();
         let share = p256_share(&sk, &piv_ec_p256_ephemeral_pub(&stanza).unwrap());
         assert_eq!(*unwrap_with_secret(&stanza, &share, Some(&pk)).unwrap(), fk);
@@ -1911,28 +1875,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_prf_wraps_reads_the_header_or_reports_minus_one() {
-        let v: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../core/tests/vectors/stanza_formats_v1_frozen.json"
-        ))
-        .unwrap();
-        let legacy = v["webauthn_prf_v1_legacy_3arg"]["blob"].as_str().unwrap();
-        let current = v["webauthn_prf_v1_wrap_salt"]["blob"].as_str().unwrap();
-        assert_eq!(legacy_prf_wraps_of(legacy), 1);
-        assert_eq!(legacy_prf_wraps_of(current), 0);
-        assert_eq!(legacy_prf_wraps_of("not age"), -1);
-    }
-
-    fn hex_to_bytes(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
-            .collect()
-    }
-
-    #[test]
     fn recipient_descriptors_on_garbage_are_empty_not_fabricated() {
-        assert!(rage_recipient_descriptors("not an age blob").is_empty());
+        assert!(rage_recipient_descriptors("not a ragewarden blob").is_empty());
         assert!(rage_recipient_descriptors("").is_empty());
     }
 
@@ -1947,7 +1891,7 @@ mod tests {
         let plaintext = b"phase3 mock identity round-trip";
         let prf_entry = ragewarden_core::PrfEntry {
             rp_id: "ragewarden",
-            credential_id: &[],
+            credential_id,
             salt: &salt,
             prf_output: &prf,
         };
@@ -2044,21 +1988,77 @@ mod tests {
     }
 
     #[test]
-    fn bech32_decode_round_trips() {
-        let secret = age::x25519::Identity::generate();
-        let pubkey_armored = secret.to_public().to_string();
-        let raw = ragewarden_core::bech32::decode_age_x25519(&pubkey_armored)
-            .expect("decode back to bytes");
+    fn hybrid_pq_bech32_decode_round_trips() {
+        let secret = ragewarden_core::HybridPqIdentity::generate();
+        let pubkey_armored = secret.armored_pubkey();
+        let parsed = ragewarden_core::HybridPqRecipient::from_armored(pubkey_armored.as_str())
+            .expect("decode back to hybrid pq recipient");
 
-        let blob =
-            ragewarden_core::encrypt(b"round-trip", &[Recipient::X25519 { public_key: raw }])
-                .expect("encrypt to decoded recipient");
-        let secret_str = secret.to_string().expose_secret().to_string();
-        let secret = ragewarden_core::ArmoredAgeSecret::from_trusted(secret_str.clone());
+        let blob = ragewarden_core::encrypt(
+            b"round-trip",
+            &[Recipient::SoftwarePassphrase {
+                armored_pubkey: parsed.to_armored(),
+            }],
+        )
+        .expect("encrypt to decoded recipient");
+        let secret_armored = secret.to_armored_secret();
         let identity =
-            ragewarden_core::software_passphrase_identity(&secret).expect("parse identity");
+            ragewarden_core::software_passphrase_identity(&secret_armored).expect("parse identity");
         let identities: Vec<Box<dyn Identity>> = vec![Box::new(identity)];
         let recovered = ragewarden_core::decrypt(&blob, &identities).expect("decrypt");
         assert_eq!(&recovered[..], b"round-trip");
+    }
+
+    #[test]
+    fn bench_header_scan_50_items() {
+        use std::time::Instant;
+
+        let (r1, _) = pq_recipient(0x11);
+        let (r2, _) = pq_recipient(0x22);
+        let (r3, _) = pq_recipient(0x33);
+        let recipients = [r1, r2, r3];
+        let blobs: Vec<String> = (0..50)
+            .map(|i| {
+                ragewarden_core::encrypt(format!("item-{i}").as_bytes(), &recipients)
+                    .expect("encrypt")
+                    .as_str()
+                    .expect("utf8")
+                    .to_owned()
+            })
+            .collect();
+
+        let iters = 20usize;
+        let t0 = Instant::now();
+        let mut old_total = 0usize;
+        for _ in 0..iters {
+            for armored in &blobs {
+                let stanzas = ragewarden_core::parse_header_stanzas_bytes(armored.as_bytes())
+                    .expect("parse");
+                let descs: Vec<String> = stanzas
+                    .iter()
+                    .filter_map(ragewarden_core::stanza_format::stanza_descriptor)
+                    .collect();
+                old_total += descs.len();
+            }
+        }
+        let old_us = t0.elapsed().as_micros() / iters as u128;
+
+        let t1 = Instant::now();
+        let mut new_total = 0usize;
+        for _ in 0..iters {
+            for armored in &blobs {
+                let descs = rage_recipient_descriptors(armored);
+                new_total += descs.len();
+            }
+        }
+        let new_us = t1.elapsed().as_micros() / iters as u128;
+
+        assert_eq!(old_total, new_total);
+        assert_eq!(old_total, 50 * 3 * iters);
+        let speedup = old_us as f64 / (new_us.max(1) as f64);
+        println!(
+            "BENCH_HEADER_SCAN_50_ITEMS: parse_header_stanzas={}us, visit_header_stanzas={}us, speedup={:.2}x",
+            old_us, new_us, speedup
+        );
     }
 }

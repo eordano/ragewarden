@@ -124,8 +124,20 @@ class Journal(private val name: String, private val tree: () -> String) {
      * step that does five things produces a before/after pair that explains
      * nothing.
      */
+    /**
+     * With the `journeyPace` instrumentation argument (milliseconds), each step's
+     * result stays on screen that long, so a recorded run can be followed. Off by
+     * default: the journey runs at full speed.
+     */
+    private fun pace() {
+        val ms = androidx.test.platform.app.InstrumentationRegistry.getArguments()
+            .getString("journeyPace")?.toLongOrNull() ?: return
+        if (ms > 0) Thread.sleep(ms)
+    }
+
     fun <T> step(label: String, action: () -> T): T {
         counter += 1
+        android.util.Log.i("RagewardenJourney", label)
         val slug = slug(label)
         val before = capture("%03d-before-%s".format(counter, slug))
         val startedAt = System.currentTimeMillis()
@@ -142,6 +154,7 @@ class Journal(private val name: String, private val tree: () -> String) {
             write()
             throw t
         }
+        pace()
         val after = capture("%03d-after-%s".format(counter, slug))
         record(label, before, after, startedAt, null)
         write()

@@ -40,6 +40,9 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import ragewarden.ragedroid.ui.theme.RageType
 import ragewarden.ragedroid.ui.theme.rageColors
 
@@ -81,19 +84,23 @@ fun PasswordGeneratorSheet(
     onUse: (String) -> Unit,
     onCopy: (String) -> Unit = {},
 ) {
-    var mode by remember { mutableStateOf(GenMode.Chars) }
-    var length by remember { mutableStateOf(20) }
-    var wordCount by remember { mutableStateOf(4) }
-    var upper by remember { mutableStateOf(true) }
-    var lower by remember { mutableStateOf(true) }
-    var digits by remember { mutableStateOf(true) }
-    var symbols by remember { mutableStateOf(true) }
+    val prefs = GeneratorPrefs.of(LocalContext.current)
+    var mode by remember { mutableStateOf(prefs.mode) }
+    var length by remember { mutableStateOf(prefs.length) }
+    var wordCount by remember { mutableStateOf(prefs.words) }
+    var upper by remember { mutableStateOf(prefs.upper) }
+    var lower by remember { mutableStateOf(prefs.lower) }
+    var digits by remember { mutableStateOf(prefs.digits) }
+    var symbols by remember { mutableStateOf(prefs.symbols) }
+    var separator by remember { mutableStateOf(prefs.separator) }
+    var capitalize by remember { mutableStateOf(prefs.capitalize) }
+    var withNumber by remember { mutableStateOf(prefs.includeNumber) }
     var pw by remember { mutableStateOf("") }
 
     val regen: () -> Unit = {
         pw = runCatching {
             if (mode == GenMode.Words) {
-                RageNative.generatePassphrase(wordCount.coerceIn(4, 24), "-")
+                RageNative.generatePassphraseWith(wordCount.coerceIn(3, 24), separator, capitalize, withNumber)
             } else {
                 val anyClass = lower || upper || digits || symbols
                 RageNative.generatePassword(length.coerceIn(8, 128), lower || !anyClass, upper, digits, symbols)
@@ -101,8 +108,9 @@ fun PasswordGeneratorSheet(
         }.getOrElse { "" }
     }
 
-    LaunchedEffect(open, mode, length, wordCount, upper, lower, digits, symbols) {
+    LaunchedEffect(open, mode, length, wordCount, upper, lower, digits, symbols, separator, capitalize, withNumber) {
         if (open) regen()
+        prefs.save(mode, length, wordCount, upper, lower, digits, symbols, separator, capitalize, withNumber)
     }
 
     Sheet(open = open, onDismiss = onClose, title = stringResource(R.string.generate_password)) {
@@ -199,14 +207,35 @@ fun PasswordGeneratorSheet(
                 Slider(
                     value = wordCount.toFloat(),
                     onValueChange = { wordCount = it.toInt() },
-                    valueRange = 3f..8f,
-                    steps = 4,
+                    valueRange = 3f..12f,
+                    steps = 8,
                     colors = SliderDefaults.colors(
                         thumbColor = c.accent,
                         activeTrackColor = c.accent,
                         inactiveTrackColor = c.border,
                     ),
                 )
+                Spacer(modifier = Modifier.height(16.dp))
+                CharsetToggle(label = stringResource(R.string.capitalize_words), on = capitalize, onChange = { capitalize = it }, last = false)
+                CharsetToggle(label = stringResource(R.string.include_a_number), on = withNumber, onChange = { withNumber = it }, last = false)
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(text = stringResource(R.string.separator), style = RageType.body, color = c.fgSecondary)
+                    Spacer(modifier = Modifier.weight(1f))
+                    for ((value, shown) in SEPARATORS) {
+                        val described = stringResource(R.string.separator_named, shown)
+                        ModeToggle(
+                            label = shown,
+                            active = separator == value,
+                            modifier = Modifier.semantics { contentDescription = described },
+                            onClick = { separator = value },
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
                     text = stringResource(R.string.hyphenated_words_are_easier_to_dictate),
@@ -296,5 +325,42 @@ private fun CharsetToggle(
                 .height(1.dp)
                 .background(c.divider),
         )
+    }
+}
+
+private val SEPARATORS = listOf("-" to "-", "." to ".", "_" to "_", " " to "space")
+
+/**
+ * The generator's last settings, so a passphrase shape chosen once (word
+ * count, capitals, a number, the separator) is what the sheet opens with next
+ * time. Not secret: only the shape is kept, never a generated value.
+ */
+private class GeneratorPrefs private constructor(private val sp: android.content.SharedPreferences) {
+    val mode: GenMode get() = runCatching { GenMode.valueOf(sp.getString("mode", null) ?: "") }.getOrDefault(GenMode.Chars)
+    val length: Int get() = sp.getInt("length", 20).coerceIn(8, 128)
+    val words: Int get() = sp.getInt("words", 4).coerceIn(3, 12)
+    val upper: Boolean get() = sp.getBoolean("upper", true)
+    val lower: Boolean get() = sp.getBoolean("lower", true)
+    val digits: Boolean get() = sp.getBoolean("digits", true)
+    val symbols: Boolean get() = sp.getBoolean("symbols", true)
+    val separator: String get() = sp.getString("separator", "-")?.takeIf { s -> SEPARATORS.any { it.first == s } } ?: "-"
+    val capitalize: Boolean get() = sp.getBoolean("capitalize", false)
+    val includeNumber: Boolean get() = sp.getBoolean("includeNumber", false)
+
+    fun save(
+        mode: GenMode, length: Int, words: Int, upper: Boolean, lower: Boolean, digits: Boolean,
+        symbols: Boolean, separator: String, capitalize: Boolean, includeNumber: Boolean,
+    ) {
+        sp.edit()
+            .putString("mode", mode.name).putInt("length", length).putInt("words", words)
+            .putBoolean("upper", upper).putBoolean("lower", lower).putBoolean("digits", digits)
+            .putBoolean("symbols", symbols).putString("separator", separator)
+            .putBoolean("capitalize", capitalize).putBoolean("includeNumber", includeNumber)
+            .apply()
+    }
+
+    companion object {
+        fun of(context: android.content.Context): GeneratorPrefs =
+            GeneratorPrefs(context.getSharedPreferences("ragewarden.generator", android.content.Context.MODE_PRIVATE))
     }
 }

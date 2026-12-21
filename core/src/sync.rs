@@ -89,6 +89,10 @@ pub enum SyncError {
     #[error("{0}")]
     State(String),
 
+    /// A queued offline write whose item changed on the server meanwhile.
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     #[error("refusing to talk to an insecure server: {0}")]
     Insecure(#[from] ServerInsecureError),
 
@@ -276,37 +280,61 @@ async fn send<C: HttpClient + ?Sized>(
 
 /// `https://` anywhere, or `http://` only to a real loopback host.
 pub fn is_secure_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return true;
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b == b'\\' || b <= 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("https://") {
+        let Some(host) = authority_host(rest) else {
+            return false;
+        };
+        return !host.is_empty();
     }
     match lower.strip_prefix("http://") {
-        Some(rest) => host_is_loopback(authority_host(rest)),
+        Some(rest) => authority_host(rest).is_some_and(host_is_loopback),
         None => false,
     }
 }
 
-fn authority_host(after_scheme: &str) -> &str {
+fn authority_host(after_scheme: &str) -> Option<&str> {
     let authority = after_scheme
         .split(['/', '?', '#'])
         .next()
         .unwrap_or(after_scheme);
 
-    let hostport = match authority.rsplit_once('@') {
-        Some((_userinfo, hostport)) => hostport,
-        None => authority,
-    };
+    // Reject embedded userinfo (`user@host`) and backslashes to prevent
+    // parser-differential authority confusion (e.g. `http://evil.com\@127.0.0.1`).
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
 
-    if let Some(rest) = hostport.strip_prefix('[') {
+    if let Some(rest) = authority.strip_prefix('[') {
         return match rest.split_once(']') {
-            Some((inside, after)) if after.is_empty() || after.starts_with(':') => inside,
-            _ => "",
+            Some((inside, "")) if !inside.is_empty() => Some(inside),
+            Some((inside, after)) if !inside.is_empty() => match after.strip_prefix(':') {
+                Some(port) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                    Some(inside)
+                }
+                _ => None,
+            },
+            _ => None,
         };
     }
 
-    match hostport.split_once(':') {
-        Some((host, _port)) => host,
-        None => hostport,
+    let host = match authority.split_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some(_) => return None,
+        None => authority,
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
     }
 }
 
@@ -839,10 +867,11 @@ pub async fn upgrade_kdf(
         .derive_master_key(master_password, &session.email)?;
     let new_master = new.derive_master_key(master_password, &session.email)?;
     let (stretch_enc, stretch_mac) = stretch_master_key(&new_master);
-    let user = ItemKeys::user(session)?;
+    let enc = key32(&session.user_enc_key, "user_enc_key")?;
+    let mac = key32(&session.user_mac_key, "user_mac_key")?;
     let mut raw = Zeroizing::new([0u8; 64]);
-    raw[..32].copy_from_slice(user.enc.as_ref());
-    raw[32..].copy_from_slice(user.mac.as_ref());
+    raw[..32].copy_from_slice(enc.as_ref());
+    raw[32..].copy_from_slice(mac.as_ref());
     let new_hash = master_password_hash(&new_master, master_password);
     let key = bitwarden::encrypt_type2(raw.as_ref(), &stretch_enc, &stretch_mac);
     let wire = KdfWire {
@@ -1204,6 +1233,15 @@ pub struct Cipher {
         skip_serializing_if = "Option::is_none"
     )]
     pub password_history: Option<Vec<serde_json::Value>>,
+
+    /// The server's revision; an offline change is checked against it.
+    #[serde(
+        rename = "RevisionDate",
+        alias = "revisionDate",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revision_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1554,19 +1592,23 @@ pub async fn fetch_vault(
 /// skipped and the vault would just look empty. Organization ciphers are
 /// under organization keys and are not evidence either way.
 pub fn check_user_key(session: &Session, vault: &Vault) -> Result<(), SyncError> {
-    let personal: Vec<&Cipher> = vault
-        .ciphers
-        .iter()
-        .filter(|c| c.organization_id.is_none())
-        .collect();
-    let items = personal.len() + vault.folders.len();
-    if items == 0 {
-        return Ok(());
-    }
+    let mut personal_count = 0usize;
     let user = ItemKeys::user(session)?;
-    let any_cipher = personal.iter().any(|c| cipher_name(session, c).is_ok());
-    let any_folder = vault.folders.iter().any(|f| user.decrypt(&f.name).is_ok());
-    if any_cipher || any_folder {
+    for c in &vault.ciphers {
+        if c.organization_id.is_none() {
+            personal_count += 1;
+            if user.decrypt_for_cipher(c, &c.name).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    for f in &vault.folders {
+        if user.decrypt(&f.name).is_ok() {
+            return Ok(());
+        }
+    }
+    let items = personal_count + vault.folders.len();
+    if items == 0 {
         Ok(())
     } else {
         Err(SyncError::WrongUserKey { items })
@@ -1715,6 +1757,12 @@ struct CipherBody<'a> {
     cipher: &'a CipherIn,
     #[serde(rename = "encryptedFor")]
     encrypted_for: &'a str,
+    /// The server revision this write replaces. Vaultwarden and Bitwarden
+    /// refuse the write ("The client copy of this cipher is out of date")
+    /// when the item has changed since, so a read-modify-write can never
+    /// silently overwrite another device's edit.
+    #[serde(rename = "lastKnownRevisionDate", skip_serializing_if = "Option::is_none")]
+    last_known_revision: Option<&'a str>,
 }
 
 impl<'a> CipherBody<'a> {
@@ -1722,8 +1770,19 @@ impl<'a> CipherBody<'a> {
         Self {
             cipher,
             encrypted_for: &session.user_id,
+            last_known_revision: None,
         }
     }
+}
+
+/// True for the server's refusal of a write made against an older revision.
+fn is_out_of_date(e: &SyncError) -> bool {
+    matches!(e, SyncError::Server { status: 400 | 409 | 412, body } if body.to_ascii_lowercase().contains("out of date"))
+}
+
+/// True when a write was refused because the item changed elsewhere.
+pub fn is_conflict(e: &SyncError) -> bool {
+    matches!(e, SyncError::Conflict(_)) || is_out_of_date(e)
 }
 
 pub async fn create_cipher(
@@ -1751,16 +1810,26 @@ pub async fn update_cipher(
     cipher_id: &str,
     cipher: &CipherIn,
 ) -> Result<CipherOut, SyncError> {
+    update_cipher_if(client, server, session, cipher_id, cipher, None).await
+}
+
+/// [`update_cipher`] that the server refuses, as [`SyncError::Conflict`], when
+/// the item's revision is no longer `last_known_revision`.
+pub async fn update_cipher_if(
+    client: &dyn HttpClient,
+    server: &Server,
+    session: &Session,
+    cipher_id: &str,
+    cipher: &CipherIn,
+    last_known_revision: Option<&str>,
+) -> Result<CipherOut, SyncError> {
     let url = server.api(format_args!("/ciphers/{cipher_id}"))?;
-    send_json(
-        client,
-        session,
-        &url,
-        Request::Put,
-        &CipherBody::new(session, cipher),
-        "cipher update",
-    )
-    .await
+    let mut body = CipherBody::new(session, cipher);
+    body.last_known_revision = last_known_revision;
+    match send_json(client, session, &url, Request::Put, &body, "cipher update").await {
+        Err(e) if is_out_of_date(&e) => Err(SyncError::Conflict(format!("{cipher_id} changed elsewhere"))),
+        other => other,
+    }
 }
 
 /// Updates `existing` in place when there is one, otherwise creates the cipher.
@@ -1789,31 +1858,39 @@ fn key32(k: &[u8], what: &str) -> Result<Zeroizing<[u8; 32]>, SyncError> {
     Ok(out)
 }
 
-struct ItemKeys {
-    enc: Zeroizing<[u8; 32]>,
-    mac: Zeroizing<[u8; 32]>,
+pub struct ItemKeys {
+    keys: bitwarden::Type2Keys,
 }
 
 impl ItemKeys {
-    fn user(session: &Session) -> Result<Self, SyncError> {
+    pub fn user(session: &Session) -> Result<Self, SyncError> {
+        let enc = key32(&session.user_enc_key, "user_enc_key")?;
+        let mac = key32(&session.user_mac_key, "user_mac_key")?;
         Ok(Self {
-            enc: key32(&session.user_enc_key, "user_enc_key")?,
-            mac: key32(&session.user_mac_key, "user_mac_key")?,
+            keys: bitwarden::Type2Keys::new(&enc, &mac),
         })
     }
 
     /// The keys a cipher's strings are encrypted under: its own cipher key
     /// (Bitwarden's per-item `key`, itself wrapped by the user key) when it
     /// has one, the user key otherwise.
-    fn for_cipher(
+    pub fn for_cipher(
         session: &Session,
         cipher_key: Option<&Type2EncString>,
     ) -> Result<Self, SyncError> {
         let user = Self::user(session)?;
+        user.resolve_cipher_key(cipher_key)
+    }
+
+    pub fn resolve_cipher_key(&self, cipher_key: Option<&Type2EncString>) -> Result<Self, SyncError> {
         let Some(wrapped) = cipher_key else {
-            return Ok(user);
+            return Ok(Self {
+                keys: self.keys.clone(),
+            });
         };
-        let raw = bitwarden::decrypt_type2(wrapped.as_str(), &user.enc, &user.mac)
+        let raw = self
+            .keys
+            .decrypt(wrapped.as_str())
             .map_err(|e| SyncError::Crypto(format!("unwrap cipher key: {e}")))?;
         if raw.len() != 64 {
             return Err(SyncError::Crypto(format!(
@@ -1821,22 +1898,33 @@ impl ItemKeys {
                 raw.len()
             )));
         }
+        let enc = key32(&raw[..32], "cipher enc key")?;
+        let mac = key32(&raw[32..], "cipher mac key")?;
         Ok(Self {
-            enc: key32(&raw[..32], "cipher enc key")?,
-            mac: key32(&raw[32..], "cipher mac key")?,
+            keys: bitwarden::Type2Keys::new(&enc, &mac),
         })
     }
 
-    fn encrypt(&self, s: &str) -> Type2EncString {
-        Type2EncString::from_trusted(bitwarden::encrypt_type2(s.as_bytes(), &self.enc, &self.mac))
+    pub fn decrypt_for_cipher(&self, cipher: &Cipher, ct: &Type2EncString) -> Result<String, SyncError> {
+        if cipher.key.is_none() {
+            self.decrypt(ct)
+        } else {
+            self.resolve_cipher_key(cipher.key.as_ref())?.decrypt(ct)
+        }
     }
 
-    fn decrypt(&self, ct: &Type2EncString) -> Result<String, SyncError> {
+    pub fn encrypt(&self, s: &str) -> Type2EncString {
+        Type2EncString::from_trusted(self.keys.encrypt(s.as_bytes()))
+    }
+
+    pub fn decrypt(&self, ct: &Type2EncString) -> Result<String, SyncError> {
         self.decrypt_secret(ct).map(|s| s.as_str().to_owned())
     }
 
-    fn decrypt_secret(&self, ct: &Type2EncString) -> Result<Zeroizing<String>, SyncError> {
-        let mut bytes = bitwarden::decrypt_type2(ct.as_str(), &self.enc, &self.mac)
+    pub fn decrypt_secret(&self, ct: &Type2EncString) -> Result<Zeroizing<String>, SyncError> {
+        let mut bytes = self
+            .keys
+            .decrypt(ct.as_str())
             .map_err(|e| SyncError::Crypto(format!("decrypt: {e}")))?;
         std::str::from_utf8(&bytes).map_err(|e| SyncError::Crypto(format!("non-utf8: {e}")))?;
         let owned = std::mem::take(&mut *bytes);
@@ -1844,6 +1932,67 @@ impl ItemKeys {
             String::from_utf8(owned).expect("validated as UTF-8 above"),
         ))
     }
+
+    /// Single-pass extraction of both the `rage:v1` armored blob and
+    /// `rage:fields` protected field list, decrypting each custom field name
+    /// at most once.
+    pub fn extract_rage_fields(&self, cipher: &Cipher) -> Result<RageFields, SyncError> {
+        let Some(fields) = &cipher.fields else {
+            return Ok(RageFields::default());
+        };
+        if cipher.organization_id.is_some() {
+            return Ok(RageFields::default());
+        }
+        let owned;
+        let keys = if cipher.key.is_some() {
+            owned = self.resolve_cipher_key(cipher.key.as_ref())?;
+            &owned
+        } else {
+            self
+        };
+        let mut blob = None;
+        let mut listed = None;
+        let mut saw_rage_field = false;
+        for f in fields {
+            match keys.decrypt(&f.name)?.as_str() {
+                RAGE_FIELD_NAME => {
+                    saw_rage_field = true;
+                    if let Some(val) = &f.value {
+                        blob = Some(keys.decrypt(val)?);
+                    }
+                }
+                RAGE_FIELDS_NAME => {
+                    let json = f.value.as_ref().map(|v| keys.decrypt(v)).transpose()?;
+                    listed = Some(
+                        serde_json::from_str::<Vec<String>>(json.as_deref().unwrap_or("[]"))
+                            .map_err(|e| SyncError::Parse(format!("{RAGE_FIELDS_NAME}: {e}")))?,
+                    );
+                }
+                _ => {}
+            }
+        }
+        let protected_fields = if saw_rage_field {
+            listed.unwrap_or_else(|| {
+                vec![crate::protected::primary_field(cipher.cipher_type).to_string()]
+            })
+        } else {
+            Vec::new()
+        };
+        Ok(RageFields {
+            blob,
+            protected_fields,
+        })
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RageFields {
+    pub blob: Option<String>,
+    pub protected_fields: Vec<String>,
+}
+
+pub fn extract_rage_fields(session: &Session, cipher: &Cipher) -> Result<RageFields, SyncError> {
+    ItemKeys::user(session)?.extract_rage_fields(cipher)
 }
 
 pub fn encrypt_string(session: &Session, s: &str) -> Result<Type2EncString, SyncError> {
@@ -2508,15 +2657,19 @@ pub fn overlay_preserving(
         ct.as_ref().map(|c| user.decrypt(c)).transpose()
     };
     let mut blob = None;
+    let mut meta_doc = None;
     for f in incoming.fields.iter().flatten() {
-        if user.decrypt(&f.name)? == RAGE_FIELD_NAME {
+        let fname = user.decrypt(&f.name)?;
+        if fname == RAGE_FIELD_NAME {
             blob = open(&f.value)?;
+        } else if fname == META_DOC_FIELD_NAME {
+            meta_doc = open(&f.value)?;
         }
     }
     let notes = open(&incoming.notes)?.filter(|n| n != RAGE_MARKER_NOTE);
     let mut edit = CipherEdit {
         name: Some(user.decrypt(&incoming.name)?),
-        notes,
+        notes: notes.clone(),
         folder_id: incoming.folder_id.clone(),
         ..CipherEdit::default()
     };
@@ -2534,7 +2687,16 @@ pub fn overlay_preserving(
             );
         }
     }
-    edit_preserving(session, existing, blob.as_deref(), &edit)
+    let mut out = edit_preserving(session, existing, blob.as_deref(), &edit)?;
+    if let Some(meta_payload) = meta_doc {
+        let keys = ItemKeys::for_cipher(session, existing.key.as_ref())?;
+        set_named_field(&keys, &mut out, META_DOC_FIELD_NAME, &meta_payload, 1)?;
+        out.notes = None;
+    } else if notes.is_some() {
+        let keys = ItemKeys::for_cipher(session, existing.key.as_ref())?;
+        remove_named_field(&keys, &mut out, META_DOC_FIELD_NAME)?;
+    }
+    Ok(out)
 }
 
 /// [`edit_preserving`] with no edits: re-wrap (protect, rotate, restrict) one
@@ -2598,9 +2760,39 @@ pub async fn update_preserving(
     rage_blob: Option<&str>,
     edit: &CipherEdit,
 ) -> Result<Cipher, SyncError> {
+    update_preserving_at(client, server, session, cipher_id, rage_blob, edit, None).await
+}
+
+/// [`update_preserving`] for a change made against `expected_revision` (the
+/// revision the caller read and decrypted): refused with
+/// [`SyncError::Conflict`] when the server's copy has moved since, so a value
+/// edited or re-wrapped from a stale copy never replaces a newer one. The
+/// write itself carries the revision it read, closing the read-to-write gap.
+pub async fn update_preserving_at(
+    client: &dyn HttpClient,
+    server: &Server,
+    session: &Session,
+    cipher_id: &str,
+    rage_blob: Option<&str>,
+    edit: &CipherEdit,
+    expected_revision: Option<&str>,
+) -> Result<Cipher, SyncError> {
     let existing = get_cipher(client, server, session, cipher_id).await?;
+    if let (Some(want), Some(have)) = (expected_revision, existing.revision_date.as_deref()) {
+        if want != have {
+            return Err(SyncError::Conflict(format!("{cipher_id} changed elsewhere")));
+        }
+    }
     let cipher_in = edit_preserving(session, &existing, rage_blob, edit)?;
-    update_cipher(client, server, session, cipher_id, &cipher_in).await
+    update_cipher_if(
+        client,
+        server,
+        session,
+        cipher_id,
+        &cipher_in,
+        existing.revision_date.as_deref(),
+    )
+    .await
 }
 
 /// A new secure note holding `rage_blob`. For an item that already exists use
@@ -2637,18 +2829,116 @@ pub const RAGE_MARKER_NOTE: &str = "\u{26d3} Protected with Ragewarden";
 
 pub const RECIPIENTS_META_CIPHER_NAME: &str = "__ragedroid_recipients_v1__";
 
+/// Hidden custom field used by [`build_meta_cipher`] when a metadata document
+/// exceeds Bitwarden/Vaultwarden's 10,000-character encrypted `Notes` limit
+/// (e.g., registries carrying multiple `mlkem1024x25519-sha256` public keys).
+pub const META_DOC_FIELD_NAME: &str = "meta:v1";
+
+const META_INLINE_NOTES_MAX_BYTES: usize = 6000;
+
 pub fn build_meta_cipher(
     session: &Session,
     name: &str,
     notes: &str,
 ) -> Result<CipherIn, SyncError> {
+    if notes.len() <= META_INLINE_NOTES_MAX_BYTES {
+        return Ok(CipherIn {
+            cipher_type: CIPHER_TYPE_SECURE_NOTE,
+            name: encrypt_string(session, name)?,
+            notes: Some(encrypt_string(session, notes)?),
+            secure_note: Some(SecureNote { note_type: 0 }),
+            ..CipherIn::default()
+        });
+    }
     Ok(CipherIn {
         cipher_type: CIPHER_TYPE_SECURE_NOTE,
         name: encrypt_string(session, name)?,
-        notes: Some(encrypt_string(session, notes)?),
+        notes: None,
         secure_note: Some(SecureNote { note_type: 0 }),
+        fields: Some(vec![CipherFieldIn {
+            name: encrypt_string(session, META_DOC_FIELD_NAME)?,
+            value: Some(encrypt_string(session, notes)?),
+            field_type: 1,
+            ..CipherFieldIn::default()
+        }]),
         ..CipherIn::default()
     })
+}
+
+/// Reads a metadata payload written by [`build_meta_cipher`], checking the
+/// overflow custom field [`META_DOC_FIELD_NAME`] first and falling back to
+/// `cipher.notes`.
+pub fn extract_meta_payload(
+    session: &Session,
+    cipher: &Cipher,
+) -> Result<Option<String>, SyncError> {
+    let keys = ItemKeys::for_cipher(session, cipher.key.as_ref())?;
+    if let Some(fields) = &cipher.fields {
+        for f in fields {
+            if keys.decrypt(&f.name)? == META_DOC_FIELD_NAME {
+                if let Some(val) = &f.value {
+                    return Ok(Some(keys.decrypt(val)?));
+                }
+            }
+        }
+    }
+    cipher.notes.as_ref().map(|n| keys.decrypt(n)).transpose()
+}
+
+fn set_named_field(
+    keys: &ItemKeys,
+    c: &mut CipherIn,
+    field_name: &str,
+    value: &str,
+    field_type: u8,
+) -> Result<(), SyncError> {
+    let fields = c.fields.get_or_insert_with(Vec::new);
+    let mut slot = None;
+    let mut i = 0;
+    while i < fields.len() {
+        if keys.decrypt(&fields[i].name)? == field_name {
+            if slot.is_none() {
+                slot = Some(i);
+                i += 1;
+            } else {
+                fields.remove(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let entry = CipherFieldIn {
+        name: keys.encrypt(field_name),
+        value: Some(keys.encrypt(value)),
+        field_type,
+        ..CipherFieldIn::default()
+    };
+    match slot {
+        Some(idx) => fields[idx] = entry,
+        None => fields.push(entry),
+    }
+    Ok(())
+}
+
+fn remove_named_field(
+    keys: &ItemKeys,
+    c: &mut CipherIn,
+    field_name: &str,
+) -> Result<(), SyncError> {
+    if let Some(fields) = c.fields.as_mut() {
+        let mut i = 0;
+        while i < fields.len() {
+            if keys.decrypt(&fields[i].name)? == field_name {
+                fields.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if fields.is_empty() {
+            c.fields = None;
+        }
+    }
+    Ok(())
 }
 
 pub fn cipher_name(session: &Session, cipher: &Cipher) -> Result<String, SyncError> {
@@ -2886,4 +3176,50 @@ async fn set_folder_at<C: HttpClient + ?Sized>(
     )
     .await?;
     serde_json::from_slice(&res.body).map_err(|e| SyncError::Parse(format!("set_folder: {e}")))
+}
+
+/// Sends one write kept by [`crate::offline::Recorder`]. A request made
+/// against an item revision is refused with [`SyncError::Conflict`] when the
+/// server's copy has changed (or gone) since, so a change made offline never
+/// overwrites one made on another device.
+pub async fn replay_request(
+    client: &dyn HttpClient,
+    server: &Server,
+    session: &Session,
+    req: &crate::offline::QueuedRequest,
+) -> Result<Vec<u8>, SyncError> {
+    if !req.is_replayable() {
+        return Err(SyncError::State(format!(
+            "not a queued write: {} {}",
+            req.method, req.path
+        )));
+    }
+    let auth = [("Authorization".to_string(), session.bearer())];
+    if let (Some(id), Some(base)) = (&req.cipher_id, &req.base_revision) {
+        let url = server.api(format_args!("/ciphers/{id}"))?;
+        let current = match send(client, &url, Request::Get, &auth).await {
+            Ok(res) => res,
+            Err(SyncError::Server { status: 404, .. }) => {
+                return Err(SyncError::Conflict(format!("{id} was deleted elsewhere")));
+            }
+            Err(e) => return Err(e),
+        };
+        let v: serde_json::Value = serde_json::from_slice(&current.body)
+            .map_err(|e| SyncError::Parse(format!("cipher: {e}")))?;
+        let now = v
+            .as_object()
+            .and_then(|o| o.iter().find(|(k, _)| k.eq_ignore_ascii_case("revisionDate")))
+            .and_then(|(_, v)| v.as_str());
+        if now != Some(base.as_str()) {
+            return Err(SyncError::Conflict(format!("{id} changed elsewhere")));
+        }
+    }
+    let url = server.api(format_args!("{}", req.path))?;
+    let body = || HttpBody::Json(req.body.clone().unwrap_or_default().into_bytes());
+    let request = match req.method.as_str() {
+        "POST" => Request::Post(body()),
+        "PUT" => Request::Put(body()),
+        _ => Request::Delete,
+    };
+    Ok(send(client, &url, request, &auth).await?.body)
 }

@@ -147,29 +147,6 @@
 
   --bp-tablet:  720px;
   --bp-desktop: 1024px;
-
-  --cream:        #F2EDE4;
-  --charcoal:     #2B2B2B;
-  --black:        #1A1A1A;
-  --warm-gray:    #645C55;
-  --light-gray:   #D4CFC9;
-
-  --dark-base:    #1E1E1E;
-  --dark-surface: #2D2D2D;
-  --cream-on-dark:#F2EDE4;
-  --warm-gray-dark: #9B9590;
-  --dark-gray:    #3D3D3D;
-
-  --bronze-light:     #6E5A3C;
-  --bronze-dark:      #A8906A;
-  --sage-light:       #5A6E5A;
-  --sage-dark:        #7F9B7F;
-  --slate-blue-light: #5A6B7A;
-  --slate-blue-dark:  #7A92A8;
-  --scarlet-light:    #7A4848;
-  --scarlet-dark:     #B88080;
-  --amber-light:      #8B6B2A;
-  --amber-dark:       #C4A45A;
 }
 
 :root,
@@ -220,7 +197,8 @@
 
     --color-fg-primary:    #F2EDE4;
     --color-fg-emphasis:   #F2EDE4;
-    --color-fg-secondary:  #9B9590;
+    /* Ensure >= 4.5:1 secondary text contrast on elevated dark surfaces (#353535). */
+    --color-fg-secondary:  #B5AFA8;
 
     --color-border:        #3D3D3D;
     --color-divider:       #353535;
@@ -255,7 +233,7 @@
 
   --color-fg-primary:    #F2EDE4;
   --color-fg-emphasis:   #F2EDE4;
-  --color-fg-secondary:  #9B9590;
+  --color-fg-secondary:  #B5AFA8;
 
   --color-border:        #3D3D3D;
   --color-divider:       #353535;

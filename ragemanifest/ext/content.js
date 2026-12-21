@@ -4,7 +4,7 @@ const BUILD_FLAGS = Object.freeze(Object.assign(
 ));
 
 const HOST_ID = `rw-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
-const AUTOFILL_KEYSTROKE_DELAY_MS = 12;
+const AUTOFILL_KEYSTROKE_DELAY_MS = 0;
 
 const state = {
     host: null,
@@ -129,46 +129,74 @@ function ensureShadowHost() {
 }
 
 const SHADOW_CSS = `
-:host { all: initial; }
+:host {
+    all: initial;
+    color-scheme: light dark;
+    --rw-surface: #FAF6EE;
+    --rw-sunken: #ECE6DB;
+    --rw-tile: #EAE3D6;
+    --rw-fg: #2B2B2B;
+    --rw-emphasis: #1A1A1A;
+    --rw-muted: #645C55;
+    --rw-border: #D4CFC9;
+    --rw-accent: #6E5A3C;
+    --rw-backdrop: rgba(20, 16, 12, 0.40);
+    --rw-shadow: 0 4px 14px rgba(20, 16, 12, 0.16);
+}
+@media (prefers-color-scheme: dark) {
+    :host {
+        --rw-surface: #2D2D2D;
+        --rw-sunken: #262626;
+        --rw-tile: #353535;
+        --rw-fg: #F2EDE4;
+        --rw-emphasis: #F2EDE4;
+        --rw-muted: #B5AFA8;
+        --rw-border: #3D3D3D;
+        --rw-accent: #A8906A;
+        --rw-backdrop: rgba(0, 0, 0, 0.55);
+        --rw-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+    }
+}
 .chip {
     position: fixed;
     z-index: 2147483647;
     pointer-events: auto;
-    background: #1d1d1d;
-    color: #faf6ee;
-    border: 1px solid #2c2c2c;
+    background: var(--rw-surface);
+    color: var(--rw-fg);
+    border: 1px solid var(--rw-border);
     border-radius: 8px;
     padding: 4px 10px 4px 8px;
-    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
     font-size: 12px;
     line-height: 18px;
     cursor: pointer;
-    box-shadow: 0 4px 14px rgba(0,0,0,0.35);
+    box-shadow: var(--rw-shadow);
     display: inline-flex;
     align-items: center;
     gap: 6px;
     user-select: none;
 }
-.chip:hover { background: #2a2a2a; }
-.chip-dot { width: 8px; height: 8px; border-radius: 50%; background: #6a8fff; }
-.chip-label { font-weight: 500; letter-spacing: 0.01em; }
-.chip-meta { opacity: 0.65; font-size: 11px; }
+.chip:hover { background: var(--rw-tile); }
+.chip-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--rw-accent); }
+.chip-label { font-weight: 600; color: var(--rw-emphasis); letter-spacing: 0.01em; }
+.chip-meta { color: var(--rw-muted); font-size: 11px; }
 .picker-backdrop {
     position: fixed; inset: 0; z-index: 2147483647; pointer-events: auto;
-    background: rgba(0,0,0,0.55);
+    background: var(--rw-backdrop);
     display: flex; align-items: center; justify-content: center;
-    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
 }
 .picker-card {
-    background: #1d1d1d; color: #faf6ee; border: 1px solid #2c2c2c; border-radius: 12px;
-    padding: 18px; width: min(360px, 92vw); box-shadow: 0 24px 60px rgba(0,0,0,0.5);
+    background: var(--rw-surface); color: var(--rw-fg); border: 1px solid var(--rw-border); border-radius: 12px;
+    padding: 18px; width: min(360px, 92vw); box-shadow: var(--rw-shadow);
 }
-.picker-title { font-size: 15px; font-weight: 600; margin: 0 0 10px; }
+.picker-title { font-size: 15px; font-weight: 600; color: var(--rw-emphasis); margin: 0 0 10px; }
 .picker-list { display: grid; gap: 6px; margin-bottom: 12px; }
 .picker-btn {
-    border-radius: 8px; border: 1px solid #2c2c2c; background: #121212; color: #faf6ee;
+    border-radius: 8px; border: 1px solid var(--rw-border); background: var(--rw-sunken); color: var(--rw-fg);
     padding: 8px 12px; font: inherit; font-size: 13px; cursor: pointer; text-align: left;
 }
+.picker-btn:hover { background: var(--rw-tile); }
 `;
 
 function showChip(field, match) {
@@ -247,10 +275,6 @@ function closePicker() {
     if (state.chipEl) state.chipEl.focus();
 }
 
-/**
- * Which of several logins for this origin to fill. Choosing is not consent:
- * the Ragewarden window that opens next names the chosen item and asks for the tap.
- */
 function showPicker() {
     const shadow = ensureShadowHost();
     if (state.pickerEl) state.pickerEl.remove();
@@ -427,14 +451,23 @@ async function maybeShowChip(field) {
 }
 
 function debounceShowChip(field) {
-    if (state.debounceTimer) clearTimeout(state.debounceTimer);
-    state.debounceTimer = setTimeout(() => maybeShowChip(field), 20);
+    if (state.debounceTimer) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = setTimeout(() => {
+            state.debounceTimer = null;
+            maybeShowChip(field);
+        }, 16);
+        return;
+    }
+    state.debounceTimer = setTimeout(() => { state.debounceTimer = null; }, 16);
+    maybeShowChip(field);
 }
 
 function bindFocusListener() {
     if (state.chipBound) return;
     state.chipBound = true;
     document.addEventListener('focusin', e => {
+        if (state.busy) return;
         const el = e.target;
         if (isPasswordField(el) || isLikelyUsernameField(el)) {
             state.lastCredentialField = el;
@@ -462,12 +495,6 @@ function visiblePasswordFields() {
     return Array.from(document.querySelectorAll('input')).filter(i => isPasswordField(i) && targetStillValid(i, true));
 }
 
-/*
- * The field to fill for a popup-initiated fill: the credential field that has
- * focus, else the one the user last focused on this page, else the only
- * visible password field. Several candidates and no choice is a refusal --
- * guessing is how a password lands in the wrong form.
- */
 function chosenCredentialPair() {
     for (const el of [document.activeElement, state.lastCredentialField]) {
         if ((isPasswordField(el) || isLikelyUsernameField(el)) && targetStillValid(el, false)) {
@@ -487,12 +514,6 @@ function chosenCredentialPair() {
     throw new Error(`no login field found on ${location.host}`);
 }
 
-/**
- * Fill a credential pair pushed from the popup after it ran the tap ceremony.
- * The popup pins the origin it captured before the tap; a page that navigated
- * away meanwhile is refused. Only extension pages reach this (sender.tab is
- * set for anything that came from a page).
- */
 async function fillFromExtensionPage(msg) {
     if (!msg.expectedOrigin || msg.expectedOrigin !== location.origin) {
         throw new Error(

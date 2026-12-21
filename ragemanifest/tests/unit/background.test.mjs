@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { installFakeChrome } from './fake-chrome.mjs';
 import { makeCredential, signedReceipt } from './webauthn-fixture.mjs';
+import { hexFromB64 } from '../../ext/glue/b64.js';
+import { RELAY_ORIGIN, RELAY_RP_ID } from '../../ext/glue/prf-relay.js';
 
 const chrome = installFakeChrome();
 const opened = [];
@@ -20,11 +22,13 @@ globalThis.__RAGEWARDEN_BUILD_FLAGS = { testHooks: true, allowMockTap: false };
 
 const storage = await import('../../ext/glue/storage.js');
 const passkeys = await import('../../ext/glue/passkey-store.js');
+let registryEntriesMock = [];
 const snapshot = {
     ciphers: [
         { id: 'c1', kind: 'login', name: 'Example', username: 'me', site: 'example.com', rage: true, decryptable: true },
     ],
     folders: [],
+    get registry() { return { entries: registryEntriesMock }; },
 };
 let fetches = 0;
 globalThis.__ragewardenBgModules = {
@@ -36,8 +40,8 @@ globalThis.__ragewardenBgModules = {
     inventory: await import('../../ext/glue/inventory.js'),
     wasm: {
         default: async () => {},
-        wasm_fetch_vault_with_identities: async () => { fetches += 1; return snapshot; },
-        wasm_fetch_registry: async () => ({ entries: [] }),
+        wasm_fetch_vault_and_registry: async (_s, build) => { fetches += 1; await build({ entries: registryEntriesMock }); return snapshot; },
+        wasm_fetch_registry: async () => ({ entries: registryEntriesMock }),
     },
 };
 await import('../../ext/background.js');
@@ -158,4 +162,63 @@ test('only an extension page may open the passkey relay; a relay message from el
         bg.handleMessage({ kind: 'relay.hello', nonce: 'n'.repeat(24) }, tabSender),
         /only from the relay page/,
     );
+});
+
+test('validateReceipts fails closed for an unknown credential', async () => {
+    registryEntriesMock = [];
+    await signedIn();
+    const unknownCred = await makeCredential();
+    const receipt = await signedReceipt(unknownCred, { ...request, nonce: 'n' });
+    await assert.rejects(bg.validateReceipts([receipt], request), /unknown/);
+
+    opened.length = 0;
+    const result = await runTap(async (req, claimed) => {
+        const tapReceipt = await signedReceipt(unknownCred, {
+            action: claimed.action, destination: claimed.destination, cipherId: claimed.cipherId,
+            origin: claimed.origin, nonce: 'n2',
+        });
+        const r = await bg.handleMessage({
+            kind: 'tap.complete', requestId: req, plaintext: { username: 'me', password: 'pw' }, receipts: [tapReceipt],
+        }, tapSender(req));
+        assert.equal(r.ok, false);
+        assert.match(r.error, /unknown/);
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /refusing to release plaintext/);
+});
+
+test('validateReceipts verifies a relayed phone passkey from snapshot.registry.entries', async () => {
+    const phone = await makeCredential();
+    registryEntriesMock = [{
+        id: 'ragedroid-phone',
+        kind: 'PasskeyPrf',
+        displayName: 'Phone passkey',
+        fido2RpId: RELAY_RP_ID,
+        fido2CredentialId: hexFromB64(phone.credentialIdB64),
+        attestationPublicKey: phone.spkiB64,
+    }];
+    try {
+        await signedIn();
+        opened.length = 0;
+        const result = await runTap(async (req, claimed) => {
+            const receipt = await signedReceipt(phone, {
+                action: claimed.action, destination: claimed.destination, cipherId: claimed.cipherId,
+                origin: claimed.origin, nonce: 'relay-n',
+            }, { mutate: r => ({ ...r, relay: RELAY_ORIGIN }) });
+            const r = await bg.handleMessage({
+                kind: 'tap.complete', requestId: req, plaintext: { username: 'me', password: 'pw' }, receipts: [receipt],
+            }, tapSender(req));
+            assert.equal(r.ok, true);
+        });
+        assert.equal(result.ok, true);
+        assert.equal(result.plaintext.password, 'pw');
+
+        const attacker = await makeCredential();
+        const forged = await signedReceipt(attacker, { ...request, nonce: 'forged-n' }, {
+            mutate: r => ({ ...r, credentialIdB64: phone.credentialIdB64, relay: RELAY_ORIGIN }),
+        });
+        await assert.rejects(bg.validateReceipts([forged], request), /signature does not verify/);
+    } finally {
+        registryEntriesMock = [];
+    }
 });

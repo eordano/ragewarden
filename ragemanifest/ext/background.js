@@ -21,6 +21,7 @@ const MODULE_PATHS = Object.freeze({
     inventory: 'glue/inventory.js',
     passkeys: 'glue/passkey-store.js',
     relay: 'glue/prf-relay.js',
+    offline: 'glue/offline.js',
 });
 const modulePromises = {};
 
@@ -37,6 +38,7 @@ let wasmReady = null;
 async function getWasm() {
     const mod = await getModule('wasm');
     if (!wasmReady) {
+        try { (await getModule('offline')).installOfflineFetch(); } catch {}
         wasmReady = typeof mod.default === 'function'
             ? mod.default({ module_or_path: chrome.runtime.getURL('wasm/ragemanifest_bg.wasm') })
             : Promise.resolve();
@@ -46,8 +48,64 @@ async function getWasm() {
 }
 
 let cachedSessionPromise = null;
+let cachedSessionHandle = null;
 let cachedSnapshot = null;
+let cachedCiphersById = null;
 let inFlightSnapshot = null;
+let cachedPublicKeys = null;
+
+async function getSessionArg(wasm, session) {
+    if (typeof wasm.wasm_session_open === 'function') {
+        if (cachedSessionHandle === null) {
+            cachedSessionHandle = wasm.wasm_session_open(session);
+        }
+        return cachedSessionHandle;
+    }
+    return session;
+}
+
+async function getLocalPublicKeys() {
+    if (cachedPublicKeys) return cachedPublicKeys;
+    const [{ publicKeysFromRecords }, { loadAllPasskeyRecipients }] = await Promise.all([
+        getModule('receipts'),
+        getModule('passkeys'),
+    ]);
+    const keys = publicKeysFromRecords(await loadAllPasskeyRecipients());
+    // Cache only when storage.onChanged is available (real extension, not unit test mocks).
+    if (chrome.storage && chrome.storage.onChanged) cachedPublicKeys = keys;
+    return keys;
+}
+
+async function getPublicKeys({ fetchRegistry = false } = {}) {
+    const [localKeys, { relayCredentialsFromRegistry }] = await Promise.all([
+        getLocalPublicKeys(),
+        getModule('relay'),
+    ]);
+    let entries = (cachedSnapshot && cachedSnapshot.registry && cachedSnapshot.registry.entries) || null;
+    if (fetchRegistry) {
+        try {
+            const session = await getSession();
+            if (session) {
+                const [wasm, { registryEntries }] = await Promise.all([
+                    getWasm(),
+                    getModule('inventory'),
+                ]);
+                const sessionArg = await getSessionArg(wasm, session);
+                entries = await registryEntries(wasm, sessionArg);
+            }
+        } catch {}
+    }
+    const keys = Object.create(null);
+    for (const c of relayCredentialsFromRegistry(entries || [])) {
+        keys[c.credentialIdB64] = { spkiB64: c.spkiB64, alg: c.alg };
+    }
+    for (const k of Object.keys(localKeys)) {
+        if (Object.prototype.hasOwnProperty.call(localKeys, k)) {
+            keys[k] = localKeys[k];
+        }
+    }
+    return keys;
+}
 
 async function getSession() {
     if (!cachedSessionPromise) {
@@ -58,8 +116,15 @@ async function getSession() {
 
 function invalidateSession() {
     cachedSessionPromise = null;
+    if (cachedSessionHandle !== null) {
+        const closing = cachedSessionHandle;
+        cachedSessionHandle = null;
+        getWasm().then(m => m.wasm_session_close && m.wasm_session_close(closing)).catch(() => {});
+    }
     cachedSnapshot = null;
+    cachedCiphersById = null;
     inFlightSnapshot = null;
+    cachedPublicKeys = null;
     for (const id of Array.from(pendingTaps.keys())) {
         settleTap(id, { ok: false, error: 'session changed while awaiting a hardware tap' });
     }
@@ -80,21 +145,35 @@ async function fetchSnapshot(force = false) {
     if (cachedSnapshot && !force) return cachedSnapshot;
     if (inFlightSnapshot && !force) return inFlightSnapshot;
     inFlightSnapshot = (async () => {
-        const session = await getSession();
+        const [session, wasm, { localIdentityInventory }] = await Promise.all([
+            getSession(),
+            getWasm(),
+            getModule('inventory'),
+        ]);
         if (!session) throw new Error('Ragewarden is locked');
-        const wasm = await getWasm();
-        const { localIdentityInventory } = await getModule('inventory');
-        const inventory = await localIdentityInventory(wasm, session, {
+        let sessionArg = session;
+        if (typeof wasm.wasm_session_open === 'function') {
+            if (cachedSessionHandle === null) {
+                cachedSessionHandle = wasm.wasm_session_open(session);
+            }
+            sessionArg = cachedSessionHandle;
+        }
+        const snap = await wasm.wasm_fetch_vault_and_registry(sessionArg, reg => localIdentityInventory(wasm, sessionArg, {
             nativeCapable: typeof chrome.runtime.connectNative === 'function',
-        });
-        const snap = await wasm.wasm_fetch_vault_with_identities(session, inventory);
-        if (snap && snap.refreshed_session) {
+            entries: (reg && reg.entries) || [],
+        }));
+        if (snap && snap.refreshed && cachedSessionHandle !== null && typeof wasm.wasm_session_export === 'function') {
+            const exported = wasm.wasm_session_export(cachedSessionHandle);
+            try { await (await getModule('storage')).saveSession(exported); } catch {}
+            cachedSessionPromise = Promise.resolve(exported);
+        } else if (snap && snap.refreshed_session) {
             try {
                 await (await getModule('storage')).saveSession(snap.refreshed_session);
             } catch {}
             cachedSessionPromise = Promise.resolve(snap.refreshed_session);
         }
         cachedSnapshot = snap;
+        cachedCiphersById = new Map((snap && snap.ciphers ? snap.ciphers : []).map(c => [c.id, c]));
         return snap;
     })();
     try {
@@ -133,13 +212,13 @@ function settleTap(requestId, result) {
     if (!entry) return;
     pendingTaps.delete(requestId);
     if (entry.timer) clearTimeout(entry.timer);
+    entry.resolve(result);
     if (entry.windowId != null && chrome.windows && chrome.windows.remove) {
         try { chrome.windows.remove(entry.windowId, () => void chrome.runtime.lastError); } catch {}
     }
-    entry.resolve(result);
 }
 
-function brokerHardwareTap(request) {
+function brokerHardwareTap(request, summaryPromise = null) {
     if (!chrome.windows || typeof chrome.windows.create !== 'function') {
         return Promise.resolve({
             ok: false,
@@ -149,7 +228,7 @@ function brokerHardwareTap(request) {
     const requestId = newRequestId();
     const url = chrome.runtime.getURL(`${TAP_PAGE}?req=${encodeURIComponent(requestId)}`);
     return new Promise((resolve) => {
-        const entry = { request, resolve, windowId: null, claimed: false, timer: null };
+        const entry = { request, summaryPromise, resolve, windowId: null, claimed: false, timer: null };
         entry.timer = setTimeout(() => settleTap(requestId, {
             ok: false,
             error: 'hardware tap timed out; nothing was decrypted',
@@ -206,11 +285,6 @@ function isTapPageSender(sender) {
         && (sender.url || '').startsWith(chrome.runtime.getURL(TAP_PAGE));
 }
 
-/**
- * Where a fill lands, as the tap window names it. A login form inside a frame is
- * named by the frame's own origin -- the one its ciphers were matched against --
- * and by the page that embeds it.
- */
 function frameDestination(sender, origin) {
     const host = originHost(origin);
     if (!sender.frameId) return host;
@@ -229,18 +303,18 @@ function senderOrigin(sender) {
     }
 }
 
-/*
- * The last reader of a receipt decides. The tap page checked these receipts,
- * but they crossed a message port to get here, so every one is re-validated
- * against the request this window was opened for: real backend (or an allowed
- * mock), user presence and verification read back out of authenticatorData, a
- * challenge bound to this action/item/destination, and -- when this profile
- * stored the credential's public key at enrolment -- the signature itself.
- */
 async function validateReceipts(receipts, request) {
-    const { verifyReceipt, publicKeysFromRecords } = await getModule('receipts');
-    const { loadAllPasskeyRecipients } = await getModule('passkeys');
-    const publicKeys = publicKeysFromRecords(await loadAllPasskeyRecipients());
+    const [{ verifyReceipt }, initialKeys] = await Promise.all([
+        getModule('receipts'),
+        getPublicKeys(),
+    ]);
+    let publicKeys = initialKeys;
+    const needsRelayRefresh = receipts.some(r =>
+        r && r.relay && typeof r.credentialIdB64 === 'string' && r.credentialIdB64.length > 0
+        && !Object.prototype.hasOwnProperty.call(publicKeys, r.credentialIdB64));
+    if (needsRelayRefresh) {
+        publicKeys = await getPublicKeys({ fetchRegistry: true });
+    }
     const purpose = {
         action: request.action, destination: request.destination,
         cipherId: request.cipherId, origin: request.origin,
@@ -339,7 +413,18 @@ if (chrome.alarms) {
     chrome.alarms.onAlarm.addListener(async (alarm) => {
         if (alarm.name === AUTOLOCK_ALARM) {
             try {
-                if (await (await getModule('storage')).lockIfIdle()) invalidateSession();
+                const locked = await (await getModule('storage')).lockIfIdle();
+                if (locked) {
+                    invalidateSession();
+                } else if (await getSession()) {
+                    await fetchSnapshot(true);
+                    try {
+                        chrome.runtime.sendMessage(
+                            { kind: 'vault.backgroundSynced' },
+                            () => void chrome.runtime.lastError,
+                        );
+                    } catch {}
+                }
             } catch {}
         } else if (alarm.name === CLIPBOARD_ALARM) {
             await clearClipboardFromWorker();
@@ -374,11 +459,6 @@ async function ensureOffscreenClipboard() {
     return true;
 }
 
-/*
- * Runs in the worker, so the wipe happens even after the popup that copied
- * the secret has closed. Chromium writes from an offscreen document; Firefox's
- * event page has a DOM of its own.
- */
 async function clearClipboardFromWorker() {
     try {
         if (await ensureOffscreenClipboard()) {
@@ -424,7 +504,7 @@ async function handleMessage(msg, sender) {
     }
     const fromTab = !!(sender && sender.tab) && !isExtensionPageSender(sender);
     const EXTENSION_PAGE_ONLY = new Set([
-        'vault.status', 'vault.fetch', 'vault.invalidate', 'vault.lock', 'native.probe',
+        'vault.status', 'vault.fetch', 'vault.cached', 'vault.seedSnapshot', 'vault.invalidate', 'vault.lock', 'native.probe',
         'native.unwrap', 'tap.claim', 'tap.complete', 'tap.fail',
         'clipboard.scheduleClear', 'clipboard.cancelClear', 'relay.prf',
     ]);
@@ -449,6 +529,35 @@ async function handleMessage(msg, sender) {
                 ciphers: snap.ciphers || [],
                 folders: snap.folders || [],
             };
+        }
+        case 'vault.cached': {
+            const session = await getSession();
+            if (!session || !cachedSnapshot) return { ok: true, hit: false };
+            let hostPermissionMissing = null;
+            try {
+                if (chrome.permissions && chrome.permissions.contains && session.api_url) {
+                    const origin = new URL(session.api_url).origin;
+                    const granted = await chrome.permissions.contains({ origins: [`${origin}/*`] });
+                    if (!granted) hostPermissionMissing = origin;
+                }
+            } catch {}
+            return {
+                ok: true,
+                hit: true,
+                email: session.email || null,
+                hostPermissionMissing,
+                snapshot: cachedSnapshot,
+                registry: cachedSnapshot.registry || null,
+            };
+        }
+        case 'vault.seedSnapshot': {
+            const session = await getSession();
+            if (!session || !msg.snapshot || !Array.isArray(msg.snapshot.ciphers)) {
+                return { ok: false };
+            }
+            cachedSnapshot = msg.snapshot;
+            cachedCiphersById = new Map(msg.snapshot.ciphers.map(c => [c.id, c]));
+            return { ok: true };
         }
         case 'vault.lookup': {
             const session = await getSession();
@@ -484,7 +593,8 @@ async function handleMessage(msg, sender) {
             } catch (err) {
                 return { ok: false, error: (err && err.message) || String(err) };
             }
-            const cipher = (snap.ciphers || []).find(c => c.id === cipherId);
+            const cipher = (cachedCiphersById && cachedCiphersById.get(cipherId))
+                || (snap.ciphers || []).find(c => c.id === cipherId);
             if (!cipher) return { ok: false, error: `unknown cipher ${cipherId}` };
 
             if (fromTab) {
@@ -496,21 +606,29 @@ async function handleMessage(msg, sender) {
                     };
                 }
             }
-            try { await (await getModule('storage')).touchSession(); } catch {}
+            getModule('storage').then(s => s.touchSession()).catch(() => {});
 
             const destination = fromTab ? frameDestination(sender, origin) : (msg.destination || '');
+            const fieldName = msg.fieldName === 'username' ? 'username' : 'password';
+            const summaryPromise = getWasm().then(async (wasm) => {
+                if (typeof wasm.wasm_rage_stanza_summary !== 'function') return null;
+                const sessionArg = await getSessionArg(wasm, session);
+                return wasm.wasm_rage_stanza_summary(sessionArg, cipher, fieldName);
+            }).catch(() => null);
+            void getPublicKeys().catch(() => {});
+
             const result = await brokerHardwareTap({
                 action,
                 cipherId,
                 cipherName: cipher.name || '',
                 rage: !!cipher.rage,
                 username: cipher.username || '',
-                fieldName: msg.fieldName === 'username' ? 'username' : 'password',
+                fieldName,
                 destination,
                 origin,
                 tabId: fromTab ? sender.tab.id : null,
                 cipher,
-            });
+            }, summaryPromise);
             if (!result.ok) {
                 return { ok: false, error: result.error || 'hardware tap did not complete' };
             }
@@ -530,7 +648,11 @@ async function handleMessage(msg, sender) {
             if (!entry) return { ok: false, error: 'no such authorization request' };
             if (entry.claimed) return { ok: false, error: 'authorization request already claimed' };
             entry.claimed = true;
-            return { ok: true, request: entry.request };
+            const stanzaSummary = entry.summaryPromise ? await entry.summaryPromise : null;
+            return {
+                ok: true,
+                request: stanzaSummary ? { ...entry.request, stanzaSummary } : entry.request,
+            };
         }
         case 'tap.complete': {
             if (!isTapPageSender(sender)) {
@@ -610,7 +732,6 @@ async function handleMessage(msg, sender) {
             });
             return { ok: true, ...value };
         }
-        // From relay-content.js; the broker checks the tab, its URL and the nonce.
         case 'relay.hello':
             return { ok: true, request: await (await relay()).hello(msg, sender) };
         case 'relay.result':

@@ -53,9 +53,7 @@ fn enroll_software_key() -> Recipient {
     commands::cmd_enroll_software_identity(true).expect("enroll software identity");
     let id = crate::idfile::read(&crate::config::identity_path().unwrap()).expect("read identity");
     Recipient::SoftwarePassphrase {
-        armored_pubkey: ragewarden_core::ArmoredAgeRecipient::from_trusted(
-            id.to_public().to_string(),
-        ),
+        armored_pubkey: id.armored_pubkey(),
     }
 }
 
@@ -86,7 +84,6 @@ fn enroll_real_piv(label: &str) -> Recipient {
         public_key,
         serial: PIV_SERIAL,
         slot: PIV_SLOT,
-        stanza_version: 1,
     }
 }
 

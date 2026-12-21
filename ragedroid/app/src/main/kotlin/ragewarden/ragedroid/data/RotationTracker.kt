@@ -56,9 +56,13 @@ class RotationTracker @Inject constructor(
         return RotationProgress.rotatedIds(loadStored(accountId), current)
     }
 
+    private val storedCache = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    private val nullSentinel = Any()
+
     fun forget(accountId: String) {
         if (accountId.isBlank()) return
         prefs.remove(prefKey(accountId))
+        storedCache.remove(accountId)
         _staleness.value = _staleness.value + 1
     }
 
@@ -75,11 +79,18 @@ class RotationTracker @Inject constructor(
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun loadStored(accountId: String): RotationProgress.Stored? =
-        RotationProgress.decode(runCatching { prefs.getString(prefKey(accountId), null) }.getOrNull())
+    private fun loadStored(accountId: String): RotationProgress.Stored? {
+        storedCache[accountId]?.let { cached ->
+            return if (cached === nullSentinel) null else cached as RotationProgress.Stored
+        }
+        val decoded = RotationProgress.decode(runCatching { prefs.getString(prefKey(accountId), null) }.getOrNull())
+        storedCache[accountId] = decoded ?: nullSentinel
+        return decoded
+    }
 
     private fun save(accountId: String, stored: RotationProgress.Stored) {
         prefs.putString(prefKey(accountId), RotationProgress.encode(stored))
+        storedCache[accountId] = stored
     }
 
     private fun prefKey(accountId: String): String = "rotation:$accountId"

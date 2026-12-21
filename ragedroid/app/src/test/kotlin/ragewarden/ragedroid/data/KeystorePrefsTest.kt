@@ -66,7 +66,13 @@ class KeystorePrefsTest {
     }
 
     private fun sampleRecipient() = StoredRecipient(
-        id = "r1", kind = ragewarden.ragedroid.model.RecipientKind.StrongBox, displayName = "d",
-        createdAt = 0, lastUsedAt = 0, defaultEncrypt = true, keystorePubkey = ByteArray(32), keystoreHandle = "h",
+        id = "r1",
+        kind = ragewarden.ragedroid.model.RecipientKind.DevicePq,
+        displayName = "d",
+        createdAt = 0,
+        lastUsedAt = 0,
+        defaultEncrypt = true,
+        recoveryArmoredPubkey = "age1mlkem1024x255191example",
+        keystoreAlias = "alias-1",
     )
 }

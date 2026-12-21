@@ -4,14 +4,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use testcontainers::{
-    ContainerAsync, GenericImage, ImageExt,
-    core::{ContainerPort, IntoContainerPort, WaitFor},
-    runners::AsyncRunner,
-};
-
-const VAULTWARDEN_IMAGE: &str = "vaultwarden/server";
-const VAULTWARDEN_TAG: &str = "1.32.7";
+const VAULTWARDEN_IMAGE: &str = "vaultwarden/server:1.32.7";
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 const RELAXED_RATE_LIMITS: [(&str, &str); 4] = [
@@ -22,13 +15,16 @@ const RELAXED_RATE_LIMITS: [(&str, &str); 4] = [
 ];
 
 enum Guard {
+    External,
     Native { child: Child, data: PathBuf },
-    Docker(Box<ContainerAsync<GenericImage>>),
+    Docker { container_id: String },
 }
 
-/// A throwaway Vaultwarden: the binary named by RAGEWARDEN_VAULTWARDEN_BIN
+/// A throwaway Vaultwarden: an already-running server named by VAULTWARDEN_URL
+/// (or RAGEWARDEN_VAULTWARDEN_URL), the binary named by RAGEWARDEN_VAULTWARDEN_BIN
 /// (which the #ragewarden devshell exports) when set, otherwise a Docker
-/// container when RAGEWARDEN_E2E=1. Stopped and its data removed on drop.
+/// container when RAGEWARDEN_E2E=1. Stopped and its data removed on drop
+/// (except for External).
 pub struct Vaultwarden {
     pub url: String,
     guard: Guard,
@@ -36,17 +32,39 @@ pub struct Vaultwarden {
 
 impl Drop for Vaultwarden {
     fn drop(&mut self) {
-        if let Guard::Native { child, data } = &mut self.guard {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_dir_all(&*data);
+        match &mut self.guard {
+            Guard::External => {}
+            Guard::Native { child, data } => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&*data);
+            }
+            Guard::Docker { container_id } => {
+                let _ = Command::new("docker")
+                    .args(["rm", "-f", container_id])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         }
     }
 }
 
-/// `None` when neither a native binary nor Docker was offered: the caller
+/// `None` when no URL, native binary, or Docker was offered: the caller
 /// skips with a note.
 pub async fn start() -> Option<Vaultwarden> {
+    if let Ok(url) = std::env::var("VAULTWARDEN_URL")
+        .or_else(|_| std::env::var("RAGEWARDEN_VAULTWARDEN_URL"))
+    {
+        let url = url.trim_end_matches('/').to_string();
+        if !url.is_empty() {
+            wait_for_alive(&url).await;
+            return Some(Vaultwarden {
+                url,
+                guard: Guard::External,
+            });
+        }
+    }
     if let Ok(bin) = std::env::var("RAGEWARDEN_VAULTWARDEN_BIN") {
         return Some(start_native(&bin).await);
     }
@@ -54,7 +72,7 @@ pub async fn start() -> Option<Vaultwarden> {
         return Some(start_docker().await);
     }
     eprintln!(
-        "no Vaultwarden: set RAGEWARDEN_VAULTWARDEN_BIN (the #ragewarden devshell does) or \
+        "no Vaultwarden: set VAULTWARDEN_URL, RAGEWARDEN_VAULTWARDEN_BIN (the #ragewarden devshell does), or \
          RAGEWARDEN_E2E=1 for Docker; skipping"
     );
     None
@@ -91,24 +109,48 @@ async fn start_native(bin: &str) -> Vaultwarden {
 }
 
 async fn start_docker() -> Vaultwarden {
-    let mut image = GenericImage::new(VAULTWARDEN_IMAGE, VAULTWARDEN_TAG)
-        .with_exposed_port(ContainerPort::Tcp(80))
-        .with_wait_for(WaitFor::message_on_stdout("Rocket has launched"))
-        .with_env_var("SIGNUPS_ALLOWED", "true")
-        .with_env_var("WEB_VAULT_ENABLED", "false")
-        .with_env_var("ROCKET_PORT", "80")
-        .with_env_var("DOMAIN", "http://localhost");
+    let mut cmd = Command::new("docker");
+    cmd.args([
+        "run",
+        "-d",
+        "--rm",
+        "-p",
+        "127.0.0.1::80",
+        "-e",
+        "SIGNUPS_ALLOWED=true",
+        "-e",
+        "WEB_VAULT_ENABLED=false",
+        "-e",
+        "ROCKET_PORT=80",
+        "-e",
+        "DOMAIN=http://localhost",
+    ]);
     for (k, v) in RELAXED_RATE_LIMITS {
-        image = image.with_env_var(k, v);
+        cmd.args(["-e", &format!("{k}={v}")]);
     }
-    let container = image.start().await.expect("start vaultwarden");
-    let port = container
-        .get_host_port_ipv4(80.tcp())
-        .await
-        .expect("vaultwarden host port");
+    cmd.arg(VAULTWARDEN_IMAGE);
+    let out = cmd.output().expect("spawn docker run");
+    assert!(
+        out.status.success(),
+        "docker run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let container_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let port_out = Command::new("docker")
+        .args(["port", &container_id, "80/tcp"])
+        .output()
+        .expect("docker port");
+    assert!(port_out.status.success(), "docker port failed");
+    let mapping = String::from_utf8_lossy(&port_out.stdout);
+    let port = mapping
+        .lines()
+        .next()
+        .and_then(|l| l.trim().rsplit(':').next())
+        .expect("mapped port")
+        .to_string();
     let vw = Vaultwarden {
-        url: format!("http://localhost:{port}"),
-        guard: Guard::Docker(Box::new(container)),
+        url: format!("http://127.0.0.1:{port}"),
+        guard: Guard::Docker { container_id },
     };
     wait_for_alive(&vw.url).await;
     vw

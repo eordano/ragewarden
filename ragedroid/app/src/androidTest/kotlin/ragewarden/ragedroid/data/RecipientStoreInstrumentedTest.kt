@@ -37,12 +37,14 @@ class RecipientStoreInstrumentedTest {
     fun add_and_round_trip_returns_same_recipient() = runBlocking {
         val rec = StoredRecipient(
             id = "r1",
-            kind = RecipientKind.StrongBox,
+            kind = RecipientKind.DevicePq,
             displayName = "This phone",
             createdAt = 1_700_000_000_000L,
             lastUsedAt = 0L,
-            keystorePubkey = ByteArray(33) { it.toByte() },
-            keystoreHandle = "keystore-handle:r1",
+            recoveryArmoredPubkey = "age1mlkem1024x255191example",
+            keystoreAlias = "keystore-alias:r1",
+            sealedSeedIvB64 = "AAAAAAAAAAAAAAAA",
+            sealedSeedCtB64 = "BBBBBBBBBBBBBBBB",
         )
 
         store.add("acct-A", rec)
@@ -50,8 +52,8 @@ class RecipientStoreInstrumentedTest {
         assertEquals(rec.id, loaded.id)
         assertEquals(rec.kind, loaded.kind)
         assertEquals(rec.displayName, loaded.displayName)
-        assertEquals(33, loaded.keystorePubkey?.size)
-        assertEquals("keystore-handle:r1", loaded.keystoreHandle)
+        assertEquals("age1mlkem1024x255191example", loaded.recoveryArmoredPubkey)
+        assertEquals("keystore-alias:r1", loaded.keystoreAlias)
     }
 
     @Test
@@ -90,10 +92,10 @@ class RecipientStoreInstrumentedTest {
     @Test
     fun set_default_encrypt_persists() = runBlocking {
         val rec = StoredRecipient(
-            id = "r1", kind = RecipientKind.StrongBox, displayName = "This phone",
+            id = "r1", kind = RecipientKind.DevicePq, displayName = "This phone",
             createdAt = 0L, lastUsedAt = 0L, defaultEncrypt = true,
-            keystorePubkey = ByteArray(33),
-            keystoreHandle = "h1",
+            recoveryArmoredPubkey = "age1mlkem1024x255191example",
+            keystoreAlias = "h1",
         )
         store.add("acct-A", rec)
         store.setDefaultEncrypt("acct-A", "r1", false)
@@ -105,9 +107,9 @@ class RecipientStoreInstrumentedTest {
     @Test
     fun clear_account_wipes_only_that_account() = runBlocking {
         val rec = StoredRecipient(
-            id = "r1", kind = RecipientKind.StrongBox, displayName = "x",
+            id = "r1", kind = RecipientKind.DevicePq, displayName = "x",
             createdAt = 0L, lastUsedAt = 0L,
-            keystorePubkey = ByteArray(33), keystoreHandle = "h",
+            recoveryArmoredPubkey = "age1mlkem1024x255191example", keystoreAlias = "h",
         )
         store.add("acct-A", rec)
         store.add("acct-B", rec.copy(id = "r2"))
@@ -119,11 +121,11 @@ class RecipientStoreInstrumentedTest {
     @Test
     fun stored_values_are_not_plaintext_in_prefs() {
         val rec = StoredRecipient(
-            id = "r1", kind = RecipientKind.StrongBox,
+            id = "r1", kind = RecipientKind.DevicePq,
             displayName = "marker-display-name",
             createdAt = 0L, lastUsedAt = 0L,
-            keystorePubkey = ByteArray(33),
-            keystoreHandle = "marker-handle",
+            recoveryArmoredPubkey = "age1mlkem1024x255191example",
+            keystoreAlias = "marker-handle",
         )
         runBlocking { store.add("acct-A", rec) }
         val all = ctx.getSharedPreferences("ragewarden.recipients.v2", Context.MODE_PRIVATE).all

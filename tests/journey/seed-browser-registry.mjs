@@ -1,46 +1,3 @@
-// Seed a vault with a registry the BROWSER published, and audit it afterwards.
-//
-// WHY THIS FILE EXISTS. `BitwardenVaultRepository.pushRecipientRegistry` is the
-// only one of ragedroid's cross-client fixes whose code never executed under any
-// test: all four of its callers are enrolment paths, and JourneyTest deliberately
-// skips both enrolment steps ("skip passkey enrolment", "skip the backup
-// recipient"). The bug it fixes needs a vault that ALREADY holds another
-// client's `__ragedroid_recipients_v1__` marker -- a phone pushing into an empty
-// vault cannot duplicate a marker that is not there. Producing that precondition
-// is this script's whole job.
-//
-// It is the SHIPPED ragemanifest/ext/wasm bundle, loaded under node with
-// `initSync` -- the same module the extension loads in a browser, byte for byte.
-// Nothing here reimplements the wire format, the crypto or the Bitwarden
-// protocol; it only calls `wasm_*` exports, so a registry written here is the
-// registry a browser really writes. (Everything the bundle needs from a browser
-// global is present in node >= 18: `fetch`/`Request`/`Headers`/`Response` from
-// undici and `crypto.getRandomValues` / `crypto.subtle`.)
-//
-// The entry kinds are the two from the original report: a `Software` identity
-// (the browser's own age key) and a `PasskeyPrf` credential. Publishing a
-// passkey entry needs no authenticator -- only WRAPPING to one does -- so both are
-// reachable headlessly.
-//
-// SUBCOMMANDS
-//   seed  <server> <state.json>  register a throwaway account, publish the two
-//                                browser entries, write one browser item, and
-//                                record everything in <state.json>.
-//   audit <state.json>           re-read the vault AS THE BROWSER and fail
-//                                (exit 1) unless there is exactly one marker
-//                                cipher and both browser entries survive.
-//
-// The audit is deliberately a SECOND, independent reading of the same server
-// state that the on-device test asserts against
-// (registry/RegistryPushInstrumentedTest.kt). It is not redundant:
-// `core::registry::find_marker_cipher` takes whichever marker the server returns
-// FIRST, so with two markers on the server the phone and the browser can read
-// different documents and a device-only assertion could pass by luck of the
-// ordering. Two clients disagreeing is the actual failure mode; checking it from
-// both ends is how it is caught rather than assumed.
-//
-// EVERYTHING IS THROWAWAY: a fresh account on a loopback Vaultwarden, a random
-// password written to disk in the clear. Never point this at a real vault.
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -50,8 +7,6 @@ const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, '..', '..');
 const wasmDir = join(repoRoot, 'ragemanifest', 'ext', 'wasm');
 
-// The one name every client agrees on: core::registry::MARKER_NAME,
-// RecipientRegistry.MARKER_NAME in Kotlin. Duplicating it is the bug.
 const MARKER = '__ragedroid_recipients_v1__';
 
 const wasm = await import(join(wasmDir, 'ragemanifest.js'));
@@ -67,8 +22,6 @@ const say = (...m) => console.log('[seed]', ...m);
 async function seed(server, statePath) {
     const rand = hex(crypto.getRandomValues(new Uint8Array(4)));
     const email = `browser-${rand}@ragewarden.test`;
-    // Not a secret worth protecting: a throwaway account on a loopback server
-    // that run.sh deletes with its data directory.
     const password = `browser-correct-horse-battery-staple-${rand}`;
     const item = `browser-item-${rand}`;
     const secret = `browser-plaintext-${rand}`;
@@ -83,8 +36,6 @@ async function seed(server, statePath) {
     const deviceId = crypto.randomUUID();
     const session = await wasm.wasm_login(server, email, password, 'ragemanifest-seed', deviceId, null, false);
 
-    // 1. The browser's software identity, shaped exactly as ext/glue/vault.js's
-    //    softwareIdentityToRegistryEntry() shapes it.
     const sw = wasm.wasm_software_keygen();
     const swSecret = new TextDecoder().decode(sw.secret);
     const swEntryId = 'browser-sw-' + (await sha256Hex(sw.armored_pubkey)).slice(0, 32);
@@ -98,9 +49,6 @@ async function seed(server, statePath) {
         recoveryArmoredPubkey: sw.armored_pubkey,
     };
 
-    // 2. The browser's PRF passkey -- kind PasskeyPrf, NOT Fido2: the two wrap
-    //    into different stanza tags, and core/src/registry.rs keeps them apart
-    //    for that reason. No authenticator is touched to publish it.
     const credentialId = crypto.getRandomValues(new Uint8Array(32));
     const salt = crypto.getRandomValues(new Uint8Array(32));
     const pkEntryId = 'browser-passkey-' + (await sha256Hex(b64(credentialId))).slice(0, 32);
@@ -121,11 +69,6 @@ async function seed(server, statePath) {
     say(`published Software   ${swEntryId} -> marker cipher ${swMarker}`);
     say(`published PasskeyPrf ${pkEntryId} -> marker cipher ${pkMarker}`);
 
-    // 3. One item, wrapped by the canonical policy (ragewarden_core::policy, the
-    //    same selection rageterm and ragedroid run). This is what the browser
-    //    loses the ability to open once its entries stop being recipients, so it
-    //    is worth existing even though the assertions below are about the
-    //    registry rather than about this blob.
     const selection = await wasm.wasm_select_encrypt_recipients(session, null);
     say('policy selection at seed time:', JSON.stringify(selection));
     const created = await wasm.wasm_create_cipher(
@@ -134,10 +77,6 @@ async function seed(server, statePath) {
         selection.recipients,
     );
 
-    // The precondition the phone is about to be pointed at. Asserted here rather
-    // than assumed: if the browser somehow left two markers of its own, the
-    // phone's "exactly one marker" assertion would go red for a reason that has
-    // nothing to do with the phone.
     const vault = await wasm.wasm_fetch_vault(session);
     const markers = vault.ciphers.filter((c) => c.name === MARKER);
     if (markers.length !== 1) {
@@ -181,8 +120,6 @@ async function audit(statePath) {
         say(`  ${m.id}: ${described}`);
     }
 
-    // What a client ACTUALLY reads, i.e. through find_marker_cipher's
-    // first-one-wins rule rather than through the list above.
     const registry = await wasm.wasm_fetch_registry(session);
     const entries = registry?.entries ?? [];
     say(`the browser reads ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}:`);

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.East
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
@@ -136,6 +137,7 @@ fun ItemDetailScreen(
     autoOpenIdentityPicker: Boolean = false,
     onIdentityPickerOpened: () -> Unit = {},
     onSetUpDevice: (() -> Unit)? = null,
+    onImportPhrase: (() -> Unit)? = null,
     /** What the prompt is allowed to claim about the key. Derived from a real IdentitySet. */
     tapPresentation: TapPresentation = TapPresentation.softwareOnly(uiString(R.string.this_device_2)),
     /** Pending PIV PIN request from the tap coordinator, if any. */
@@ -174,11 +176,11 @@ fun ItemDetailScreen(
     val revealedText = remember(revealedPlaintext) { revealedPlaintext?.let { String(it, Charsets.UTF_8) } }
     var revealSecsLeft by remember { mutableStateOf(REVEAL_AUTO_CLEAR_SECS) }
     var showSheet by remember { mutableStateOf(false) }
+    var auditSheetOpen by remember { mutableStateOf(false) }
     val liveRecipientsForWraps = ragewarden.ragedroid.ui.LocalLiveRecipients.current
     val legacyWraps = remember(item.id, item.recipients, liveRecipientsForWraps) {
         if (item.rage) {
-            (repository?.legacyPrfWraps(item.id) ?: 0) +
-                ragewarden.ragedroid.data.RecipientDescriptors.movedPasskeyWraps(item.recipients, liveRecipientsForWraps)
+            ragewarden.ragedroid.data.RecipientDescriptors.movedPasskeyWraps(item.recipients, liveRecipientsForWraps)
         } else {
             0
         }
@@ -203,9 +205,9 @@ fun ItemDetailScreen(
         val descriptorSet = item.recipients.toSet()
         liveRecipients.filter { r -> r.descriptors.any { it in descriptorSet } }
     }
-    /** X25519/scrypt stanzas: real recipients the header cannot name. */
+    /** Software/paper stanzas (`mlkem1024x25519-sha512`, `argon2id-v2`, legacy `X25519`/`scrypt`). */
     val anonymousRecipientCount = remember(item.recipients) {
-        item.recipients.count { it == StanzaTags.X25519 || it == StanzaTags.SCRYPT }
+        item.recipients.count { StanzaTags.isSoftwareDescriptor(it) }
     }
 
     LaunchedEffect(item.id, autoOpenIdentityPicker) {
@@ -246,6 +248,11 @@ fun ItemDetailScreen(
             leading = { BackButton(onBack) },
             trailing = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconBtn(
+                        icon = androidx.compose.material.icons.Icons.Outlined.HelpOutline,
+                        contentDescription = stringResource(R.string.audit_details_cd),
+                        onClick = { auditSheetOpen = true },
+                    )
                     if (onEdit != null) {
                         IconBtn(
                             icon = Icons.Outlined.Edit,
@@ -261,6 +268,30 @@ fun ItemDetailScreen(
                 }
             },
         )
+
+        if (auditSheetOpen) {
+            val algo = if (item.rage) {
+                stringResource(R.string.audit_cipher_pq)
+            } else {
+                stringResource(R.string.audit_cipher_plain)
+            }
+            ragewarden.ragedroid.ui.components.AuditDetailsSheet(
+                open = true,
+                onDismiss = { auditSheetOpen = false },
+                rows = buildList {
+                    add(stringResource(R.string.audit_algorithm) to algo)
+                    add(stringResource(R.string.audit_kdf) to stringResource(R.string.audit_kdf_pq))
+                    if (item.recipients.isNotEmpty()) {
+                        add(stringResource(R.string.audit_recipients) to item.recipients.joinToString("\n"))
+                    }
+                    if (item.protectedFields.isNotEmpty()) {
+                        add(stringResource(R.string.audit_protected_fields) to item.protectedFields.joinToString(", "))
+                    }
+                    add(stringResource(R.string.audit_entry_id) to item.id)
+                    item.revision?.let { add(stringResource(R.string.audit_revision) to it) }
+                },
+            )
+        }
 
         LazyColumn(
             modifier = Modifier
@@ -360,6 +391,7 @@ fun ItemDetailScreen(
                                 initialAction = (tapMode as TapMode.Active).preselected,
                                 pinRequest = pinRequest,
                                 copiesForAutofill = true,
+                                autoStart = tapPresentation.isBiometricDirect,
                                 onAuthorize = { action ->
                                     val plaintext = try {
                                         withContext(Dispatchers.IO) {
@@ -409,6 +441,7 @@ fun ItemDetailScreen(
                             NeedsSetupCard(
                                 firstDevice = liveRecipients.isEmpty(),
                                 onSetUpDevice = onSetUpDevice,
+                                onImportPhrase = onImportPhrase,
                             )
                         }
                         else -> {
@@ -886,6 +919,7 @@ private sealed interface TapMode {
 private fun NeedsSetupCard(
     firstDevice: Boolean,
     onSetUpDevice: () -> Unit,
+    onImportPhrase: (() -> Unit)? = null,
 ) {
     val c = rageColors
     val title = if (firstDevice) {
@@ -924,13 +958,25 @@ private fun NeedsSetupCard(
             style = RageType.body,
             color = c.fgSecondary,
         )
-        RageButton(
-            label = stringResource(R.string.set_up_this_device),
-            onClick = onSetUpDevice,
-            icon = Icons.Outlined.Key,
-            fullWidth = true,
-            variant = ButtonVariant.Primary,
-        )
+        if (!firstDevice && onImportPhrase != null) {
+            // Keys exist here, just not this item's: a new key cannot open
+            // what was wrapped before it existed. The phrase can.
+            RageButton(
+                label = stringResource(R.string.import_recovery_phrase),
+                onClick = onImportPhrase,
+                icon = Icons.Outlined.Key,
+                fullWidth = true,
+                variant = ButtonVariant.Primary,
+            )
+        } else {
+            RageButton(
+                label = stringResource(R.string.set_up_this_device),
+                onClick = onSetUpDevice,
+                icon = Icons.Outlined.Key,
+                fullWidth = true,
+                variant = ButtonVariant.Primary,
+            )
+        }
     }
 }
 

@@ -115,7 +115,7 @@ fun RecipientDetailScreen(
         RecipientKind.YubiKey -> stringResource(R.string.yubikey_piv_x25519)
         RecipientKind.Fido2 -> stringResource(R.string.passkey_fido2_hmac_secret_older_format)
         RecipientKind.PasskeyPrf -> stringResource(R.string.passkey_webauthn_prf)
-        RecipientKind.StrongBox -> stringResource(R.string.android_strongbox)
+        RecipientKind.DevicePq -> stringResource(R.string.device_pq_kind)
         RecipientKind.Recovery -> stringResource(R.string.paper_recovery_phrase)
         RecipientKind.Software -> stringResource(R.string.software_identity)
     }
@@ -616,7 +616,7 @@ private fun recipientKindIcon(kind: RecipientKind): ImageVector = when (kind) {
     RecipientKind.YubiKey -> Icons.Outlined.Nfc
     RecipientKind.Fido2 -> Icons.Outlined.Fingerprint
     RecipientKind.PasskeyPrf -> Icons.Outlined.Fingerprint
-    RecipientKind.StrongBox -> Icons.Outlined.Memory
+    RecipientKind.DevicePq -> Icons.Outlined.Shield
     RecipientKind.Recovery -> Icons.Outlined.Description
     RecipientKind.Software -> Icons.Outlined.Shield
 }

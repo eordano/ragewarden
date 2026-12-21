@@ -6,13 +6,10 @@
 
 use std::collections::BTreeMap;
 
-use age::secrecy::ExposeSecret;
 use ragewarden_core::protected::{
     self, PayloadError, TYPE_CARD, TYPE_LOGIN, TYPE_SECURE_NOTE, TYPE_SSH_KEY,
 };
-use ragewarden_core::{
-    AgeBlob, ArmoredAgeSecret, Identity, Recipient, decrypt, encrypt, software_passphrase_identity,
-};
+use ragewarden_core::{AgeBlob, Recipient, decrypt, encrypt};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -80,16 +77,10 @@ fn kat_cases() -> Vec<(u8, BTreeMap<String, String>)> {
     ]
 }
 
-fn identity(secret: &str) -> Vec<Box<dyn Identity>> {
-    let sw =
-        software_passphrase_identity(&ArmoredAgeSecret::from_trusted(secret.to_string())).unwrap();
-    vec![Box::new(sw)]
-}
-
 #[test]
 fn the_frozen_blobs_open_and_the_v2_encoding_is_pinned() {
     let on_disk = std::fs::read_to_string(VECTOR_PATH);
-    if on_disk.is_err() && std::env::var_os("RAGEWARDEN_BLESS_VECTORS").is_some() {
+    if std::env::var_os("RAGEWARDEN_BLESS_VECTORS").is_some() {
         let generated = ragewarden_core::recovery::generate().unwrap();
         let recipients = vec![Recipient::SoftwarePassphrase {
             armored_pubkey: generated.armored_pubkey.clone(),
@@ -141,8 +132,7 @@ fn the_frozen_blobs_open_and_the_v2_encoding_is_pinned() {
     .unwrap();
 
     let mnemonic: bip39::Mnemonic = vectors.recovery_phrase.parse().unwrap();
-    let id = ragewarden_core::recovery::from_mnemonic(&mnemonic).unwrap();
-    let ids = identity(id.to_string().expose_secret());
+    let ids = ragewarden_core::recovery::identities_from_mnemonic(&mnemonic).unwrap();
     for b in &vectors.blobs {
         let plaintext = decrypt(&AgeBlob::from_bytes(b.armored.as_bytes().to_vec()), &ids).unwrap();
         assert_eq!(

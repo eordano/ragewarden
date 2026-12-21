@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// Check a Chromium zip against the Chrome Web Store's upload rules and copy it to
-// its store name. Nothing is uploaded.
 import { copyFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 

@@ -1,0 +1,374 @@
+{
+  "collections": [
+    {
+      "name": "Ragewarden Colors",
+      "modes": [
+        "Light",
+        "Dark"
+      ],
+      "variables": [
+        {
+          "name": "color/background",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#F2EDE4",
+            "Dark": "#1E1E1E"
+          }
+        },
+        {
+          "name": "color/surface",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#F2EDE4",
+            "Dark": "#2D2D2D"
+          }
+        },
+        {
+          "name": "color/surface-elevated",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#FAF6EE",
+            "Dark": "#353535"
+          }
+        },
+        {
+          "name": "color/surface-raised",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#EAE3D6",
+            "Dark": "#353535"
+          }
+        },
+        {
+          "name": "color/surface-sunken",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#ECE6DB",
+            "Dark": "#262626"
+          }
+        },
+        {
+          "name": "color/tile",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#EAE3D6",
+            "Dark": "#353535"
+          }
+        },
+        {
+          "name": "color/fg-primary",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#2B2B2B",
+            "Dark": "#F2EDE4"
+          }
+        },
+        {
+          "name": "color/fg-emphasis",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#1A1A1A",
+            "Dark": "#F2EDE4"
+          }
+        },
+        {
+          "name": "color/fg-secondary",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#645C55",
+            "Dark": "#B5AFA8"
+          }
+        },
+        {
+          "name": "color/border",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#D4CFC9",
+            "Dark": "#3D3D3D"
+          }
+        },
+        {
+          "name": "color/divider",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#E2DBD0",
+            "Dark": "#353535"
+          }
+        },
+        {
+          "name": "color/accent",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#6E5A3C",
+            "Dark": "#A8906A"
+          }
+        },
+        {
+          "name": "color/accent-hover",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#5A4A32",
+            "Dark": "#B8A07C"
+          }
+        },
+        {
+          "name": "color/accent-press",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#4A3B27",
+            "Dark": "#C8B08E"
+          }
+        },
+        {
+          "name": "color/success",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#5A6E5A",
+            "Dark": "#7F9B7F"
+          }
+        },
+        {
+          "name": "color/info",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#5A6B7A",
+            "Dark": "#7A92A8"
+          }
+        },
+        {
+          "name": "color/danger",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#7A4848",
+            "Dark": "#B88080"
+          }
+        },
+        {
+          "name": "color/danger-strong",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#A8201A",
+            "Dark": "#C47272"
+          }
+        },
+        {
+          "name": "color/warning",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#8B6B2A",
+            "Dark": "#C4A45A"
+          }
+        },
+        {
+          "name": "color/focus",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#6E5A3C",
+            "Dark": "#A8906A"
+          }
+        },
+        {
+          "name": "color/backdrop",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "rgba(20, 16, 12, 0.40)",
+            "Dark": "rgba(0, 0, 0, 0.55)"
+          }
+        },
+        {
+          "name": "color/on-filled",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#FAF6EE",
+            "Dark": "#FAF6EE"
+          }
+        },
+        {
+          "name": "color/on-warning",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#1A140A",
+            "Dark": "#1A140A"
+          }
+        },
+        {
+          "name": "folder/color-1",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#C8552B",
+            "Dark": "#C8552B"
+          }
+        },
+        {
+          "name": "folder/color-2",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#6B8E5A",
+            "Dark": "#6B8E5A"
+          }
+        },
+        {
+          "name": "folder/color-3",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#3A6B8E",
+            "Dark": "#3A6B8E"
+          }
+        },
+        {
+          "name": "folder/color-4",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#B57A2A",
+            "Dark": "#B57A2A"
+          }
+        },
+        {
+          "name": "folder/color-5",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#8C7B6B",
+            "Dark": "#8C7B6B"
+          }
+        },
+        {
+          "name": "folder/color-6",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#7C5A8E",
+            "Dark": "#7C5A8E"
+          }
+        },
+        {
+          "name": "folder/color-7",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#C99A3F",
+            "Dark": "#C99A3F"
+          }
+        },
+        {
+          "name": "folder/color-8",
+          "type": "COLOR",
+          "valuesByMode": {
+            "Light": "#5A8E8E",
+            "Dark": "#5A8E8E"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Ragewarden Scale",
+      "modes": [
+        "Default"
+      ],
+      "variables": [
+        {
+          "name": "spacing/space-1",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 4
+          }
+        },
+        {
+          "name": "spacing/space-2",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 8
+          }
+        },
+        {
+          "name": "spacing/space-3",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 12
+          }
+        },
+        {
+          "name": "spacing/space-4",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 16
+          }
+        },
+        {
+          "name": "spacing/space-5",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 24
+          }
+        },
+        {
+          "name": "spacing/space-6",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 32
+          }
+        },
+        {
+          "name": "spacing/space-7",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 48
+          }
+        },
+        {
+          "name": "spacing/space-8",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 64
+          }
+        },
+        {
+          "name": "spacing/space-9",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 96
+          }
+        },
+        {
+          "name": "spacing/space-10",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 128
+          }
+        },
+        {
+          "name": "radius/radius-sm",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 4
+          }
+        },
+        {
+          "name": "radius/radius-md",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 8
+          }
+        },
+        {
+          "name": "radius/radius-lg",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 16
+          }
+        },
+        {
+          "name": "radius/radius-sheet",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 16
+          }
+        },
+        {
+          "name": "radius/radius-pill",
+          "type": "FLOAT",
+          "valuesByMode": {
+            "Default": 999
+          }
+        }
+      ]
+    }
+  ]
+}

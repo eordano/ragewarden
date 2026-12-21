@@ -23,6 +23,15 @@ test('an https site is not filled into plain http', () => {
     assert.equal(siteMatchesOrigin('localhost:8080', 'http://localhost:8080'), true);
 });
 
+test('non-http(s) origins, localhost cross-port, IP suffixes, and multi-tenant buckets are refused', () => {
+    assert.equal(siteMatchesOrigin('example.com', 'ftp://example.com'), false);
+    assert.equal(siteMatchesOrigin('example.com', 'chrome-extension://example.com'), false);
+    assert.equal(siteMatchesOrigin('http://localhost:8080', 'http://localhost:9999'), false);
+    assert.equal(siteMatchesOrigin('https://10.0.0.1', 'https://evil.10.0.0.1'), false);
+    assert.equal(siteMatchesOrigin('https://s3.amazonaws.com', 'https://evil.s3.amazonaws.com'), false);
+    assert.equal(siteMatchesOrigin('example.com', 'https://example.com..'), false);
+});
+
 test('ciphersForOrigin skips internal, undecryptable and non-login items', () => {
     const ciphers = [
         { id: '1', kind: 'login', name: 'a', site: 'example.com', rage: true, decryptable: true },

@@ -1,7 +1,5 @@
 package ragewarden.ragedroid.ui.screens
 
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,7 +15,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Refresh
@@ -34,10 +31,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import ragewarden.ragedroid.R
@@ -47,7 +41,9 @@ import ragewarden.ragedroid.ui.components.buttonTarget
 import ragewarden.ragedroid.ui.components.AppBar
 import ragewarden.ragedroid.ui.components.Field
 import ragewarden.ragedroid.ui.components.IconBtn
+import ragewarden.ragedroid.ui.components.ProtectFieldRow
 import ragewarden.ragedroid.ui.components.RecipientPip
+import ragewarden.ragedroid.ui.components.TextInput
 import ragewarden.ragedroid.ui.theme.RageType
 import ragewarden.ragedroid.ui.theme.rageColors
 
@@ -72,9 +68,9 @@ fun EditItemScreen(
         val descriptorSet = item.recipients.toSet()
         liveRecipients.filter { r -> r.descriptors.any { it in descriptorSet } }
     }
-    /** X25519/scrypt stanzas: real recipients no age header can name. */
+    /** Software/paper stanzas (`mlkem1024x25519-sha512`, `argon2id-v2`, legacy `X25519`/`scrypt`). */
     val anonymousRecipientCount = remember(item.recipients) {
-        item.recipients.count { it == StanzaTags.X25519 || it == StanzaTags.SCRYPT }
+        item.recipients.count { StanzaTags.isSoftwareDescriptor(it) }
     }
 
     var name by remember(item.id) { mutableStateOf(item.name) }
@@ -171,13 +167,13 @@ fun EditItemScreen(
         ) {
             item("name") {
                 Field(label = stringResource(R.string.name)) {
-                    EditTextField(value = name, onValueChange = { name = it })
+                    TextInput(value = name, onValueChange = { name = it })
                 }
             }
             if (item.kind == ragewarden.ragedroid.model.VaultItemKind.Login) {
                 item("username") {
                     Field(label = stringResource(R.string.username)) {
-                        EditTextField(value = username, onValueChange = { username = it })
+                        TextInput(value = username, onValueChange = { username = it })
                     }
                 }
                 item("password-current") {
@@ -244,7 +240,7 @@ fun EditItemScreen(
                     ) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Box(modifier = Modifier.weight(1f)) {
-                                EditTextField(
+                                TextInput(
                                     value = newPassword,
                                     onValueChange = { newPassword = it },
                                     password = true,
@@ -288,7 +284,7 @@ fun EditItemScreen(
                     ) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Box(modifier = Modifier.weight(1f)) {
-                                EditTextField(value = totp, onValueChange = { totp = it }, mono = true)
+                                TextInput(value = totp, onValueChange = { totp = it }, mono = true)
                             }
                             ragewarden.ragedroid.ui.components.TotpScanButton(onScanned = { totp = it })
                         }
@@ -340,7 +336,7 @@ fun EditItemScreen(
                 if (!migrateNote) {
                     item("note-new") {
                         Field(label = stringResource(R.string.new_note), hint = stringResource(R.string.leave_blank_to_keep_the_current_2)) {
-                            EditTextField(value = newPassword, onValueChange = { newPassword = it }, minLines = 3)
+                            TextInput(value = newPassword, onValueChange = { newPassword = it }, minLines = 3)
                         }
                     }
                 }
@@ -351,7 +347,7 @@ fun EditItemScreen(
                         label = if (isProtected) stringResource(R.string.new_, ragewarden.ragedroid.data.ItemFields.label(field).lowercase()) else ragewarden.ragedroid.data.ItemFields.label(field),
                         hint = if (isProtected) stringResource(R.string.protected_leave_blank_to_keep_it) else null,
                     ) {
-                        EditTextField(
+                        TextInput(
                             value = typedValues[field] ?: "",
                             onValueChange = { typedValues[field] = it },
                             password = isProtected,
@@ -363,7 +359,7 @@ fun EditItemScreen(
             }
             if (item.rage && item.kind == ragewarden.ragedroid.model.VaultItemKind.Login && !totpProtected) {
                 item("protect-totp") {
-                    EditProtectRow(stringResource(R.string.protect_the_totp_seed), protectTotpNow) { protectTotpNow = it }
+                    ProtectFieldRow(stringResource(R.string.protect_the_totp_seed), protectTotpNow) { protectTotpNow = it }
                 }
             }
             if (!isProtectedNote) item("notes") {
@@ -371,7 +367,7 @@ fun EditItemScreen(
                     label = if (notesProtected) stringResource(R.string.new_notes_protected) else stringResource(R.string.notes),
                     hint = if (notesProtected) stringResource(R.string.blank_keeps_it) else null,
                 ) {
-                    EditTextField(
+                    TextInput(
                         value = notes,
                         onValueChange = { notes = it },
                         minLines = 3,
@@ -380,7 +376,7 @@ fun EditItemScreen(
             }
             if (item.rage && item.kind == ragewarden.ragedroid.model.VaultItemKind.Login && !notesProtected) {
                 item("protect-notes") {
-                    EditProtectRow(stringResource(R.string.protect_the_notes), protectNotesNow) { protectNotesNow = it }
+                    ProtectFieldRow(stringResource(R.string.protect_the_notes), protectNotesNow) { protectNotesNow = it }
                 }
             }
             if (item.rage) {
@@ -439,50 +435,6 @@ fun EditItemScreen(
     }
 }
 
-@Composable
-private fun EditTextField(
-    value: String,
-    onValueChange: (String) -> Unit,
-    password: Boolean = false,
-    mono: Boolean = false,
-    minLines: Int = 1,
-    placeholder: String? = null,
-) {
-    val c = rageColors
-    val style = if (mono) {
-        RageType.mono.copy(color = c.fgPrimary)
-    } else {
-        RageType.sansBody.copy(color = c.fgPrimary)
-    }
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(c.surfaceSunken, RoundedCornerShape(8.dp))
-            .border(1.dp, c.border, RoundedCornerShape(8.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-    ) {
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            textStyle = style,
-            singleLine = minLines == 1,
-            minLines = minLines,
-            cursorBrush = SolidColor(c.accent),
-            visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
-            modifier = Modifier.fillMaxWidth(),
-            decorationBox = { inner ->
-                if (placeholder != null && value.isEmpty()) {
-                    Text(
-                        text = placeholder,
-                        style = style.copy(color = c.fgSecondary),
-                    )
-                }
-                inner()
-            },
-        )
-    }
-}
-
 private fun generateRandomPassword(): String {
     val charset = ("abcdefghijklmnopqrstuvwxyz" +
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ" +
@@ -525,18 +477,4 @@ internal fun typedEdit(
         block = outer,
         secretChanges = secrets.takeIf { it.isNotEmpty() },
     )
-}
-
-@Composable
-private fun EditProtectRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .toggleable(value = checked, role = androidx.compose.ui.semantics.Role.Checkbox, onValueChange = onChange),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        androidx.compose.material3.Checkbox(checked = checked, onCheckedChange = null)
-        Text(text = label, style = RageType.caption, color = rageColors.fgPrimary, modifier = Modifier.padding(start = 12.dp))
-    }
 }

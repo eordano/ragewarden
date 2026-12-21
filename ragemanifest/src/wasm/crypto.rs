@@ -8,15 +8,18 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(js_name = wasm_software_keygen)]
 pub fn wasm_software_keygen() -> Result<JsValue, JsValue> {
-    identity_js(&age::x25519::Identity::generate())
+    hybrid_identity_js(&ragewarden_core::HybridPqIdentity::generate())
 }
 
-fn identity_js(identity: &age::x25519::Identity) -> Result<JsValue, JsValue> {
-    use secrecy::ExposeSecret;
-    let secret_armored: String = identity.to_string().expose_secret().to_owned();
-    let public_armored = identity.to_public().to_string();
-    let public_key = decode_age_pubkey_bech32(&public_armored)
-        .map_err(|e| js_err(format!("decode pubkey: {e}")))?;
+fn hybrid_identity_js(identity: &ragewarden_core::HybridPqIdentity) -> Result<JsValue, JsValue> {
+    let secret = identity.to_armored_secret();
+    let secret_armored = secret.expose_secret();
+    let public_armored = identity.armored_pubkey();
+    let public_key = ragewarden_core::bech32::decode(
+        public_armored.as_str(),
+        ragewarden_core::hybrid_pq::RECIPIENT_HRP,
+    )
+    .ok_or_else(|| js_err("decode hybrid pubkey"))?;
 
     js_object(&[
         (
@@ -27,8 +30,8 @@ fn identity_js(identity: &age::x25519::Identity) -> Result<JsValue, JsValue> {
             "public_key",
             js_sys::Uint8Array::from(&public_key[..]).into(),
         ),
-        ("armored_pubkey", JsValue::from_str(&public_armored)),
-        ("armored_secret", JsValue::from_str(&secret_armored)),
+        ("armored_pubkey", JsValue::from_str(public_armored.as_str())),
+        ("armored_secret", JsValue::from_str(secret_armored)),
     ])
 }
 
@@ -38,21 +41,24 @@ pub fn wasm_generate_recovery_phrase() -> Result<JsValue, JsValue> {
         .map_err(|e| js_err(format!("recovery::generate: {e}")))?;
     let phrase = generated.mnemonic.to_string();
     let armored_pubkey: String = generated.armored_pubkey.into_inner();
-    let armored_secret: String = generated.armored_secret.expose_secret().to_string();
-    let public_key = decode_age_pubkey_bech32(&armored_pubkey)
-        .map_err(|e| js_err(format!("decode pubkey: {e}")))?;
+    let armored_secret = generated.armored_secret;
+    let public_key = ragewarden_core::bech32::decode(
+        &armored_pubkey,
+        ragewarden_core::hybrid_pq::RECIPIENT_HRP,
+    )
+    .ok_or_else(|| js_err("decode hybrid recovery pubkey"))?;
 
     js_object(&[
         ("phrase", JsValue::from_str(&phrase)),
         ("armored_pubkey", JsValue::from_str(&armored_pubkey)),
-        ("armored_secret", JsValue::from_str(&armored_secret)),
+        ("armored_secret", JsValue::from_str(armored_secret.expose_secret())),
         (
             "public_key",
             js_sys::Uint8Array::from(&public_key[..]).into(),
         ),
         (
             "secret",
-            js_sys::Uint8Array::from(armored_secret.as_bytes()).into(),
+            js_sys::Uint8Array::from(armored_secret.expose_secret().as_bytes()).into(),
         ),
     ])
 }
@@ -61,22 +67,69 @@ pub fn wasm_generate_recovery_phrase() -> Result<JsValue, JsValue> {
 pub fn wasm_recovery_identity_from_phrase(phrase: &str) -> Result<JsValue, JsValue> {
     let identity = ragewarden_core::recovery::from_phrase(phrase)
         .map_err(|e| js_err(format!("recovery from phrase: {e}")))?;
-    identity_js(&identity)
+    hybrid_identity_js(&identity)
+}
+
+/// The phrase's key for an import: its public key, and its secret as bytes
+/// only (no JS string the caller could not wipe).
+#[wasm_bindgen(js_name = wasm_recovery_key_from_phrase)]
+pub fn wasm_recovery_key_from_phrase(phrase: &str) -> Result<JsValue, JsValue> {
+    let identity = ragewarden_core::recovery::from_phrase(phrase)
+        .map_err(|e| js_err(format!("recovery from phrase: {e}")))?;
+    let secret = identity.to_armored_secret();
+    js_object(&[
+        (
+            "secret",
+            js_sys::Uint8Array::from(secret.expose_secret().as_bytes()).into(),
+        ),
+        (
+            "armored_pubkey",
+            JsValue::from_str(identity.armored_pubkey().as_str()),
+        ),
+    ])
+}
+
+#[wasm_bindgen(js_name = wasm_recovery_export_public_key)]
+pub fn wasm_recovery_export_public_key(
+    phrase: &str,
+    purpose: &str,
+    index: u32,
+) -> Result<JsValue, JsValue> {
+    let exported = ragewarden_core::recovery::export_public_key_from_phrase(
+        phrase, purpose, index, "",
+    )
+    .map_err(|e| js_err(format!("recovery export public key: {e}")))?;
+    js_object(&[
+        (
+            "armored_pubkey",
+            JsValue::from_str(exported.armored_pubkey.as_str()),
+        ),
+        ("purpose", JsValue::from_str(&exported.purpose)),
+        ("index", JsValue::from_f64(exported.index as f64)),
+        ("fingerprint", JsValue::from_str(&exported.fingerprint)),
+        ("short_sas", JsValue::from_str(&exported.short_sas)),
+    ])
 }
 
 #[wasm_bindgen(js_name = wasm_encrypt)]
 pub fn wasm_encrypt(plaintext: &[u8], recipient_pubkey: &[u8]) -> Result<Vec<u8>, JsValue> {
-    if recipient_pubkey.len() != 32 {
-        return Err(js_err(format!(
-            "recipient pubkey must be 32 bytes, got {}",
-            recipient_pubkey.len()
-        )));
-    }
-    let mut pk = [0u8; 32];
-    pk.copy_from_slice(recipient_pubkey);
-
-    let recipient = Recipient::X25519 { public_key: pk };
+    let recip = ragewarden_core::HybridPqRecipient::from_bytes(recipient_pubkey).map_err(js_err)?;
+    let recipient = Recipient::SoftwarePassphrase {
+        armored_pubkey: recip.to_armored(),
+    };
     let blob = core_encrypt(plaintext, &[recipient]).map_err(js_err)?;
+    Ok(blob.0)
+}
+
+/// `wasm_encrypt` to an `age1mlkem1024x255191...` hybrid PQ recipient string.
+#[wasm_bindgen(js_name = wasm_encrypt_to_age)]
+pub fn wasm_encrypt_to_age(plaintext: &[u8], recipient: &str) -> Result<Vec<u8>, JsValue> {
+    let armored = ragewarden_core::ArmoredAgeRecipient::try_new(recipient.to_string())
+        .map_err(js_err)?;
+    let r = Recipient::SoftwarePassphrase {
+        armored_pubkey: armored,
+    };
+    let blob = core_encrypt(plaintext, &[r]).map_err(js_err)?;
     Ok(blob.0)
 }
 
@@ -88,11 +141,6 @@ pub fn wasm_decrypt_with_software(blob: &[u8], armored_secret: &str) -> Result<V
     let blob = AgeBlob::from_bytes(blob.to_vec());
     let plaintext = core_decrypt(&blob, &identities).map_err(js_err)?;
     Ok(plaintext.to_vec())
-}
-
-fn decode_age_pubkey_bech32(s: &str) -> Result<[u8; 32], String> {
-    ragewarden_core::bech32::decode_age_x25519(s)
-        .ok_or_else(|| format!("malformed age recipient: {s}"))
 }
 
 /// `core::generator::password`: the shared generator, so the popup draws
@@ -117,11 +165,21 @@ pub fn wasm_generate_password(
         .map_err(|e| js_err(format!("generate: {e}")))
 }
 
-#[wasm_bindgen(js_name = wasm_generate_passphrase)]
-pub fn wasm_generate_passphrase(words: usize, separator: &str) -> Result<String, JsValue> {
-    ragewarden_core::generator::passphrase(words, separator)
-        .map(|p| p.to_string())
-        .map_err(|e| js_err(format!("generate: {e}")))
+#[wasm_bindgen(js_name = wasm_generate_passphrase_with)]
+pub fn wasm_generate_passphrase_with(
+    words: usize,
+    separator: &str,
+    capitalize: bool,
+    include_number: bool,
+) -> Result<String, JsValue> {
+    ragewarden_core::generator::passphrase_with(&ragewarden_core::generator::PassphraseOptions {
+        words,
+        separator,
+        capitalize,
+        include_number,
+    })
+    .map(|p| p.to_string())
+    .map_err(|e| js_err(format!("generate: {e}")))
 }
 
 #[wasm_bindgen(js_name = wasm_totp_generate)]

@@ -4,7 +4,9 @@
 
 use ragemanifest::recipient_select::select_encrypt_recipients;
 use ragewarden_core::registry::MARKER_NAME;
+use ragewarden_core::registry::WireDocument;
 use ragewarden_core::sync::{Cipher, KdfParams, Session, Vault, build_meta_cipher};
+use ragewarden_core::trust::TrustedKeys;
 use serde_json::Value;
 
 const VECTORS: &str = include_str!("../../core/tests/vectors/recipient_policy_v1.json");
@@ -40,9 +42,12 @@ fn check(registry_key: &str, local: Option<Vec<&str>>, expected_key: &str) {
         &s,
         &vault,
         local.map(|ids| ids.into_iter().map(String::from).collect()),
+        &TrustedKeys::default(),
     )
     .unwrap();
-    let wire: Value = serde_json::from_str(&serde_json::to_string(&selection).unwrap()).unwrap();
+    assert!(selection.pending.is_empty(), "first sight trusts what is listed");
+    let wire: Value =
+        serde_json::from_str(&serde_json::to_string(&selection.selection).unwrap()).unwrap();
     assert_eq!(wire, vectors[expected_key], "{expected_key}");
 }
 
@@ -72,4 +77,58 @@ fn browser_passkey_registry_holding_the_passkey() {
         Some(vec!["e-browser-passkey"]),
         "browser_passkey_holds_prf",
     );
+}
+
+fn software(id: &str, seed: u8) -> Value {
+    let key = ragewarden_core::HybridPqIdentity::from_seed([seed; 32])
+        .armored_pubkey()
+        .into_inner();
+    serde_json::json!({
+        "id": id, "kind": "Software", "displayName": id, "deviceLabel": "d", "createdAt": 1,
+        "recoveryArmoredPubkey": key,
+    })
+}
+
+#[test]
+fn a_key_added_after_this_browser_saw_the_account_is_pending_not_wrapped_to() {
+    let s = session();
+    let first = vault_with_registry(&s, &serde_json::json!({"entries": [software("mine", 1)]}));
+    let seen = select_encrypt_recipients(&s, &first, None, &TrustedKeys::default()).unwrap();
+    assert!(seen.trust_state.initialized);
+    assert_eq!(seen.selection.recipients.len(), 1);
+
+    let later = vault_with_registry(
+        &s,
+        &serde_json::json!({"entries": [software("mine", 1), software("intruder", 2)]}),
+    );
+    let sel = select_encrypt_recipients(&s, &later, None, &seen.trust_state).unwrap();
+    assert_eq!(sel.selection.recipients.len(), 1, "the new key is not wrapped to");
+    assert_eq!(sel.pending.len(), 1);
+    assert_eq!(sel.pending[0].id, "intruder");
+
+    let mut approved = sel.trust_state.clone();
+    approved.trusted.insert(sel.pending[0].fingerprint.clone());
+    let after = select_encrypt_recipients(&s, &later, None, &approved).unwrap();
+    assert_eq!(after.selection.recipients.len(), 2);
+    assert!(after.pending.is_empty());
+}
+
+#[test]
+fn a_revoked_key_is_never_selected_even_when_trusted() {
+    let s = session();
+    let mut doc: WireDocument =
+        serde_json::from_value(serde_json::json!({"entries": [software("a", 1), software("b", 2)]}))
+            .unwrap();
+    let start = select_encrypt_recipients(
+        &s,
+        &vault_with_registry(&s, &serde_json::to_value(&doc).unwrap()),
+        None,
+        &TrustedKeys::default(),
+    )
+    .unwrap();
+    doc.revoke("b", 1);
+    let vault = vault_with_registry(&s, &serde_json::to_value(&doc).unwrap());
+    let sel = select_encrypt_recipients(&s, &vault, None, &start.trust_state).unwrap();
+    assert_eq!(sel.selection.recipients.len(), 1);
+    assert_eq!(sel.trust_state.trusted.len(), 1, "the revoked key is forgotten");
 }

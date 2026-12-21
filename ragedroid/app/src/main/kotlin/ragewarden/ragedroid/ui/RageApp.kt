@@ -60,6 +60,7 @@ import ragewarden.ragedroid.ui.screens.ItemDetailScreen
 import ragewarden.ragedroid.ui.screens.ItemHistoryScreen
 import ragewarden.ragedroid.ui.screens.KindDetailScreen
 import ragewarden.ragedroid.ui.screens.LockScreen
+import ragewarden.ragedroid.ui.screens.PairDeviceScreen
 import ragewarden.ragedroid.ui.screens.PaperRecoveryWizardScreen
 import ragewarden.ragedroid.ui.screens.RecipientDetailScreen
 import ragewarden.ragedroid.ui.screens.RecipientsScreen
@@ -90,6 +91,9 @@ internal sealed interface Stage {
     data object BulkProtect : Stage
     data object PaperRecovery : Stage
     data object RecoverFromPhrase : Stage
+    data object CheckPhrase : Stage
+    data object KeyApproval : Stage
+    data object PairDevice : Stage
     data object RecipientsList : Stage
     data class TapFailure(val itemId: String, val kind: TapFailureKind) : Stage
     data class ItemHistory(val itemId: String) : Stage
@@ -102,8 +106,8 @@ internal object StageCodec {
     private val objects: List<Stage> = listOf(
         Stage.FirstRun, Stage.Vault, Stage.Search, Stage.Settings, Stage.Account, Stage.AddRecipient,
         Stage.Folders, Stage.FolderEdit, Stage.AddItemTypePicker, Stage.AuditLog, Stage.BackfillWizard,
-        Stage.BulkProtect, Stage.PaperRecovery, Stage.RecoverFromPhrase, Stage.RecipientsList,
-        Stage.TokenExpired, Stage.AutofillPickerPreview, Stage.ImePreview,
+        Stage.BulkProtect, Stage.PaperRecovery, Stage.RecoverFromPhrase, Stage.CheckPhrase, Stage.RecipientsList,
+        Stage.KeyApproval, Stage.PairDevice, Stage.TokenExpired, Stage.AutofillPickerPreview, Stage.ImePreview,
     )
 
     fun encode(stage: Stage): List<String> = when (stage) {
@@ -196,6 +200,8 @@ fun RageApp() {
     var openIdentityPickerForItem by remember { mutableStateOf<String?>(null) }
     var toast by remember { mutableStateOf<Toast?>(null) }
     var vaultRefreshTick by remember { mutableStateOf(0) }
+    var resumeSyncTick by remember { mutableStateOf(0) }
+    var lastAutoSyncMs by remember { mutableStateOf(0L) }
     var folderEditTarget by remember { mutableStateOf<ragewarden.ragedroid.ui.screens.FolderEntry?>(null) }
 
     val scope = rememberCoroutineScope()
@@ -238,11 +244,35 @@ fun RageApp() {
                         }
                     }
                 }
+                Lifecycle.Event.ON_RESUME -> {
+                    resumeSyncTick += 1
+                }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Automatic background refresh on resume / return to Vault so changes made
+    // on another device appear without manual pull-to-refresh.
+    LaunchedEffect(resumeSyncTick, stage, locked) {
+        if (locked) return@LaunchedEffect
+        val syncableStage = stage is Stage.Vault || stage is Stage.PairDevice ||
+            stage is Stage.KeyApproval || stage is Stage.RecipientsList
+        if (!syncableStage) return@LaunchedEffect
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (lastAutoSyncMs != 0L && now - lastAutoSyncMs < 5_000L) return@LaunchedEffect
+        val repo = VaultBridge.repository() ?: return@LaunchedEffect
+        if (!repo.hasSession()) return@LaunchedEffect
+        lastAutoSyncMs = now
+        val outcome = runCatching { repo.sync() }.getOrNull()
+        val failure = outcome?.exceptionOrNull()
+        if (outcome?.isSuccess == true) {
+            vaultRefreshTick += 1
+        } else if (failure != null && isAuthFailure(failure)) {
+            stage = Stage.TokenExpired
+        }
     }
 
     // `locked` is a key, not just a guard: `stage` no longer changes across an
@@ -263,11 +293,15 @@ fun RageApp() {
                         return@LaunchedEffect
                     }
                 }
+                // The list is already on screen from the saved copy; this
+                // publish starts with a sync, so it is also the refresh behind it.
                 val pushResult = runCatching { repo.pushRecipientRegistry() }
                 val pushFailure = pushResult.getOrNull()?.exceptionOrNull()
                     ?: pushResult.exceptionOrNull()
                 if (pushFailure != null && isAuthFailure(pushFailure)) {
                     stage = Stage.TokenExpired
+                } else {
+                    vaultRefreshTick += 1
                 }
             }
         }
@@ -350,6 +384,8 @@ fun RageApp() {
             Stage.AddItemTypePicker,
             Stage.AutofillPickerPreview,
             Stage.ImePreview,
+            Stage.KeyApproval,
+            Stage.PairDevice,
             -> stage = Stage.Vault
             Stage.Account,
             Stage.AddRecipient,
@@ -358,6 +394,7 @@ fun RageApp() {
             Stage.BackfillWizard,
             Stage.BulkProtect,
             Stage.RecoverFromPhrase,
+            Stage.CheckPhrase,
             Stage.RecipientsList,
             -> stage = Stage.Settings
             Stage.FolderEdit -> stage = Stage.Folders
@@ -427,7 +464,10 @@ fun RageApp() {
                 onSettings = { stage = Stage.Settings },
                 onSearch = { stage = Stage.Search },
                 onAdd = { stage = Stage.AddItemTypePicker },
+                onPair = { stage = Stage.PairDevice },
                 onEnrollFirst = { stage = Stage.AddRecipient },
+                onImportPhrase = { stage = Stage.RecoverFromPhrase },
+                onReviewKeys = { stage = Stage.KeyApproval },
                 onHistory = { id -> stage = Stage.ItemHistory(id) },
                 onTapFailure = { id, kind -> stage = Stage.TapFailure(id, kind) },
                 onRotate = { stage = Stage.BackfillWizard },
@@ -454,11 +494,13 @@ fun RageApp() {
                 onBack = { stage = Stage.Vault },
                 onAccount = { stage = Stage.Account },
                 onAddRecipient = { stage = Stage.AddRecipient },
+                onPairDevice = { stage = Stage.PairDevice },
                 onOpenRecipient = { recipient ->
                     stage = Stage.RecipientDetail(recipient.id)
                 },
                 onRecovery = { stage = Stage.PaperRecovery },
-                onRecoverFromPhrase = { stage = Stage.RecoverFromPhrase },
+                onRecoverFromPhrase = { stage = Stage.CheckPhrase },
+                onImportPhrase = { stage = Stage.RecoverFromPhrase },
                 onListRecipients = { stage = Stage.RecipientsList },
                 onFolders = { stage = Stage.Folders },
                 onOpenAuditLog = { stage = Stage.AuditLog },
@@ -586,6 +628,36 @@ fun RageApp() {
             Stage.RecoverFromPhrase -> RecoverFromPhraseScreen(
                 onBack = { stage = Stage.Settings },
                 onToast = showToast,
+                onDone = {
+                    vaultRefreshTick += 1
+                    stage = Stage.Vault
+                },
+            )
+            Stage.CheckPhrase -> RecoverFromPhraseScreen(
+                onBack = { stage = Stage.Settings },
+                onToast = showToast,
+                checkOnly = true,
+            )
+            Stage.KeyApproval -> ragewarden.ragedroid.ui.screens.KeyApprovalScreen(
+                onBack = {
+                    lastAutoSyncMs = 0L
+                    vaultRefreshTick += 1
+                    stage = Stage.Vault
+                },
+                onPairQr = { stage = Stage.PairDevice },
+                onToast = showToast,
+            )
+            Stage.PairDevice -> PairDeviceScreen(
+                onBack = {
+                    lastAutoSyncMs = 0L
+                    vaultRefreshTick += 1
+                    stage = Stage.Vault
+                },
+                onCopy = { text, label ->
+                    clipboard.copyVisible(text, label)
+                    showToast(label)
+                },
+                onToast = showToast,
             )
             Stage.RecipientsList -> RecipientsScreen(
                 onBack = {
@@ -606,7 +678,7 @@ fun RageApp() {
                     }
                 },
                 onComplete = { finishPaperRecovery(Stage.Vault, Stage.Settings) },
-                onTestNow = { finishPaperRecovery(Stage.RecoverFromPhrase, Stage.RecoverFromPhrase) },
+                onTestNow = { finishPaperRecovery(Stage.CheckPhrase, Stage.CheckPhrase) },
                 onToast = showToast,
             )
             is Stage.TapFailure -> {
@@ -756,7 +828,10 @@ private fun VaultStage(
     onSettings: () -> Unit,
     onSearch: () -> Unit,
     onAdd: () -> Unit,
+    onPair: () -> Unit = {},
     onEnrollFirst: () -> Unit,
+    onImportPhrase: () -> Unit = {},
+    onReviewKeys: () -> Unit = {},
     onHistory: (String) -> Unit,
     onTapFailure: (String, TapFailureKind) -> Unit,
     onRotate: () -> Unit,
@@ -783,6 +858,20 @@ private fun VaultStage(
     val rotationStale = remember(appContext, accountId, refreshTick, staleness) {
         if (accountId.isBlank()) false
         else rotationTracker.isStale(accountId)
+    }
+    // Items wrapped only to keys this device does not hold: tagged in the
+    // list and explained before anyone is asked for a tap.
+    val notHereIds = remember(appContext, accountId, refreshTick, staleness) {
+        VaultBridge.repository()?.itemsNotOpenableHere()?.map { it.id }?.toSet().orEmpty()
+    }
+    // Keys added to the account that this phone has not approved: never
+    // encrypted to, and announced until approved or rejected here.
+    val pendingKeyCount = remember(appContext, accountId, refreshTick, staleness) {
+        VaultBridge.repository()?.pendingKeys()?.size ?: 0
+    }
+    var offlineDismissTick by remember { mutableStateOf(0) }
+    val offlineStatus = remember(appContext, accountId, refreshTick, staleness, offlineDismissTick) {
+        VaultBridge.repository()?.offlineStatus()
     }
     var keyListResetTick by remember { mutableStateOf(0) }
     val keyListUnreadable = remember(appContext, accountId, refreshTick, staleness, keyListResetTick) {
@@ -853,12 +942,10 @@ private fun VaultStage(
         }
     }
 
-    when {
-        editing != null -> EditItemScreen(
-            item = editing,
-            onCancel = onCloseEdit,
-            onSave = { edit ->
-                scope.launch {
+    var dropConfirm by remember { mutableStateOf<Pair<ragewarden.ragedroid.data.ItemEdit, String>?>(null) }
+    val saveEdit: (ragewarden.ragedroid.data.ItemEdit) -> Unit = saveEdit@{ edit ->
+        val editing = editing ?: return@saveEdit
+        scope.launch {
                     runCatching {
                         // Re-sealing some protected fields needs the others: open the whole payload once.
                         val changing = buildSet {
@@ -883,15 +970,47 @@ private fun VaultStage(
                         } finally {
                             whole?.fill(0)
                         }
-                    }.also { edit.newSecret?.fill(0) }.onSuccess {
+                    }.onSuccess {
                         onItemSaved()
                         showToast(context.getString(R.string.item_saved))
                         onCloseEdit()
                     }.onFailure { e ->
-                        showToast(context.getString(R.string.save_failed, e.message ?: context.getString(R.string.unknown_error)))
-                    }
+                        if (e is ragewarden.ragedroid.data.BitwardenVaultRepository.WouldDropRecipientsException) {
+                            dropConfirm = edit.copy(newSecret = edit.newSecret?.copyOf(), allowDrop = true) to (e.message ?: "")
+                        } else {
+                            showToast(context.getString(R.string.save_failed, e.message ?: context.getString(R.string.unknown_error)))
+                        }
+                    }.also { edit.newSecret?.fill(0) }
                 }
+            }
+    dropConfirm?.let { (pending, why) ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = {
+                pending.newSecret?.fill(0)
+                dropConfirm = null
             },
+            title = { androidx.compose.material3.Text(androidx.compose.ui.res.stringResource(R.string.would_drop_title)) },
+            text = { androidx.compose.material3.Text(why) },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    dropConfirm = null
+                    saveEdit(pending)
+                }) { androidx.compose.material3.Text(androidx.compose.ui.res.stringResource(R.string.save_anyway)) }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    pending.newSecret?.fill(0)
+                    dropConfirm = null
+                }) { androidx.compose.material3.Text(androidx.compose.ui.res.stringResource(R.string.cancel)) }
+            },
+        )
+    }
+
+    when {
+        editing != null -> EditItemScreen(
+            item = editing,
+            onCancel = onCloseEdit,
+            onSave = saveEdit,
             decryptCurrent = {
                 // Editing a protected item still costs a tap: it decrypts the
                 // current value to prefill the field.
@@ -925,6 +1044,7 @@ private fun VaultStage(
                     autoOpenIdentityPicker = autoOpenIdentityPickerForId == current.id,
                     onIdentityPickerOpened = onIdentityPickerOpened,
                     onSetUpDevice = onEnrollFirst,
+                    onImportPhrase = onImportPhrase,
                     tapPresentation = tapPresentation,
                     pinRequest = pendingPinRequest,
                     decryptField = { field ->
@@ -967,11 +1087,22 @@ private fun VaultStage(
                 onOpen = { onOpen(it.id) },
                 onSettings = onSettings,
                 onAdd = onAdd,
+                onPair = onPair,
                 onSearch = onSearch,
                 hasAnyEnrolledRecipient = hasAnyEnrolledRecipient,
                 onEnrollFirst = onEnrollFirst,
                 rotationStale = rotationStale,
                 onRotate = onRotate,
+                notHereIds = notHereIds,
+                onImportPhrase = onImportPhrase,
+                pendingKeys = pendingKeyCount,
+                onReviewKeys = onReviewKeys,
+                offlineWaiting = offlineStatus?.waiting ?: 0,
+                offlineConflicts = offlineStatus?.conflicts ?: 0,
+                onDismissConflicts = {
+                    VaultBridge.repository()?.dismissOfflineConflicts()
+                    offlineDismissTick++
+                },
                 keyListUnreadable = keyListUnreadable,
                 onResetKeyList = {
                     appContext.appEntryPoint().recipientStore().resetUnreadable(accountId)

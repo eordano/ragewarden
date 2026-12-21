@@ -54,6 +54,14 @@ test('mock receipts pass only where mocks are allowed', () => {
     checkReceiptShape(mock, { allowMock: true });
 });
 
+test('a receipt from an unknown credential fails closed by default', async () => {
+    const cred = await makeCredential();
+    const receipt = await signedReceipt(cred, newPurpose(request));
+    await assert.rejects(verifyReceipt(receipt, {
+        allowMock: false, request, publicKeys: {},
+    }), /unknown/);
+});
+
 test('raw (P1363) signatures verify too', async () => {
     const cred = await makeCredential();
     const receipt = await signedReceipt(cred, newPurpose(request), { der: false });

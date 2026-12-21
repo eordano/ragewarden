@@ -1,8 +1,3 @@
-/**
- * Uniform integer in [0, m) from a CSPRNG, by rejection sampling: the values
- * past the last whole multiple of m are redrawn instead of folded back with a
- * modulo, which would favour the low indices.
- */
 export function uniformIndex(m, rng = globalThis.crypto) {
     if (!rng || typeof rng.getRandomValues !== 'function') {
         throw new Error('crypto.getRandomValues is unavailable; refusing to pick words without it');
@@ -16,7 +11,6 @@ export function uniformIndex(m, rng = globalThis.crypto) {
     }
 }
 
-/** k distinct indices from [0, n), ascending. */
 export function pickDistinct(n, k, rng = globalThis.crypto) {
     const pool = Array.from({ length: n }, (_, i) => i);
     const out = [];

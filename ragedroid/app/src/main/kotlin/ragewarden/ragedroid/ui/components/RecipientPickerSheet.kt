@@ -56,7 +56,7 @@ private enum class RecipientGroup(@androidx.annotation.StringRes val label: Int,
 
 private fun groupOf(kind: RecipientKind): RecipientGroup = when (kind) {
     RecipientKind.YubiKey, RecipientKind.Fido2, RecipientKind.PasskeyPrf -> RecipientGroup.Hardware
-    RecipientKind.StrongBox, RecipientKind.Software -> RecipientGroup.Device
+    RecipientKind.DevicePq, RecipientKind.Software -> RecipientGroup.Device
     RecipientKind.Recovery -> RecipientGroup.Recovery
 }
 

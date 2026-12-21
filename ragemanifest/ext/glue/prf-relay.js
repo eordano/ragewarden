@@ -3,19 +3,6 @@ import {
 } from './assertion.js';
 import { b64FromHex, b64ToBytes, bytesToB64, bytesToB64Url } from './b64.js';
 
-/*
- * The passkey relay. A passkey made for ragewarden.decent.foundation -- the
- * phone's, created by RageDroid or synced through a password manager -- can
- * only be asked from a page on that origin, so its PRF output reaches this
- * extension through https://ragewarden.decent.foundation/prf: the worker opens
- * the page, relay-content.js carries the request in and the answer out.
- *
- * The page sees the PRF output, so the relay origin is trusted for items
- * wrapped to such a passkey (DESIGN.md, SECURITY.md). What it cannot do is
- * replay: the challenge is the purpose hash of one action, item and
- * destination, and the assertion must verify against the key the passkey's
- * registry entry publishes.
- */
 export const RELAY_RP_ID = 'ragewarden.decent.foundation';
 export const RELAY_ORIGIN = `https://${RELAY_RP_ID}`;
 export const RELAY_PATH = '/prf';
@@ -39,7 +26,6 @@ function contains(hay, needle) {
     return false;
 }
 
-/** The COSE algorithm of an SPKI public key (ES256, EdDSA or RS256), or null. */
 export function algFromSpki(spkiB64) {
     let spki;
     try { spki = b64ToBytes(spkiB64); } catch { return null; }
@@ -49,11 +35,6 @@ export function algFromSpki(spkiB64) {
     return null;
 }
 
-/**
- * The registry's phone passkeys: PasskeyPrf entries for the relay's rp id.
- * Each carries the credential's public key (`attestationPublicKey`, SPKI);
- * one without it cannot be verified and is left out.
- */
 export function relayCredentialsFromRegistry(entries) {
     const out = [];
     for (const e of entries || []) {
@@ -70,13 +51,6 @@ async function sha256(bytes) {
     return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
 }
 
-/**
- * Everything a relayed answer must prove before its PRF output is used: the
- * credential is one that was asked for, the client data is a get for this
- * purpose's challenge on the relay origin, the authenticator data names the
- * relay rp id with user presence and verification, and the signature verifies
- * under that credential's published key.
- */
 export async function verifyRelayAssertion({ result, purpose, credentials }) {
     if (!result || typeof result !== 'object') throw new Error('the relay returned nothing');
     const want = (credentials || []).find(c => sameCredentialId(c.credentialIdB64, result.credentialId));
@@ -113,11 +87,6 @@ function randomNonce() {
     return bytesToB64Url(crypto.getRandomValues(new Uint8Array(18)));
 }
 
-/**
- * The worker's side: one pending request per nonce, answered only by the tab
- * it opened, before the deadline; the tab is closed once it answers.
- * `tabs` is chrome.tabs (create/update/remove), injectable for tests.
- */
 export function createRelayBroker({
     tabs, now = () => Date.now(), timeoutMs = RELAY_TIMEOUT_MS, nonce = randomNonce,
     verify = verifyRelayAssertion,
@@ -167,7 +136,6 @@ export function createRelayBroker({
     }
 
     return {
-        /** Open the relay for `credentials` ({credentialIdB64, saltB64, spkiB64, alg}). */
         async request({ purpose, credentials, action = '', destination = '' }) {
             if (!Array.isArray(credentials) || credentials.length === 0) {
                 throw new Error('the relay needs at least one phone passkey to ask');

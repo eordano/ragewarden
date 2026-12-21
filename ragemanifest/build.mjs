@@ -29,15 +29,6 @@ if (EXT_VERSION && !/^\d+(\.\d+){0,3}$/.test(EXT_VERSION)) {
     process.exit(1);
 }
 
-/*
- * VM mode: one flag for "run the whole product in a box with no hardware".
- *
- * It is the composition the mock backend was always missing a caller for --
- * mock taps forced on (a VM has no authenticator to prefer), test hooks on, and
- * a loopback server baked in so onboarding does not need a human to type one.
- * It implies --allow-mock-tap, so it inherits that flag's env-var interlock and
- * its --zip refusal; there is no path to a distributable VM build.
- */
 const VM_MODE = args.includes('--vm') || args.includes('--fake');
 const ALLOW_MOCK_TAP = args.includes('--allow-mock-tap') || VM_MODE;
 const FORCE_MOCK_TAP = args.includes('--force-mock-tap') || VM_MODE;
@@ -53,23 +44,6 @@ if (VM_MODE) {
         console.error(`--vm: RAGEWARDEN_VM_SERVER_URL is not a URL: ${VM_SERVER_URL}`);
         process.exit(1);
     }
-    /*
-     * Loopback is a speed bump, not a security property -- say so.
-     *
-     * This check used to be justified by "vault.js refuses to publish a stand-in
-     * recipient to anything but loopback". That exemption is gone: a mock build
-     * now publishes nothing at all, because `is_secure_url` (core/src/sync.rs)
-     * deliberately treats `http://` to loopback as a *real* server and an
-     * SSH-tunnelled Vaultwarden at 127.0.0.1 is the same database every other
-     * client reaches.
-     *
-     * What survives is the weaker, still-worth-having claim: a VM build wraps
-     * every item it writes to a stand-in key derived from constants in this
-     * repository, so anything it saves is readable by anyone holding this
-     * source. Pointing one at a URL somebody typed on purpose is the obvious way
-     * to get that into a vault that matters, and the default is loopback, so
-     * refusing anything else costs nothing. It does not make loopback safe.
-     */
     if (!['localhost', '127.0.0.1', '[::1]', '::1'].includes(host)) {
         console.error(
             `--vm: RAGEWARDEN_VM_SERVER_URL must be a loopback server, got ${host}.\n`
@@ -163,23 +137,6 @@ function stageWasm() {
     return true;
 }
 
-/**
- * Stage the popup.
- *
- * This used to copy `design/` wholesale into `dist/<target>/popup` and then
- * Babel/esbuild the prototype's JSX into the shipped extension. `design/` is a
- * mockup: its ToastHost renders nothing, its lock screen accepts any password,
- * and `screens-extras.jsx` prints the *constant* word list from `data.jsx` on
- * the paper-recovery screen while the real generated phrase goes to
- * `console.warn` -- a user who wrote down what the popup showed lost their
- * vault. None of that belongs in a shipped product.
- *
- * The popup now lives in `ext/popup/` as plain ES modules against the real
- * `ext/glue/` bridge. `design/` contributes exactly two things: the design
- * tokens (`colors_and_type.css` -> `tokens.css`) and the webfonts. Nothing
- * executable from `design/` reaches `dist/`, and `assertDistIsSane()` fails the
- * build if it ever does again.
- */
 function copyPopup() {
     if (!existsSync(POPUP_DIR)) {
         throw new Error(`popup source missing: ${POPUP_DIR}`);
@@ -248,29 +205,6 @@ function emitGlueBuildFlags() {
 
 const MOCK_BACKEND_FILE = 'mock-hardware-tap.js';
 
-/**
- * The mock backend's exports, checked by importing the emitted module.
- *
- * Checking only that the *directory* exists was not enough: an empty
- * `dev-only/` satisfied `existsSync`, so the build reported success and
- * announced the mock was bundled, and the failure surfaced as a dynamic-import
- * error the first time a user pressed Reveal.
- *
- * Checking the *text* for `export function <name>` was not enough either -- a
- * commented-out export satisfies the regex, so exactly the edit most likely to
- * remove a ceremony by accident is the one it waves through. The build now
- * imports what it just wrote into dist/ and asks the module object, which is
- * the same question `hardware-tap.js` asks at the first tap: does calling this
- * binding work? A commented-out or renamed export is `undefined` here. Naming
- * the exports at all is what makes adding a ceremony to hardware-tap.js without
- * adding its stand-in a build failure rather than a runtime one.
- *
- * Importing is safe: this is our own file, its module scope only defines
- * constants and re-asserts the `mockTapAllowed()` fence, and we only reach this
- * branch in a build that has already declared itself unsafe. It resolves its
- * `../build-flags.js` against the *dist* copy `emitGlueBuildFlags()` wrote a
- * moment ago, so the fence sees the real flags of this build.
- */
 const MOCK_BACKEND_EXPORTS = ['mockPrfTap', 'mockPresenceTap', 'mockEnroll'];
 
 async function stripDevOnlyGlue() {
@@ -456,6 +390,7 @@ function backgroundModulePrelude() {
         inventory: './glue/inventory.js',
         passkeys: './glue/passkey-store.js',
         relay: './glue/prf-relay.js',
+        offline: './glue/offline.js',
     };
     if (existsSync(join(DIST_DIR, 'wasm', 'ragemanifest.js'))) modules.wasm = './wasm/ragemanifest.js';
     const names = Object.keys(modules);
@@ -493,14 +428,6 @@ function copyTopLevelExtFiles() {
     logStep('copied content.js + relay-content.js + background.js + tap.{html,js} + icons/ into dist');
 }
 
-/**
- * Refuse to emit a bundle that carries the design prototype.
- *
- * Each pattern below is a specific way the mockup used to reach users:
- * the sample vault (`data.jsx` -- fake passwords and a *constant* recovery
- * phrase), the `ToastHost = () => null` no-op error channel, and the
- * CDN/Babel script tags the prototype needs and the extension CSP forbids.
- */
 function assertPopupIsNotThePrototype() {
     const banned = [
         [/RECOVERY_PHRASE/, 'the prototype\'s hardcoded recovery phrase (design/data.jsx)'],
@@ -547,11 +474,6 @@ function distJsFiles(dir = DIST_DIR) {
     return out;
 }
 
-/**
- * A build without --test-hooks carries no hook code at all, so the runtime
- * testHooksEnabled() check is no longer the only thing between a release build
- * and window.__ragewardenSession.
- */
 function stripTestHookBlocks() {
     if (BUILD_FLAGS.testHooks) return;
     for (const p of distJsFiles()) {
@@ -661,9 +583,14 @@ function assertDistIsSane() {
 function maybeRunWasmPack() {
     if (!RUN_WASM_PACK) return;
     const workspaceRoot = resolve(ROOT, '..');
-    logStep('running wasm-pack build --target web ragemanifest');
+    logStep('running wasm-pack build --target web ragemanifest (opt-level=z, codegen-units=1)');
     const r = spawnSync('wasm-pack', ['build', '--target', 'web', 'ragemanifest'], {
         cwd: workspaceRoot,
+        env: {
+            ...process.env,
+            CARGO_PROFILE_RELEASE_OPT_LEVEL: process.env.CARGO_PROFILE_RELEASE_OPT_LEVEL || 'z',
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS: process.env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS || '1',
+        },
         stdio: 'inherit',
     });
     if (r.status !== 0) throw new Error(`wasm-pack failed with code ${r.status}`);

@@ -26,21 +26,6 @@ export function authenticatorFlags(assertion) {
     }
 }
 
-/**
- * Refuse an assertion that is not evidence of the user action we asked for.
- *
- * Every `navigator.credentials.get()` in this module sends
- * `userVerification: 'required'`, so both flags are checked here. Asking for UV
- * and *reading it back* are different claims: the request is an instruction to
- * the client, and only the UV bit in authenticatorData says the authenticator
- * actually verified the user. Checking UP alone accepts a bare touch on a key
- * whose PIN or biometric was never presented -- precisely the guarantee a PRF
- * unlock is sold on, and precisely what a hostile or buggy client can hand back
- * while the request still says 'required'.
- *
- * A future call site that deliberately asks for a weaker userVerification must
- * not use this helper; it would fail here on a correct assertion.
- */
 function requireUserAction(assertion, what) {
     const flags = authenticatorFlags(assertion);
     if (!flags.known) {
@@ -113,6 +98,12 @@ export async function passkeyEnroll(opts = {}) {
     const prfFirst = extResults.prf && extResults.prf.results && extResults.prf.results.first;
     const resp = cred.response || {};
     const spki = typeof resp.getPublicKey === 'function' ? resp.getPublicKey() : null;
+    if (!spki || !spki.byteLength) {
+        throw new Error(
+            'passkey create returned no public key (getPublicKey() unavailable) -- '
+            + 'refusing enrolment because receipts cannot be verified',
+        );
+    }
     const alg = typeof resp.getPublicKeyAlgorithm === 'function' ? resp.getPublicKeyAlgorithm() : null;
 
     return {
@@ -122,7 +113,8 @@ export async function passkeyEnroll(opts = {}) {
             salt_b64: bytesToB64(salt),
             rp_id: rpId,
             label,
-            ...(spki ? { public_key_spki_b64: bytesToB64(new Uint8Array(spki)), public_key_alg: alg } : {}),
+            public_key_spki_b64: bytesToB64(new Uint8Array(spki)),
+            public_key_alg: alg,
         },
         // PRF output the authenticator returned from create() itself (CTAP2.1
         // hmac-secret at make-credential). PRF is deterministic in (credential,
@@ -279,14 +271,6 @@ export async function unwrapWithPrf(prfOutput, ivB64, ctB64) {
     return new TextDecoder().decode(pt);
 }
 
-/**
- * Enrol a credential and wrap a fresh software identity to its PRF.
- *
- * `ceremony` is injected rather than imported so this module stays the raw
- * WebAuthn layer with no dependency on hardware-tap.js (which imports *it*).
- * It is required, not defaulted: a caller that forgets it gets an error, never
- * a silent bypass of the backend gate that decides real-vs-mock.
- */
 export async function passkeyEnrollWithSoftwareKey(opts, wasm, ceremony) {
     if (!ceremony || typeof ceremony.enroll !== 'function' || typeof ceremony.prfTap !== 'function') {
         throw new Error(
@@ -294,15 +278,21 @@ export async function passkeyEnrollWithSoftwareKey(opts, wasm, ceremony) {
             + 'enrolment must go through hardware-tap.js, not straight to navigator.credentials',
         );
     }
-    const enrolled = await ceremony.enroll(opts);
+    const stage = typeof opts.onStage === 'function' ? opts.onStage : () => {};
+    const t0 = performance.now();
+    const ms = () => Math.round(performance.now() - t0);
+    stage('Waiting for your passkey...');
+    const { onStage: _ignored, ...ceremonyOpts } = opts;
+    const enrolled = await ceremony.enroll(ceremonyOpts);
+    console.info(`[ragewarden] enrolment: passkey created after ${ms()}ms`
+        + (enrolled.prfOutput ? ' (key material returned at creation)' : ''));
     const passkeyRecord = enrolled.record;
     if (!wasm || typeof wasm.wasm_software_keygen !== 'function') {
         throw new Error('passkeyEnrollWithSoftwareKey: wasm.wasm_software_keygen missing');
     }
-    // If the register ceremony already yielded the PRF (create-time hmac-secret),
-    // wrap from that single tap. Otherwise ask for the second tap.
     let prfOutput = enrolled.prfOutput || null;
     if (!prfOutput) {
+        stage('Touch your passkey once more...');
         const tap = await ceremony.prfTap({
             pairs: [{
                 credentialId: passkeyRecord.credential_id_b64,
@@ -311,9 +301,19 @@ export async function passkeyEnrollWithSoftwareKey(opts, wasm, ceremony) {
             rpId: passkeyRecord.rp_id,
             action: 'enroll',
             destination: 'wrap software identity',
+            extraPublicKeys: passkeyRecord.public_key_spki_b64
+                ? {
+                    [passkeyRecord.credential_id_b64]: {
+                        spkiB64: passkeyRecord.public_key_spki_b64,
+                        alg: passkeyRecord.public_key_alg,
+                    },
+                }
+                : {},
         });
         prfOutput = tap.prfOutput;
+        console.info(`[ragewarden] enrolment: second touch done after ${ms()}ms`);
     }
+    stage('Saving...');
     const keygen = wasm.wasm_software_keygen();
     const armoredPubkey = keygen.armored_pubkey ?? keygen.armoredPubkey;
     const armoredSecret = keygen.armored_secret ?? keygen.armoredSecret;

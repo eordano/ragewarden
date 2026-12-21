@@ -75,8 +75,6 @@ struct WireRecipient {
     #[serde(default)]
     armored_pubkey: Option<String>,
     #[serde(default)]
-    public_key_b64: Option<String>,
-    #[serde(default)]
     credential_id_b64: Option<String>,
     #[serde(default)]
     salt_b64: Option<String>,
@@ -94,18 +92,12 @@ fn decode_b64(what: &str, v: Option<String>, kind: &str) -> Result<Vec<u8>, Stri
 fn wire_to_recipient(r: WireRecipient) -> Result<Recipient, String> {
     match r.kind.as_str() {
         "software" => Ok(Recipient::SoftwarePassphrase {
-            armored_pubkey: ArmoredAgeRecipient::from_trusted(
+            armored_pubkey: ArmoredAgeRecipient::try_new(
                 r.armored_pubkey
                     .ok_or("software recipient needs armored_pubkey")?,
-            ),
+            )
+            .map_err(|e| format!("software recipient: {e}"))?,
         }),
-        "x25519" => {
-            let pk = decode_b64("public_key_b64", r.public_key_b64, "x25519")?;
-            let public_key: [u8; 32] = pk
-                .try_into()
-                .map_err(|v: Vec<u8>| format!("x25519 pubkey wrong length: {}", v.len()))?;
-            Ok(Recipient::X25519 { public_key })
-        }
         "passkey_prf" => {
             let credential_id =
                 decode_b64("credential_id_b64", r.credential_id_b64, "passkey_prf")?;
@@ -138,6 +130,12 @@ pub fn parse_recipients(json: &str) -> Result<Vec<Recipient>, String> {
     if out.is_empty() {
         return Err("recipients list empty".into());
     }
+    for r in &out {
+        if let Recipient::SoftwarePassphrase { armored_pubkey } = r {
+            ArmoredAgeRecipient::try_new(armored_pubkey.as_str().to_string())
+                .map_err(|e| format!("software recipient: {e}"))?;
+        }
+    }
     Ok(out)
 }
 
@@ -159,9 +157,9 @@ mod tests {
             stanza(TAG_PIV_P256, &["a"]),
             stanza(TAG_WEBAUTHN_PRF_V1, &["b"]),
             stanza(TAG_FIDO2_HMAC, &["c"]),
-            stanza("X25519", &["d"]),
+            stanza(ragewarden_core::TAG_MLKEM1024_X25519_SHA512, &["d", "tag"]),
             stanza(TAG_PIV_X25519_V2, &["e"]),
-            stanza("ragedroid-keystore-v2", &["f"]),
+            stanza(ragewarden_core::TAG_ARGON2ID_V2, &["f"]),
         ];
         let tags: Vec<_> = native_unwrappable(all).into_iter().map(|s| s.tag).collect();
         assert_eq!(
@@ -217,14 +215,14 @@ mod tests {
     fn wire_recipients_parse_and_refuse_malformed_entries() {
         let salt = B64.encode([7u8; 32]);
         let cred = B64.encode([9u8; 16]);
+        let pq_pub = ragewarden_core::HybridPqIdentity::from_seed([3u8; 32]).armored_pubkey();
         let ok = format!(
             r#"[{{"kind":"passkey_prf","credential_id_b64":"{cred}","salt_b64":"{salt}","rp_id":"example.test"}},
-               {{"kind":"x25519","public_key_b64":"{}"}}]"#,
-            B64.encode([3u8; 32])
+               {{"kind":"software","armored_pubkey":"{pq_pub}"}}]"#,
         );
         let r = parse_recipients(&ok).unwrap();
         assert!(matches!(&r[0], Recipient::PasskeyPrf { label, .. } if label == "passkey"));
-        assert!(matches!(r[1], Recipient::X25519 { .. }));
+        assert!(matches!(r[1], Recipient::SoftwarePassphrase { .. }));
         assert!(parse_recipients("[]").unwrap_err().contains("empty"));
         assert!(parse_recipients(&format!(
             r#"[{{"kind":"passkey_prf","credential_id_b64":"{cred}","salt_b64":"AAAA","rp_id":"x"}}]"#
@@ -232,9 +230,14 @@ mod tests {
         .unwrap_err()
         .contains("32 bytes"));
         assert!(
+            parse_recipients(r#"[{"kind":"software","armored_pubkey":"age1legacy"}]"#)
+                .unwrap_err()
+                .contains("software recipient")
+        );
+        assert!(
             parse_recipients(r#"[{"kind":"x25519","public_key_b64":"AAAA"}]"#)
                 .unwrap_err()
-                .contains("wrong length")
+                .contains("unsupported recipient kind")
         );
         assert!(
             parse_recipients(r#"[{"kind":"telepathy"}]"#)

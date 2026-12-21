@@ -19,6 +19,7 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Usb
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.AlertDialog
@@ -248,7 +249,7 @@ private fun buildRecipientRows(
 }
 
 private fun RecipientRegistry.WireEntry.fingerprintShort(): String {
-    val hex = pivPubkey ?: keystorePubkey ?: fido2CredentialId
+    val hex = pivPubkey ?: fido2CredentialId
     if (hex != null && hex.length >= 12) {
         return hex.take(12).chunked(2).joinToString(":")
     }
@@ -335,7 +336,7 @@ private fun recipientIcon(kind: RecipientKind?): ImageVector = when (kind) {
     RecipientKind.YubiKey -> Icons.Outlined.Usb
     RecipientKind.Fido2 -> Icons.Outlined.Fingerprint
     RecipientKind.PasskeyPrf -> Icons.Outlined.Fingerprint
-    RecipientKind.StrongBox -> Icons.Outlined.Memory
+    RecipientKind.DevicePq -> Icons.Outlined.Shield
     RecipientKind.Recovery -> Icons.Outlined.Description
     RecipientKind.Software -> Icons.Outlined.Key
     null -> Icons.Outlined.Warning
@@ -345,7 +346,7 @@ private fun recipientKindLabel(kind: RecipientKind?, rawKind: String): String = 
     RecipientKind.YubiKey -> uiString(R.string.yubikey_piv)
     RecipientKind.Fido2 -> uiString(R.string.fido2_hmac_secret)
     RecipientKind.PasskeyPrf -> uiString(R.string.passkey_webauthn_prf)
-    RecipientKind.StrongBox -> uiString(R.string.android_strongbox)
+    RecipientKind.DevicePq -> uiString(R.string.device_pq_kind)
     RecipientKind.Recovery -> uiString(R.string.paper_recovery)
     RecipientKind.Software -> uiString(R.string.software_identity)
     // Deliberately does not guess. All this build knows is the wire string.

@@ -51,7 +51,7 @@ test('lock removes the key; the next open is locked and unlocks offline with the
 
   await page.reload();
   expect((await initState(page)).locked).toBe(true);
-  await expect(page.getByText('Locked', { exact: false })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Unlock', exact: true })).toBeVisible();
 
   await context.route(`${vaultwardenUrl}/**`, route => route.abort());
   const wrong = await page.evaluate(async () => {
@@ -67,7 +67,10 @@ test('lock removes the key; the next open is locked and unlocks offline with the
 
   const opened = await page.evaluate(pw => (window as unknown as Bridge).RagewardenVault.unlock(pw), PASSWORD);
   expect(opened.locked).toBe(false);
-  expect(opened.offline, 'the server was unreachable, so the vault list could not be fetched').toBeTruthy();
+  expect(opened.offline, 'the server was unreachable, so the vault comes from the copy saved on this device')
+    .toBeFalsy();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { RagewardenVault: { offline: { status: () => { offline: boolean } } } })
+    .RagewardenVault.offline.status().offline), { timeout: 10_000 }).toBe(true);
   expect(await page.evaluate(() => (window as unknown as Bridge).RagewardenVault.status().unlocked)).toBe(true);
   await context.unroute(`${vaultwardenUrl}/**`);
 

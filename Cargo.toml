@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "AGPL-3.0-only"
@@ -18,28 +18,25 @@ authors = ["Ragewarden contributors"]
 [workspace.dependencies]
 ragewarden-core = { path = "core" }
 
-age = { version = "0.12", default-features = false, features = ["armor"] }
-
-age-core = "0.12"
-
 hkdf = "0.13"
 hex = "0.4"
-sha1 = "0.11"
-sha2 = "0.11"
+sha1 = { version = "0.11", features = ["zeroize"] }
+sha2 = { version = "0.11", features = ["zeroize"] }
 pbkdf2 = "0.13"
-argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
-hmac = "0.13"
-aes = "0.9"
-cbc = { version = "0.2", features = ["alloc"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+hmac = { version = "0.13", features = ["zeroize"] }
+aes = { version = "0.9", features = ["zeroize"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+cbc = { version = "0.2", features = ["alloc", "zeroize"] }
 subtle = "2.6"
 
-chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "pkcs8", "std"] }
+ml-kem = { version = "0.3", default-features = false, features = ["zeroize"] }
 
 bip39 = "3"
 
-zeroize = { version = "1.8", features = ["zeroize_derive"] }
+zeroize = { version = "1.9", features = ["zeroize_derive"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -50,7 +47,7 @@ thiserror = "2"
 
 async-trait = "0.1"
 
-rsa = { version = "0.9", features = ["sha2"] }
+rsa = "0.10"
 
 serde_urlencoded = "0.7"
 
@@ -67,6 +64,15 @@ ctap-hid-fido2 = "3"
 keyring = "4"
 
 fs2 = "0.4"
+
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
+opt-level = 3
 
 [profile.release]
 codegen-units = 16

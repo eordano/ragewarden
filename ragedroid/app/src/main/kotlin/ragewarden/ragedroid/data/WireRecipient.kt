@@ -48,16 +48,6 @@ object UnsignedByteArraySerializer : KSerializer<ByteArray> {
 sealed class WireRecipient {
 
     @Serializable
-    @kotlinx.serialization.SerialName("x25519")
-    data class X25519(
-        @Serializable(with = UnsignedByteArraySerializer::class) val public_key: ByteArray,
-    ) : WireRecipient() {
-        override fun equals(other: Any?): Boolean =
-            other is X25519 && public_key.contentEquals(other.public_key)
-        override fun hashCode(): Int = public_key.contentHashCode()
-    }
-
-    @Serializable
     @kotlinx.serialization.SerialName("yubi_key_piv")
     data class YubiKeyPiv(
         @Serializable(with = UnsignedByteArraySerializer::class) val public_key: ByteArray,
@@ -65,6 +55,18 @@ sealed class WireRecipient {
         val slot: Int,
     ) : WireRecipient() {
         override fun equals(other: Any?): Boolean = other is YubiKeyPiv &&
+            public_key.contentEquals(other.public_key) && serial == other.serial && slot == other.slot
+        override fun hashCode(): Int = 31 * (31 * public_key.contentHashCode() + serial.hashCode()) + slot
+    }
+
+    @Serializable
+    @kotlinx.serialization.SerialName("yubi_key_piv_p256")
+    data class YubiKeyPivP256(
+        @Serializable(with = UnsignedByteArraySerializer::class) val public_key: ByteArray,
+        val serial: Long,
+        val slot: Int,
+    ) : WireRecipient() {
+        override fun equals(other: Any?): Boolean = other is YubiKeyPivP256 &&
             public_key.contentEquals(other.public_key) && serial == other.serial && slot == other.slot
         override fun hashCode(): Int = 31 * (31 * public_key.contentHashCode() + serial.hashCode()) + slot
     }
@@ -96,17 +98,6 @@ sealed class WireRecipient {
             salt.contentEquals(other.salt) && rp_id == other.rp_id && label == other.label
         override fun hashCode(): Int = 31 * (31 * (31 *
             credential_id.contentHashCode() + salt.contentHashCode()) + rp_id.hashCode()) + label.hashCode()
-    }
-
-    @Serializable
-    @kotlinx.serialization.SerialName("android_keystore")
-    data class AndroidKeystore(
-        @Serializable(with = UnsignedByteArraySerializer::class) val public_key: ByteArray,
-        val key_handle: String,
-    ) : WireRecipient() {
-        override fun equals(other: Any?): Boolean = other is AndroidKeystore &&
-            public_key.contentEquals(other.public_key) && key_handle == other.key_handle
-        override fun hashCode(): Int = 31 * public_key.contentHashCode() + key_handle.hashCode()
     }
 
     @Serializable

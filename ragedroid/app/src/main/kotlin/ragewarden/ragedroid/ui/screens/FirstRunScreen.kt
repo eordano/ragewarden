@@ -67,18 +67,22 @@ import ragewarden.ragedroid.data.SessionStore
 import ragewarden.ragedroid.data.StoredRecipient
 import ragewarden.ragedroid.data.VaultBridge
 import ragewarden.ragedroid.di.appEntryPoint
-import ragewarden.ragedroid.identities.enrollKeystoreIdentity
+import ragewarden.ragedroid.identities.enrollDevicePqIdentity
 import ragewarden.ragedroid.identities.enrollPasskeyWithPrf
 import ragewarden.ragedroid.identities.enrollYubiKeyPiv
 import ragewarden.ragedroid.identities.isStrongBoxAvailable
 import ragewarden.ragedroid.identities.passkeyEnrollmentSupported
 import ragewarden.ragedroid.ui.components.ButtonVariant
+import ragewarden.ragedroid.ui.components.Field
 import ragewarden.ragedroid.ui.components.Mono
 import ragewarden.ragedroid.ui.components.RageButton
+import ragewarden.ragedroid.ui.components.TextInput
 import ragewarden.ragedroid.ui.findActivity
 import ragewarden.ragedroid.ui.theme.RageType
 import ragewarden.ragedroid.ui.theme.rageColors
 import ragewarden.ragedroid.ui.uiString
+
+private const val DEFAULT_SERVER_URL = "https://vault.bitwarden.com"
 
 internal enum class FirstRunStep { Welcome, SignIn, Enroll, Backup, Done }
 
@@ -120,17 +124,11 @@ fun FirstRunScreen(
             else -> FirstRunStep.Welcome
         }
     }
-    // These three MUST stay empty. They once held a live test server, account and
-    // master password; this file is in src/main with no build-type gate, so those
-    // literals compiled straight into every release APK -- a shipped credential and
-    // a prefilled sign-in form pointing every user at someone else's vault.
-    //
-    // Do not "helpfully" restore a dev default here, not even behind BuildConfig:
-    // the only build-type constant this app has is MOCK_HARDWARE_ALLOWED (mock
-    // authenticators -- wrong semantics to overload), and it is read through a
-    // getter rather than a `const`, so the literal would survive into the release
-    // string pool anyway. Type the server into the field, or use rageterm.
-    var serverUrl by remember { mutableStateOf("") }
+    // `email` and `password` MUST stay empty: this file is in src/main with no
+    // build-type gate, so any credential literal compiles straight into every
+    // release APK. `serverUrl` defaults to the Bitwarden server
+    // and remains editable by the user.
+    var serverUrl by remember { mutableStateOf(DEFAULT_SERVER_URL) }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var enrollKind by remember { mutableStateOf<FirstRunEnrollKind?>(null) }
@@ -138,8 +136,9 @@ fun FirstRunScreen(
     var unboundConsentOpen by remember { mutableStateOf(false) }
     val enrollPlatform: suspend () -> ragewarden.ragedroid.data.StoredRecipient = {
         val biometric = ragewarden.ragedroid.identities.isBiometricEnrollable(rawContext)
-        val (recipient, _) = enrollKeystoreIdentity(
+        val (recipient, _) = enrollDevicePqIdentity(
             displayName = if (biometric) uiString(R.string.this_phone) else uiString(R.string.this_phone_no_confirmation),
+            activity = activity,
             useStrongBox = isStrongBoxAvailable(rawContext),
             requireBiometric = biometric,
         )
@@ -358,10 +357,14 @@ fun FirstRunScreen(
                         null -> Unit
                     }
                 },
-                onContinue = { step = FirstRunStep.Backup },
+                onContinue = {
+                    val hasBackup = VaultBridge.repository()?.hasAccountRecoveryRecipient() == true
+                    step = if (hasBackup) FirstRunStep.Done else FirstRunStep.Backup
+                },
                 onSkip = {
                     showToast(strings.getString(R.string.hardware_enrollment_skipped_you_can_add))
-                    step = FirstRunStep.Backup
+                    val hasBackup = VaultBridge.repository()?.hasAccountRecoveryRecipient() == true
+                    step = if (hasBackup) FirstRunStep.Done else FirstRunStep.Backup
                 },
             )
             FirstRunStep.Backup -> BackupStep(
@@ -373,9 +376,11 @@ fun FirstRunScreen(
                 val enrolled = currentAccountId().takeIf { it.isNotBlank() }
                     ?.let { recipientStore.forAccount(it) }
                     .orEmpty()
+                val hasAccountBackup = enrolled.any { it.kind == ragewarden.ragedroid.model.RecipientKind.Recovery } ||
+                    VaultBridge.repository()?.hasAccountRecoveryRecipient() == true
                 DoneStep(
                     keyEnrolled = enrolled.any { it.defaultEncrypt && it.kind != ragewarden.ragedroid.model.RecipientKind.Recovery },
-                    backupEnrolled = enrolled.any { it.kind == ragewarden.ragedroid.model.RecipientKind.Recovery },
+                    backupEnrolled = hasAccountBackup,
                     onOpenVault = onComplete,
                 )
             }
@@ -560,30 +565,35 @@ private fun SignInStep(
             sub = stringResource(R.string.connect_your_bitwarden_vault_self_hosted),
         )
         Column(modifier = Modifier.fillMaxWidth()) {
-            FirstRunFieldLabel(stringResource(R.string.server))
-            FirstRunInput(
-                value = serverUrl,
-                onChange = onServerChange,
-                mono = true,
-                placeholder = stringResource(R.string.https_vault_bitwarden_com),
-                keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri,
-                autoCorrect = false,
-                tag = "signin-server",
-            )
-            Spacer(modifier = Modifier.height(16.dp))
-            FirstRunFieldLabel(stringResource(R.string.email))
-            FirstRunInput(
-                value = email,
-                onChange = onEmailChange,
-                keyboardType = androidx.compose.ui.text.input.KeyboardType.Email,
-                autoCorrect = false,
-                tag = "signin-email",
-            )
-            Spacer(modifier = Modifier.height(16.dp))
-            FirstRunFieldLabel(stringResource(R.string.master_password))
-            FirstRunInput(value = password, onChange = onPasswordChange, password = true, tag = "signin-password")
+            Field(label = stringResource(R.string.server)) {
+                TextInput(
+                    value = serverUrl,
+                    onValueChange = onServerChange,
+                    modifier = Modifier.testTag("signin-server"),
+                    mono = true,
+                    placeholder = stringResource(R.string.https_vault_bitwarden_com),
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri,
+                    autoCorrect = false,
+                )
+            }
+            Field(label = stringResource(R.string.email)) {
+                TextInput(
+                    value = email,
+                    onValueChange = onEmailChange,
+                    modifier = Modifier.testTag("signin-email"),
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Email,
+                    autoCorrect = false,
+                )
+            }
+            Field(label = stringResource(R.string.master_password)) {
+                TextInput(
+                    value = password,
+                    onValueChange = onPasswordChange,
+                    modifier = Modifier.testTag("signin-password"),
+                    password = true,
+                )
+            }
             if (error != null) {
-                Spacer(modifier = Modifier.height(12.dp))
                 Text(text = error, style = RageType.body, color = c.fgEmphasis)
             }
         }
@@ -646,72 +656,6 @@ private fun serverSchemeAccepted(server: String): Boolean {
         .substringAfterLast('@')
         .let { if (it.startsWith("[")) it.removePrefix("[").substringBefore(']') else it.substringBefore(':') }
     return host == "localhost" || host == "::1" || host.startsWith("127.")
-}
-
-@Composable
-private fun FirstRunFieldLabel(text: String) {
-    val c = rageColors
-    Text(
-        text = text.uppercase(),
-        style = RageType.eyebrow,
-        color = c.fgSecondary,
-        modifier = Modifier.padding(bottom = 6.dp),
-    )
-}
-
-@Composable
-private fun FirstRunInput(
-    value: String,
-    onChange: (String) -> Unit,
-    mono: Boolean = false,
-    password: Boolean = false,
-    placeholder: String? = null,
-    keyboardType: androidx.compose.ui.text.input.KeyboardType = androidx.compose.ui.text.input.KeyboardType.Text,
-    autoCorrect: Boolean = true,
-    tag: String? = null,
-) {
-    val c = rageColors
-    val style = if (mono) RageType.mono.copy(color = c.fgPrimary) else RageType.sansBody.copy(color = c.fgPrimary)
-    val resolvedKeyboardType = if (password) androidx.compose.ui.text.input.KeyboardType.Password else keyboardType
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(c.surfaceSunken, RoundedCornerShape(8.dp))
-            .border(1.dp, c.border, RoundedCornerShape(8.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-    ) {
-        androidx.compose.foundation.text.BasicTextField(
-            value = value,
-            onValueChange = onChange,
-            textStyle = style,
-            singleLine = true,
-            cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),
-            visualTransformation = if (password) {
-                androidx.compose.ui.text.input.PasswordVisualTransformation()
-            } else {
-                androidx.compose.ui.text.input.VisualTransformation.None
-            },
-            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                keyboardType = resolvedKeyboardType,
-                autoCorrect = autoCorrect,
-            ),
-            modifier = Modifier.fillMaxWidth().let { m -> if (tag != null) m.testTag(tag) else m },
-            decorationBox = { inner ->
-                Box {
-                    // Never on a password field -- a hint under the dots would be
-                    // read as the value.
-                    if (placeholder != null && value.isEmpty() && !password) {
-                        Text(
-                            text = placeholder,
-                            style = style.copy(color = c.fgSecondary),
-                            maxLines = 1,
-                        )
-                    }
-                    inner()
-                }
-            },
-        )
-    }
 }
 
 @Composable
@@ -801,7 +745,11 @@ private fun EnrollPicker(
         )
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             PRIMARY_OPTIONS.forEach { option ->
-                EnrollOptionRow(option = option, onClick = { onPickKind(option.kind) })
+                OptionRow(
+                    option.icon, stringResource(option.name), stringResource(option.description),
+                    option.recommended, option.tag?.let { stringResource(it) },
+                    Modifier.padding(top = 8.dp).size(18.dp),
+                ) { onPickKind(option.kind) }
             }
         }
         Spacer(modifier = Modifier.height(14.dp))
@@ -826,7 +774,11 @@ private fun EnrollPicker(
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 ADVANCED_OPTIONS.forEach { option ->
-                    EnrollOptionRow(option = option, onClick = { onPickKind(option.kind) })
+                    OptionRow(
+                        option.icon, stringResource(option.name), stringResource(option.description),
+                        option.recommended, option.tag?.let { stringResource(it) },
+                        Modifier.padding(top = 8.dp).size(18.dp),
+                    ) { onPickKind(option.kind) }
                 }
             }
         }
@@ -854,12 +806,6 @@ private fun EnrollPicker(
         }
     }
 }
-
-@Composable
-private fun EnrollOptionRow(option: EnrollOption, onClick: () -> Unit) = OptionRow(
-    option.icon, stringResource(option.name), stringResource(option.description), option.recommended, option.tag?.let { stringResource(it) },
-    Modifier.padding(top = 8.dp).size(18.dp), onClick,
-)
 
 @Composable
 private fun OptionRow(
@@ -1133,7 +1079,7 @@ private fun enrollCopy(kind: FirstRunEnrollKind): EnrollCopy = when (kind) {
         idleHint = R.string.tap_start_to_generate_the_key,
         listeningHint = R.string.confirm_with_your_fingerprint_to_finish,
         doneTitle = R.string.this_phone_enrolled,
-        doneMeta = R.string.strongbox_p_256,
+        doneMeta = R.string.device_pq_kind,
     )
     FirstRunEnrollKind.SecurityKey -> EnrollCopy(
         title = R.string.enroll_a_security_key,
@@ -1199,7 +1145,7 @@ private fun EnrollFoundVisual() {
         Icon(
             imageVector = Icons.Outlined.Check,
             contentDescription = null,
-            tint = Color(0xFFFAF6EE),
+            tint = c.onFilled,
             modifier = Modifier.size(36.dp),
         )
     }
@@ -1218,7 +1164,7 @@ private fun EnrollDoneVisual(copy: EnrollCopy) {
             Icon(
                 imageVector = Icons.Outlined.Check,
                 contentDescription = null,
-                tint = Color(0xFFFAF6EE),
+                tint = c.onFilled,
                 modifier = Modifier.size(26.dp),
             )
         }
@@ -1267,7 +1213,15 @@ internal fun BackupStep(
             title = stringResource(R.string.add_a_backup_recipient),
             sub = stringResource(R.string.a_second_way_in_in_case),
         )
-        BackupOptionRow(option = RECOVERY_BACKUP_OPTION, onClick = onPickRecovery)
+        OptionRow(
+            RECOVERY_BACKUP_OPTION.icon,
+            stringResource(RECOVERY_BACKUP_OPTION.name),
+            stringResource(RECOVERY_BACKUP_OPTION.description),
+            RECOVERY_BACKUP_OPTION.recommended,
+            null,
+            Modifier.size(18.dp).padding(top = 8.dp),
+            onPickRecovery,
+        )
         Spacer(modifier = Modifier.height(20.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1301,12 +1255,6 @@ internal fun BackupStep(
 }
 
 @Composable
-private fun BackupOptionRow(option: BackupOption, onClick: () -> Unit) = OptionRow(
-    option.icon, stringResource(option.name), stringResource(option.description), option.recommended, null,
-    Modifier.size(18.dp).padding(top = 8.dp), onClick,
-)
-
-@Composable
 internal fun DoneStep(keyEnrolled: Boolean, backupEnrolled: Boolean, onOpenVault: () -> Unit) {
     val c = rageColors
     StepScaffold {
@@ -1325,7 +1273,7 @@ internal fun DoneStep(keyEnrolled: Boolean, backupEnrolled: Boolean, onOpenVault
                 Icon(
                     imageVector = if (keyEnrolled) Icons.Outlined.Check else Icons.Outlined.PriorityHigh,
                     contentDescription = null,
-                    tint = Color(0xFFFAF6EE),
+                    tint = c.onFilled,
                     modifier = Modifier.size(32.dp),
                 )
             }

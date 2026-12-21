@@ -1,29 +1,27 @@
 use crate::*;
 
 #[test]
-fn x25519_round_trip_software_identity() {
-    let identity = age::x25519::Identity::generate();
-    let public_key_bytes = pubkey_bytes_of(&identity);
+fn hybrid_pq_round_trip_software_identity() {
+    let identity = HybridPqIdentity::generate();
+    let pubkey = identity.armored_pubkey();
 
-    let recipients = vec![Recipient::X25519 {
-        public_key: public_key_bytes,
+    let recipients = vec![Recipient::SoftwarePassphrase {
+        armored_pubkey: pubkey,
     }];
     let plaintext = b"hunter2-but-better";
     let blob = encrypt(plaintext, &recipients).expect("encrypt should succeed");
 
-    let s = blob.as_str().expect("armored age output is UTF-8");
+    let s = blob.as_str().expect("armored output is UTF-8");
     assert!(
-        s.starts_with("-----BEGIN AGE ENCRYPTED FILE-----"),
+        s.starts_with("-----BEGIN RAGEWARDEN ENCRYPTED FILE-----"),
         "armor header missing"
     );
     assert!(
-        s.trim_end().ends_with("-----END AGE ENCRYPTED FILE-----"),
+        s.trim_end().ends_with("-----END RAGEWARDEN ENCRYPTED FILE-----"),
         "armor footer missing"
     );
 
-    use age::secrecy::ExposeSecret;
-    let armored =
-        crate::ArmoredAgeSecret::from_trusted(identity.to_string().expose_secret().to_string());
+    let armored = identity.to_armored_secret();
     let sw = software_passphrase_identity(&armored).expect("software identity build");
     let identities: Vec<Box<dyn Identity>> = vec![Box::new(sw)];
 
@@ -52,19 +50,18 @@ fn fido2_recipient_without_prf_table_errors() {
 }
 
 #[test]
-fn yubikey_piv_recipient_produces_a_piv_stanza() {
-    let identity = age::x25519::Identity::generate();
-    let pubkey = pubkey_bytes_of(&identity);
+fn yubikey_piv_recipient_produces_a_piv_x25519_v2_stanza() {
+    let secret = x25519_dalek::StaticSecret::from([0x11u8; 32]);
+    let pubkey = *x25519_dalek::PublicKey::from(&secret).as_bytes();
 
     let r = Recipient::YubiKeyPiv {
         public_key: pubkey,
         serial: 12345,
         slot: 0x95,
-        stanza_version: 1,
     };
     let blob = encrypt(b"x", &[r]).expect("encrypt");
 
-    let s = blob.as_str().expect("armored age output is UTF-8");
+    let s = blob.as_str().expect("armored output is UTF-8");
     let inner_b64: String = s
         .lines()
         .filter(|l| !l.starts_with("---"))
@@ -74,24 +71,26 @@ fn yubikey_piv_recipient_produces_a_piv_stanza() {
     let decoded = B64.decode(inner_b64.trim()).expect("armor decodes");
     let decoded_str = String::from_utf8_lossy(&decoded);
     assert!(
-        decoded_str.contains("piv-p256"),
-        "missing piv-p256 stanza in armored header: {decoded_str}",
+        decoded_str.starts_with("ragewarden.org/v2\n"),
+        "expected v2 container header: {decoded_str}"
+    );
+    assert!(
+        decoded_str.contains("piv-x25519-v2"),
+        "missing piv-x25519-v2 stanza in armored header: {decoded_str}",
     );
 }
 
 #[test]
 fn wrong_identity_yields_no_match() {
-    let identity_a = age::x25519::Identity::generate();
-    let identity_b = age::x25519::Identity::generate();
+    let identity_a = HybridPqIdentity::generate();
+    let identity_b = HybridPqIdentity::generate();
 
-    let recipients = vec![Recipient::X25519 {
-        public_key: pubkey_bytes_of(&identity_a),
+    let recipients = vec![Recipient::SoftwarePassphrase {
+        armored_pubkey: identity_a.armored_pubkey(),
     }];
     let blob = encrypt(b"hello", &recipients).unwrap();
 
-    use age::secrecy::ExposeSecret;
-    let armored_b =
-        crate::ArmoredAgeSecret::from_trusted(identity_b.to_string().expose_secret().to_string());
+    let armored_b = identity_b.to_armored_secret();
     let wrong = software_passphrase_identity(&armored_b).unwrap();
     let identities: Vec<Box<dyn Identity>> = vec![Box::new(wrong)];
 
@@ -183,10 +182,7 @@ struct MockPivIdentity {
 impl Identity for MockPivIdentity {
     fn try_unwrap_stanza(&self, stanza: &Stanza) -> Result<Option<FileKey>, IdentityError> {
         use crate::stanza_format::{self as sf, PivStanzaKind};
-        if !matches!(
-            sf::piv_stanza_kind(stanza),
-            Some(PivStanzaKind::X25519V1 | PivStanzaKind::X25519V2)
-        ) {
+        if sf::piv_stanza_kind(stanza) != Some(PivStanzaKind::X25519V2) {
             return Ok(None);
         }
         let own = *x25519_dalek::PublicKey::from(&self.slot_secret).as_bytes();
@@ -197,7 +193,7 @@ impl Identity for MockPivIdentity {
             .map_err(|e| IdentityError::Crypto(e.to_string()))?;
         let eph_pub = x25519_dalek::PublicKey::from(eph_pub_bytes);
         let share = self.slot_secret.diffie_hellman(&eph_pub);
-        let fk = sf::decrypt_piv_x25519_with_ecdh_share(stanza, share.as_bytes(), Some(&own))
+        let fk = sf::decrypt_piv_x25519_with_ecdh_share(stanza, share.as_bytes(), &own)
             .map_err(|e| IdentityError::Crypto(e.to_string()))?;
         Ok(Some(fk))
     }
@@ -208,7 +204,7 @@ impl Identity for MockPivIdentity {
 }
 
 #[test]
-fn end_to_end_piv_p256_round_trip_via_identity_callback() {
+fn end_to_end_piv_x25519_v2_round_trip_via_identity_callback() {
     let mut seed = [0u8; 32];
     use rand_core::Rng;
     rand::rng().fill_bytes(&mut seed);
@@ -220,10 +216,10 @@ fn end_to_end_piv_p256_round_trip_via_identity_callback() {
         public_key: pubkey_bytes,
         serial: 1234,
         slot: 0x95,
-        stanza_version: 1,
     };
     let plaintext = b"piv-protected-secret";
     let blob = encrypt(plaintext, &[r]).expect("encrypt to YubiKeyPiv");
+    assert_eq!(header_tags(&blob), vec!["piv-x25519-v2".to_string()]);
 
     let id = MockPivIdentity {
         slot_secret: secret,
@@ -246,21 +242,19 @@ fn end_to_end_multi_recipient_falls_through_to_matching_identity() {
     let pub_b =
         *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(seed_b)).as_bytes();
 
-    let recovery = age::x25519::Identity::generate();
-    let recovery_pub = crate::ArmoredAgeRecipient::from_trusted(recovery.to_public().to_string());
+    let recovery = HybridPqIdentity::generate();
+    let recovery_pub = recovery.armored_pubkey();
 
     let recipients = vec![
         Recipient::YubiKeyPiv {
             public_key: pub_a,
             serial: 1,
             slot: 0x95,
-            stanza_version: 1,
         },
         Recipient::YubiKeyPiv {
             public_key: pub_b,
             serial: 2,
             slot: 0x95,
-            stanza_version: 1,
         },
         Recipient::SoftwarePassphrase {
             armored_pubkey: recovery_pub,
@@ -269,9 +263,7 @@ fn end_to_end_multi_recipient_falls_through_to_matching_identity() {
     let plaintext = b"multi-recipient-fallthrough";
     let blob = encrypt(plaintext, &recipients).expect("encrypt to {ya, yb, recovery}");
 
-    use age::secrecy::ExposeSecret;
-    let armored =
-        crate::ArmoredAgeSecret::from_trusted(recovery.to_string().expose_secret().to_string());
+    let armored = recovery.to_armored_secret();
     let sw = software_passphrase_identity(&armored).unwrap();
     let identities: Vec<Box<dyn Identity>> = vec![Box::new(sw)];
     let recovered = decrypt(&blob, &identities).expect("decrypt via recovery identity");
@@ -288,17 +280,109 @@ fn end_to_end_recovery_mnemonic_round_trip() {
     let blob = encrypt(plaintext, &[r]).expect("encrypt to recovery pubkey");
 
     let id = crate::recovery::from_mnemonic(&generated.mnemonic).expect("recover");
-    use age::secrecy::ExposeSecret;
-    let armored = crate::ArmoredAgeSecret::from_trusted(id.to_string().expose_secret().to_string());
+    let armored = id.to_armored_secret();
     let sw = software_passphrase_identity(&armored).unwrap();
     let identities: Vec<Box<dyn Identity>> = vec![Box::new(sw)];
     let recovered = decrypt(&blob, &identities).expect("decrypt via recovery identity");
     assert_eq!(recovered.as_slice(), plaintext);
 }
 
-fn pubkey_bytes_of(identity: &age::x25519::Identity) -> [u8; 32] {
-    let armored = identity.to_public().to_string();
-    crate::bech32::decode_age_x25519(&armored).expect("age1 pubkey decodes")
+#[test]
+fn end_to_end_mlkem1024x25519_sha512_round_trip() {
+    let id = crate::HybridPqIdentity::generate();
+    let pubkey = id.armored_pubkey();
+    assert!(pubkey.as_str().starts_with("age1mlkem1024x255191"));
+
+    let blob = encrypt(
+        b"hybrid-pq-secret",
+        &[Recipient::SoftwarePassphrase {
+            armored_pubkey: pubkey,
+        }],
+    )
+    .expect("encrypt hybrid PQ");
+
+    assert_eq!(header_tags(&blob), vec!["mlkem1024x25519-sha512"]);
+
+    let sw = software_passphrase_identity(&id.to_armored_secret()).unwrap();
+    let identities: Vec<Box<dyn Identity>> = vec![Box::new(sw)];
+    assert_eq!(
+        decrypt(&blob, &identities).unwrap().as_slice(),
+        b"hybrid-pq-secret"
+    );
+}
+
+#[test]
+fn mlkem768_and_classical_keys_are_explicitly_rejected_everywhere() {
+    assert!(matches!(
+        crate::ArmoredAgeRecipient::try_new("age1pq1qqqqqqqqqqqqqqqqqq".into()),
+        Err(crate::ArmoredKeyError::ForbiddenMlkem768)
+    ));
+    assert!(matches!(
+        crate::ArmoredAgeRecipient::try_new("age1tagpq1qqqqqqqqqqqqqq".into()),
+        Err(crate::ArmoredKeyError::ForbiddenMlkem768)
+    ));
+    assert!(matches!(
+        crate::ArmoredAgeSecret::try_new("AGE-SECRET-KEY-PQ-1QQQQQ".into()),
+        Err(crate::ArmoredKeyError::ForbiddenMlkem768)
+    ));
+    assert!(matches!(
+        crate::ArmoredAgeRecipient::try_new(
+            "age1nukguzqzgkpd087j2ju3v54x9rdhzfq6gwms9cw35lvdwq3chpuq6xz32k".into()
+        ),
+        Err(crate::ArmoredKeyError::WrongPrefix { .. })
+    ));
+
+    let err = encrypt(
+        b"nope",
+        &[Recipient::SoftwarePassphrase {
+            armored_pubkey: crate::ArmoredAgeRecipient::from_trusted(
+                "age1pq1qqqqqqqqqqqqqqqqqq".into(),
+            ),
+        }],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("mlkem768"));
+
+    let classical_err = encrypt(
+        b"nope",
+        &[Recipient::SoftwarePassphrase {
+            armored_pubkey: crate::ArmoredAgeRecipient::from_trusted(
+                "age1nukguzqzgkpd087j2ju3v54x9rdhzfq6gwms9cw35lvdwq3chpuq6xz32k".into(),
+            ),
+        }],
+    )
+    .unwrap_err();
+    assert!(matches!(classical_err, EncryptError::Recipient(_)));
+
+    let sec_err = software_passphrase_identity(&crate::ArmoredAgeSecret::from_trusted(
+        "AGE-SECRET-KEY-PQ-1QQQQQ".into(),
+    ))
+    .err()
+    .expect("mlkem768 secret must be refused");
+    assert!(sec_err.to_string().contains("mlkem768"));
+
+    assert!(
+        software_passphrase_identity(&crate::ArmoredAgeSecret::from_trusted(
+            concat!(
+                "AGE-SECRET",
+                "-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+            )
+            .into()
+        ))
+        .is_err()
+    );
+
+    let mac86 = "A".repeat(container::HEADER_MAC_B64_LEN);
+    let fake_mlkem768_blob = AgeBlob::from_bytes(
+        format!("ragewarden.org/v2\n-> mlkem768x25519 AAAA\nBBBB\n--- {mac86}\nDDDD").into_bytes(),
+    );
+    let id = crate::HybridPqIdentity::generate();
+    let ids: Vec<Box<dyn Identity>> = vec![Box::new(id)];
+    let dec_err = decrypt(&fake_mlkem768_blob, &ids).unwrap_err();
+    assert!(
+        dec_err.to_string().contains("mlkem768"),
+        "expected mlkem768 refusal, got: {dec_err}"
+    );
 }
 
 #[test]
@@ -310,14 +394,14 @@ fn age_blob_as_str_returns_an_error_on_non_utf8_instead_of_panicking() {
     assert_eq!(err.valid_up_to, 0);
     assert!(blob.to_string_lossy().contains('\u{fffd}'));
 
-    let truncated = AgeBlob::from_bytes(b"-----BEGIN AGE\xc3".to_vec());
+    let truncated = AgeBlob::from_bytes(b"-----BEGIN RAGEWARDEN\xc3".to_vec());
     let err = truncated.as_str().expect_err("truncated UTF-8 rejected");
-    assert_eq!(err.valid_up_to, 14);
+    assert_eq!(err.valid_up_to, 21);
 
-    let good = AgeBlob::from_bytes(b"-----BEGIN AGE ENCRYPTED FILE-----".to_vec());
+    let good = AgeBlob::from_bytes(b"-----BEGIN RAGEWARDEN ENCRYPTED FILE-----".to_vec());
     assert_eq!(
         good.as_str().expect("ASCII is UTF-8"),
-        "-----BEGIN AGE ENCRYPTED FILE-----"
+        "-----BEGIN RAGEWARDEN ENCRYPTED FILE-----"
     );
 }
 
@@ -359,13 +443,11 @@ fn two_piv_recipients() -> (Vec<Recipient>, x25519_dalek::StaticSecret) {
             public_key: *x25519_dalek::PublicKey::from(&other).as_bytes(),
             serial: 1,
             slot: 0x9a,
-            stanza_version: 1,
         },
         Recipient::YubiKeyPiv {
             public_key: *x25519_dalek::PublicKey::from(&good).as_bytes(),
             serial: 2,
             slot: 0x9a,
-            stanza_version: 1,
         },
     ];
     (recipients, good)
@@ -377,7 +459,7 @@ fn a_failing_device_does_not_stop_the_next_identity_from_opening_the_blob() {
     let blob = encrypt(b"fall through", &recipients).unwrap();
     let identities: Vec<Box<dyn Identity>> = vec![
         Box::new(FailingIdentity::new(
-            crate::stanza_format::TAG_PIV_P256,
+            crate::stanza_format::TAG_PIV_X25519_V2,
             || IdentityError::Hardware("device not present".into()),
         )),
         Box::new(MockPivIdentity { slot_secret: good }),
@@ -391,7 +473,7 @@ fn a_failing_device_is_reported_instead_of_no_matching_identity() {
     let (recipients, _) = two_piv_recipients();
     let blob = encrypt(b"x", &recipients).unwrap();
     let identities: Vec<Box<dyn Identity>> = vec![Box::new(FailingIdentity::new(
-        crate::stanza_format::TAG_PIV_P256,
+        crate::stanza_format::TAG_PIV_X25519_V2,
         || IdentityError::Hardware("device not present".into()),
     ))];
     match decrypt(&blob, &identities).unwrap_err() {
@@ -406,11 +488,11 @@ fn a_refusing_device_outranks_a_stanza_that_did_not_parse() {
     let blob = encrypt(b"x", &recipients).unwrap();
     let identities: Vec<Box<dyn Identity>> = vec![
         Box::new(FailingIdentity::new(
-            crate::stanza_format::TAG_PIV_P256,
+            crate::stanza_format::TAG_PIV_X25519_V2,
             || IdentityError::Crypto("unparseable".into()),
         )),
         Box::new(FailingIdentity::new(
-            crate::stanza_format::TAG_PIV_P256,
+            crate::stanza_format::TAG_PIV_X25519_V2,
             || IdentityError::Auth("wrong PIN".into()),
         )),
     ];
@@ -424,7 +506,7 @@ fn a_refusing_device_outranks_a_stanza_that_did_not_parse() {
 fn a_cancellation_ends_the_decryption_without_asking_another_device() {
     let (recipients, good) = two_piv_recipients();
     let blob = encrypt(b"x", &recipients).unwrap();
-    let cancel = FailingIdentity::new(crate::stanza_format::TAG_PIV_P256, || {
+    let cancel = FailingIdentity::new(crate::stanza_format::TAG_PIV_X25519_V2, || {
         IdentityError::Cancelled
     });
     let calls = cancel.calls.clone();
@@ -441,17 +523,16 @@ fn a_cancellation_ends_the_decryption_without_asking_another_device() {
 
 #[test]
 fn a_failing_device_does_not_hide_a_software_recipient() {
-    let sw = age::x25519::Identity::generate();
+    let sw = HybridPqIdentity::generate();
     let (mut recipients, _) = two_piv_recipients();
-    recipients.push(Recipient::X25519 {
-        public_key: pubkey_bytes_of(&sw),
+    recipients.push(Recipient::SoftwarePassphrase {
+        armored_pubkey: sw.armored_pubkey(),
     });
     let blob = encrypt(b"software too", &recipients).unwrap();
-    use age::secrecy::ExposeSecret;
-    let armored = crate::ArmoredAgeSecret::from_trusted(sw.to_string().expose_secret().to_string());
+    let armored = sw.to_armored_secret();
     let identities: Vec<Box<dyn Identity>> = vec![
         Box::new(FailingIdentity::new(
-            crate::stanza_format::TAG_PIV_P256,
+            crate::stanza_format::TAG_PIV_X25519_V2,
             || IdentityError::Hardware("absent".into()),
         )),
         Box::new(software_passphrase_identity(&armored).unwrap()),
@@ -469,37 +550,6 @@ fn header_tags(blob: &AgeBlob) -> Vec<String> {
         .map(|s| s.tag)
         .filter(|t| !t.ends_with("-grease"))
         .collect()
-}
-
-#[test]
-fn a_v2_piv_recipient_gets_a_recipient_bound_stanza_its_slot_opens() {
-    let secret = x25519_dalek::StaticSecret::from([0x31u8; 32]);
-    let r = Recipient::YubiKeyPiv {
-        public_key: *x25519_dalek::PublicKey::from(&secret).as_bytes(),
-        serial: 1,
-        slot: 0x9d,
-        stanza_version: 2,
-    };
-    let blob = encrypt(b"v2", &[r]).unwrap();
-    assert_eq!(header_tags(&blob), vec!["piv-x25519-v2".to_string()]);
-    let identities: Vec<Box<dyn Identity>> = vec![Box::new(MockPivIdentity {
-        slot_secret: secret,
-    })];
-    assert_eq!(decrypt(&blob, &identities).unwrap().as_slice(), b"v2");
-}
-
-#[test]
-fn an_unknown_stanza_version_is_refused_at_encrypt_time() {
-    let r = Recipient::YubiKeyPiv {
-        public_key: [9u8; 32],
-        serial: 1,
-        slot: 0x9d,
-        stanza_version: 3,
-    };
-    assert!(matches!(
-        encrypt(b"x", &[r]).unwrap_err(),
-        EncryptError::Recipient(_)
-    ));
 }
 
 struct MockP256Slot {
@@ -543,7 +593,7 @@ impl Identity for MockP256Slot {
 }
 
 #[test]
-fn a_p256_piv_slot_is_a_recipient_in_age_plugin_yubikey_format() {
+fn a_p256_piv_slot_and_x25519_piv_slot_coexist_cleanly() {
     use p256::elliptic_curve::Generate;
     let slot = MockP256Slot {
         secret: p256::SecretKey::generate_from_rng(&mut rand::rng()),
@@ -559,11 +609,10 @@ fn a_p256_piv_slot_is_a_recipient_in_age_plugin_yubikey_format() {
             public_key: *x25519_dalek::PublicKey::from(&x_secret).as_bytes(),
             serial: 8,
             slot: 0x9a,
-            stanza_version: 1,
         },
     ];
     let blob = encrypt(b"p256 slot", &recipients).unwrap();
-    assert_eq!(header_tags(&blob), vec!["piv-p256", "piv-p256"]);
+    assert_eq!(header_tags(&blob), vec!["piv-p256", "piv-x25519-v2"]);
 
     let p256_only: Vec<Box<dyn Identity>> = vec![Box::new(slot)];
     assert_eq!(decrypt(&blob, &p256_only).unwrap().as_slice(), b"p256 slot");
@@ -573,7 +622,6 @@ fn a_p256_piv_slot_is_a_recipient_in_age_plugin_yubikey_format() {
     assert_eq!(
         decrypt(&blob, &x25519_only).unwrap().as_slice(),
         b"p256 slot",
-        "the X25519 slot skips the P-256 stanza that shares its tag"
     );
 }
 
@@ -593,52 +641,32 @@ fn a_p256_piv_recipient_must_be_a_curve_point() {
 }
 
 #[test]
-fn a_v2_keystore_recipient_gets_the_v2_tag() {
-    use p256::elliptic_curve::{Generate, sec1::ToSec1Point};
-    let sk = p256::SecretKey::generate_from_rng(&mut rand::rng());
-    let r = Recipient::AndroidKeystore {
-        public_key: sk.public_key().to_sec1_point(true).as_bytes().to_vec(),
-        key_handle: "alias".into(),
-        stanza_version: 2,
-    };
-    let blob = encrypt(b"k", &[r]).unwrap();
-    assert_eq!(header_tags(&blob), vec!["ragedroid-keystore-v2"]);
-}
-
-#[test]
-fn recipient_json_without_stanza_version_is_v1_and_v1_serializes_as_before() {
+fn recipient_json_round_trips() {
     let json = r#"{"type":"yubi_key_piv","public_key":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"serial":5,"slot":154}"#;
     let r: Recipient = serde_json::from_str(json).unwrap();
-    assert!(matches!(
-        r,
-        Recipient::YubiKeyPiv {
-            stanza_version: 1,
-            ..
-        }
-    ));
+    assert!(matches!(r, Recipient::YubiKeyPiv { serial: 5, slot: 154, .. }));
     assert_eq!(serde_json::to_string(&r).unwrap(), json);
 }
 
 #[test]
 fn decrypt_reads_into_one_zeroizing_buffer_that_never_reallocates() {
-    let sw = age::x25519::Identity::generate();
+    let sw = HybridPqIdentity::generate();
     let plaintext = vec![0x5au8; 1 << 20];
     let blob = encrypt(
         &plaintext,
-        &[Recipient::X25519 {
-            public_key: pubkey_bytes_of(&sw),
+        &[Recipient::SoftwarePassphrase {
+            armored_pubkey: sw.armored_pubkey(),
         }],
     )
     .unwrap();
-    use age::secrecy::ExposeSecret;
-    let armored = crate::ArmoredAgeSecret::from_trusted(sw.to_string().expose_secret().to_string());
+    let armored = sw.to_armored_secret();
     let identities: Vec<Box<dyn Identity>> =
         vec![Box::new(software_passphrase_identity(&armored).unwrap())];
     let got = decrypt(&blob, &identities).unwrap();
     assert_eq!(got.as_slice(), plaintext.as_slice());
     assert_eq!(
         got.capacity(),
-        blob.as_bytes().len(),
+        plaintext.len(),
         "a reallocation would have left an unzeroized copy of the plaintext behind"
     );
 }
@@ -652,4 +680,61 @@ fn type2_decrypt_returns_zeroizing_memory() {
     let recovered: zeroize::Zeroizing<Vec<u8>> =
         decrypt_type2(&encoded, &enc_key, &mac_key).unwrap();
     assert_eq!(recovered.as_slice(), b"user key bytes");
+}
+
+#[test]
+fn fast_header_parser_matches_container_parser_across_shapes() {
+    let sw1 = HybridPqIdentity::generate();
+    let sw2 = HybridPqIdentity::generate();
+    let cred_id = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    let salt = [0xAB; 32];
+    let recipients = vec![
+        Recipient::SoftwarePassphrase {
+            armored_pubkey: sw1.armored_pubkey(),
+        },
+        Recipient::SoftwarePassphrase {
+            armored_pubkey: sw2.armored_pubkey(),
+        },
+        Recipient::PasskeyPrf {
+            credential_id: cred_id.clone(),
+            salt,
+            rp_id: "example.com".into(),
+            label: "test passkey".into(),
+        },
+    ];
+    let prf_out = [0xCD; 32];
+    let prf = [PrfEntry {
+        credential_id: &cred_id,
+        salt: &salt,
+        rp_id: "example.com",
+        prf_output: &prf_out,
+    }];
+    let blob = encrypt_with_prf(b"super secret payload", &recipients, &prf).unwrap();
+
+    let fast = parse_header_stanzas_bytes(blob.as_bytes()).expect("header parser should succeed");
+    let full_bin = container::unarmor(blob.as_bytes()).unwrap();
+    let full = container::parse_container(&full_bin).unwrap().stanzas;
+    assert_eq!(fast, full);
+
+    let crlf = blob
+        .as_str()
+        .unwrap()
+        .replace('\n', "\r\n")
+        .into_bytes();
+    let fast_crlf = parse_header_stanzas_bytes(&crlf).expect("header parser handles CRLF");
+    assert_eq!(fast_crlf, full);
+
+    let fast_bin = parse_header_stanzas_bytes(&full_bin).expect("header parser handles binary");
+    assert_eq!(fast_bin, full);
+
+    for bad in [
+        &b""[..],
+        &b"not a container"[..],
+        &b"age-encryption.org/v1\n-> X25519 AAAA\nBBBB\n--- CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n"[..],
+        &b"ragewarden.org/v2\n--- badmac\n"[..],
+        &b"-----BEGIN AGE ENCRYPTED FILE-----\nnotbase64!!!\n-----END AGE ENCRYPTED FILE-----\n"[..],
+        &b"-----BEGIN RAGEWARDEN ENCRYPTED FILE-----\nnotbase64!!!\n-----END RAGEWARDEN ENCRYPTED FILE-----\n"[..],
+    ] {
+        assert!(parse_header_stanzas_bytes(bad).is_err());
+    }
 }

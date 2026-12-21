@@ -16,10 +16,16 @@ use crate::vault as vault_cache;
 /// copy of the coverage warning printed directly under the first.
 /// The history document is under the user key (core::history v2), so nothing
 /// is wrapped here and no tap is needed; `recipients_vec` only labels the entry.
-pub async fn record_prior_revision(cipher: &Cipher, recipients_vec: &[Recipient]) {
-    if let Err(e) = try_record(cipher, recipients_vec, false).await {
-        eprintln!("rageterm: failed to record cipher history ({e}); continuing");
-    }
+///
+/// A failure stops the caller's write: replacing a value whose prior version
+/// could not be kept would lose it.
+pub async fn record_prior_revision(
+    cipher: &Cipher,
+    recipients_vec: &[Recipient],
+) -> Result<(), String> {
+    try_record(cipher, recipients_vec, false)
+        .await
+        .map_err(|e| format!("could not record the item's history, so it was not changed: {e}"))
 }
 
 /// The item's last value goes into the history document before the cipher is
@@ -66,11 +72,12 @@ async fn try_record(
 
     let identities = crate::commands::build_identity_list().map_err(|e| e.to_string())?;
 
-    let vault: Vault = vault_cache::load()
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-
+    // A fresh copy: the history is one document every device rewrites, and
+    // record_revision redoes its append if another device wrote in between.
     let client = ReqwestClient::new().map_err(|e| format!("http client: {e}"))?;
+    let vault: Vault = sync::fetch_vault(&client, &open.server, &open.session)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let saved = record_revision(
         &client,
@@ -99,27 +106,54 @@ pub async fn recipient_summary_labels(
     session: Option<&ragewarden_core::sync::Session>,
     recipients_vec: &[Recipient],
 ) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(recipients_vec.len());
-
-    let registry_entries: Vec<(Recipient, String)> = match (session, vault_cache::load()) {
-        (Some(session), Ok(Some(vault))) => {
-            match ragewarden_core::registry::extract_document(session, &vault) {
-                Ok(Some(doc)) => doc
-                    .entries
-                    .into_iter()
-                    .filter_map(|e| {
-                        let display = e.display_name.clone();
-                        e.to_recipient_if_active().map(|r| (r, display))
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            }
-        }
+    let registry_entries = match (session, vault_cache::load()) {
+        (Some(session), Ok(Some(vault))) => registry_entries_from_vault(session, &vault),
         _ => Vec::new(),
     };
 
     let local = recipients::load().await.unwrap_or_default();
+    resolve_recipient_labels(&local, &registry_entries, recipients_vec)
+}
 
+/// Like [`recipient_summary_labels`], reading both the account-wide recipient
+/// list and the cross-device registry directly from an already-loaded `vault`
+/// with zero disk or network I/O.
+pub fn recipient_summary_labels_from_vault(
+    session: &ragewarden_core::sync::Session,
+    vault: &Vault,
+    recipients_vec: &[Recipient],
+) -> Vec<String> {
+    let registry_entries = registry_entries_from_vault(session, vault);
+    let local = recipients::extract_from_vault(session, vault)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    resolve_recipient_labels(&local, &registry_entries, recipients_vec)
+}
+
+fn registry_entries_from_vault(
+    session: &ragewarden_core::sync::Session,
+    vault: &Vault,
+) -> Vec<(Recipient, String)> {
+    match ragewarden_core::registry::extract_document(session, vault) {
+        Ok(Some(doc)) => doc
+            .entries
+            .into_iter()
+            .filter_map(|e| {
+                let display = e.display_name.clone();
+                e.to_recipient_if_active().map(|r| (r, display))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn resolve_recipient_labels(
+    local: &recipients::RecipientList,
+    registry_entries: &[(Recipient, String)],
+    recipients_vec: &[Recipient],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(recipients_vec.len());
     for r in recipients_vec {
         let label = local
             .iter_chronological()
@@ -140,7 +174,6 @@ pub async fn recipient_summary_labels(
 fn recipients_match(a: &Recipient, b: &Recipient) -> bool {
     use Recipient::*;
     match (a, b) {
-        (X25519 { public_key: x }, X25519 { public_key: y }) => x == y,
         (YubiKeyPiv { public_key: x, .. }, YubiKeyPiv { public_key: y, .. }) => x == y,
         (YubiKeyPivP256 { public_key: x, .. }, YubiKeyPivP256 { public_key: y, .. }) => x == y,
         (
@@ -159,7 +192,6 @@ fn recipients_match(a: &Recipient, b: &Recipient) -> bool {
                 credential_id: y, ..
             },
         ) => x == y,
-        (AndroidKeystore { public_key: x, .. }, AndroidKeystore { public_key: y, .. }) => x == y,
         (SoftwarePassphrase { armored_pubkey: x }, SoftwarePassphrase { armored_pubkey: y }) => {
             x.as_str() == y.as_str()
         }
@@ -169,12 +201,10 @@ fn recipients_match(a: &Recipient, b: &Recipient) -> bool {
 
 fn recipient_kind_label(r: &Recipient) -> &'static str {
     match r {
-        Recipient::X25519 { .. } => "x25519",
         Recipient::YubiKeyPiv { .. } => "yubikey-piv",
         Recipient::YubiKeyPivP256 { .. } => "yubikey-piv-p256",
         Recipient::Fido2HmacSecret { .. } => "fido2-hmac",
         Recipient::PasskeyPrf { .. } => "passkey-prf",
-        Recipient::AndroidKeystore { .. } => "android-keystore",
         Recipient::SoftwarePassphrase { .. } => "software/recovery",
     }
 }

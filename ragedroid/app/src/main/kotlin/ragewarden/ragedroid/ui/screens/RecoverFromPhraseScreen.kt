@@ -2,43 +2,34 @@ package ragewarden.ragedroid.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.LockOpen
-import androidx.compose.material.icons.outlined.VisibilityOff
-import androidx.compose.material3.Icon
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import ragewarden.ragedroid.R
 import ragewarden.ragedroid.data.BitwardenVaultRepository
@@ -46,318 +37,240 @@ import ragewarden.ragedroid.data.VaultBridge
 import ragewarden.ragedroid.ui.components.AppBar
 import ragewarden.ragedroid.ui.components.BackButton
 import ragewarden.ragedroid.ui.components.ButtonVariant
-import ragewarden.ragedroid.ui.components.Mono
 import ragewarden.ragedroid.ui.components.RageButton
 import ragewarden.ragedroid.ui.theme.RageType
 import ragewarden.ragedroid.ui.theme.rageColors
 import ragewarden.ragedroid.ui.uiString
 
-private const val REVEAL_AUTO_CLEAR_SECS = 8
-
+/**
+ * Imports a paper recovery phrase: every item the phrase was a recipient of is
+ * re-wrapped to this device's keys, and a phrase missing from the registry is
+ * restored to it. A phrase restores access; it is not a way to peek at one
+ * item. Nothing of the phrase is kept.
+ */
 @Composable
 fun RecoverFromPhraseScreen(
     onBack: () -> Unit,
     onToast: (String) -> Unit = {},
+    onDone: () -> Unit = onBack,
+    checkOnly: Boolean = false,
     repo: BitwardenVaultRepository? = VaultBridge.repository(),
 ) {
     val c = rageColors
     val scope = rememberCoroutineScope()
     var phrase by remember { mutableStateOf("") }
     var working by remember { mutableStateOf(false) }
-    var failedItemIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var openItemId by remember { mutableStateOf<String?>(null) }
-    var revealedPlaintext by remember { mutableStateOf<ByteArray?>(null) }
-    var revealSecsLeft by remember { mutableStateOf(REVEAL_AUTO_CLEAR_SECS) }
-
-    val items = remember(repo) {
-        repo?.snapshot()?.filter { it.rage } ?: emptyList()
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { revealedPlaintext?.fill(0) }
-    }
-
-    LaunchedEffect(revealedPlaintext) {
-        val pt = revealedPlaintext ?: return@LaunchedEffect
-        revealSecsLeft = REVEAL_AUTO_CLEAR_SECS
-        while (revealSecsLeft > 0) {
-            delay(1000)
-            revealSecsLeft -= 1
-        }
-        pt.fill(0)
-        revealedPlaintext = null
-        openItemId = null
-        onToast(uiString(R.string.plaintext_cleared_from_screen))
-    }
+    var progress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var result by remember { mutableStateOf<BitwardenVaultRepository.PhraseImport?>(null) }
+    var checked by remember { mutableStateOf<String?>(null) }
+    var allowDrop by remember { mutableStateOf(false) }
+    val notHere = remember(repo) { repo?.itemsNotOpenableHere()?.size ?: 0 }
 
     val wordCount = remember(phrase) {
         phrase.trim().split(Regex("\\s+")).count { it.isNotBlank() }
     }
-    val canRecover = wordCount == 24 && !working && repo != null
+    val canImport = wordCount == 24 && !working && repo != null
 
     Column(modifier = Modifier.fillMaxSize().background(c.background)) {
         AppBar(
-            title = stringResource(R.string.recover_from_paper_backup),
+            title = stringResource(if (checkOnly) R.string.test_my_paper_backup else R.string.import_recovery_phrase),
             leading = { BackButton(onBack) },
         )
-
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item("intro") {
+            val done = result
+            if (done != null) {
                 Text(
-                    text = stringResource(R.string.type_the_24_word_recovery_phrase),
-                    style = RageType.body.copy(fontSize = 14.5.sp, lineHeight = 21.sp),
+                    text = stringResource(R.string.recovery_phrase_imported),
+                    style = RageType.rowTitle,
+                    color = c.fgEmphasis,
+                )
+                Text(
+                    text = stringResource(R.string.import_result_summary, done.rewrapped, done.total, done.notOnPhrase),
+                    style = RageType.body,
                     color = c.fgPrimary,
+                    modifier = Modifier.testTag("import-summary"),
                 )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = stringResource(R.string.nothing_is_saved_the_derived_identity),
-                    style = RageType.caption.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
-                    color = c.fgSecondary,
-                )
-                Spacer(modifier = Modifier.height(14.dp))
-            }
-
-            item("phrase") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(c.surfaceSunken, RoundedCornerShape(8.dp))
-                        .border(1.dp, c.border, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    BasicTextField(
-                        value = phrase,
-                        onValueChange = { phrase = it },
-                        textStyle = RageType.mono.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.5.sp,
-                            lineHeight = 20.sp,
-                            color = c.fgPrimary,
-                        ),
-                        cursorBrush = SolidColor(c.accent),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(160.dp),
-                        decorationBox = { inner ->
-                            if (phrase.isEmpty()) {
-                                Text(
-                                    text = stringResource(R.string.abandon_ability_able_about_above),
-                                    style = RageType.mono.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 13.5.sp,
-                                        color = c.fgSecondary,
-                                    ),
-                                )
-                            }
-                            inner()
-                        },
+                if (done.restoredToRegistry) {
+                    Text(
+                        text = stringResource(R.string.import_restored_to_registry),
+                        style = RageType.body,
+                        color = c.fgSecondary,
                     )
                 }
-                Spacer(modifier = Modifier.height(6.dp))
+                if (done.revoked) {
+                    Text(
+                        text = stringResource(R.string.import_phrase_revoked),
+                        style = RageType.body,
+                        color = c.warning,
+                    )
+                }
+                if (done.keptForOtherKeys.isNotEmpty()) {
+                    Text(
+                        text = stringResource(R.string.import_kept_for_other_keys, done.keptForOtherKeys.joinToString(", ")),
+                        style = RageType.caption,
+                        color = c.warning,
+                        modifier = Modifier.testTag("import-kept"),
+                    )
+                }
+                if (done.failed.isNotEmpty()) {
+                    Text(
+                        text = stringResource(R.string.import_failed_items, done.failed.joinToString("\n")),
+                        style = RageType.caption,
+                        color = c.danger,
+                    )
+                }
+                RageButton(label = stringResource(R.string.done), onClick = onDone, fullWidth = true)
+                return@Column
+            }
+
+            checked?.let { verdict ->
                 Text(
-                    text = stringResource(R.string.of_24_words, wordCount),
-                    style = RageType.caption.copy(fontSize = 12.sp),
-                    color = if (wordCount == 24) c.success else c.fgSecondary,
+                    text = if (verdict.isEmpty()) {
+                        stringResource(R.string.phrase_check_not_this_account)
+                    } else {
+                        stringResource(R.string.phrase_check_matches, verdict)
+                    },
+                    style = RageType.body,
+                    color = if (verdict.isEmpty()) c.danger else c.success,
+                    modifier = Modifier.testTag("check-result"),
                 )
-                Spacer(modifier = Modifier.height(14.dp))
-                RageButton(
-                    label = if (working) stringResource(R.string.working) else stringResource(R.string.recover),
-                    onClick = onRecover@{
-                        val r = repo ?: return@onRecover
-                        if (!canRecover) return@onRecover
-                        working = true
-                        failedItemIds = emptySet()
+            }
+            Text(
+                text = stringResource(if (checkOnly) R.string.phrase_check_intro else R.string.import_phrase_intro),
+                style = RageType.body.copy(fontSize = 14.5.sp, lineHeight = 21.sp),
+                color = c.fgPrimary,
+            )
+            if (notHere > 0 && !checkOnly) {
+                Text(
+                    text = stringResource(R.string.items_not_openable_here_count, notHere),
+                    style = RageType.body,
+                    color = c.warning,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.surfaceSunken, RoundedCornerShape(8.dp))
+                    .border(1.dp, c.border, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                BasicTextField(
+                    value = phrase,
+                    onValueChange = { phrase = it },
+                    enabled = !working,
+                    // No suggestions, autocorrect or learning: a keyboard that
+                    // learns words, or syncs them, must never see the phrase.
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                        autoCorrectEnabled = false,
+                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
+                        capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.None,
+                    ),
+                    textStyle = RageType.mono.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.5.sp,
+                        lineHeight = 20.sp,
+                        color = c.fgPrimary,
+                    ),
+                    cursorBrush = SolidColor(c.accent),
+                    modifier = Modifier.fillMaxWidth().height(160.dp).testTag("phrase-input"),
+                    decorationBox = { inner ->
+                        if (phrase.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.abandon_ability_able_about_above),
+                                style = RageType.mono.copy(fontFamily = FontFamily.Monospace, fontSize = 13.5.sp, color = c.fgSecondary),
+                            )
+                        }
+                        inner()
+                    },
+                )
+            }
+            Text(
+                text = stringResource(R.string.of_24_words, wordCount),
+                style = RageType.caption.copy(fontSize = 12.sp),
+                color = if (wordCount == 24) c.success else c.fgSecondary,
+            )
+            if (!checkOnly) {
+                androidx.compose.foundation.layout.Row(
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    androidx.compose.material3.Checkbox(
+                        checked = allowDrop,
+                        onCheckedChange = { allowDrop = it },
+                        enabled = !working,
+                        modifier = Modifier.testTag("import-allow-drop"),
+                    )
+                    Text(
+                        text = stringResource(R.string.import_allow_drop),
+                        style = RageType.caption.copy(fontSize = 12.5.sp),
+                        color = c.fgSecondary,
+                    )
+                }
+            }
+            val p = progress
+            RageButton(
+                label = when {
+                    p != null -> stringResource(R.string.import_progress, p.first, p.second)
+                    working -> stringResource(R.string.working)
+                    checkOnly -> stringResource(R.string.check_label)
+                    else -> stringResource(R.string.import_label)
+                },
+                onClick = onImport@{
+                    val r = repo ?: return@onImport
+                    if (!canImport) return@onImport
+                    working = true
+                    if (checkOnly) {
                         scope.launch {
-                            val sample = items.firstOrNull()
-                            if (sample != null) {
-                                val probe = r.decryptWithRecoveryPhrase(sample.id, phrase)
-                                if (probe.isFailure) {
-                                    val msg = probe.exceptionOrNull()?.message.orEmpty()
-                                    val isPhraseError = msg.contains("recovery::from_phrase") ||
-                                        msg.contains("mnemonic", ignoreCase = true)
-                                    if (isPhraseError) {
-                                        onToast(uiString(R.string.that_phrase_isn_t_a_valid))
-                                    }
-                                }
-                            }
+                            r.checkRecoveryPhrase(phrase)
+                                .onSuccess { checked = it.orEmpty() }
+                                .onFailure { onToast(uiString(R.string.that_phrase_isn_t_a_valid)) }
+                            phrase = ""
                             working = false
                         }
-                    },
-                    icon = Icons.Outlined.LockOpen,
-                    fullWidth = true,
-                    enabled = canRecover,
-                )
-                Spacer(modifier = Modifier.height(20.dp))
-            }
-
-            if (items.isEmpty()) {
-                item("empty") {
-                    Text(
-                        text = stringResource(R.string.no_protected_items_in_this_vault),
-                        style = RageType.body.copy(fontSize = 14.sp),
-                        color = c.fgSecondary,
-                    )
-                }
-            } else {
-                item("items_header") {
-                    Text(
-                        text = stringResource(R.string.tap_an_item_to_reveal_its),
-                        style = RageType.caption.copy(fontSize = 12.sp),
-                        color = c.fgSecondary,
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                }
-                items(items.size, key = { idx -> items[idx].id }) { idx ->
-                    val it = items[idx]
-                    val expanded = openItemId == it.id && revealedPlaintext != null
-                    val failed = it.id in failedItemIds
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 8.dp)
-                            .background(c.surfaceElevated, RoundedCornerShape(10.dp))
-                            .border(
-                                1.dp,
-                                if (expanded) c.success else if (failed) c.danger else c.border,
-                                RoundedCornerShape(10.dp),
+                        return@onImport
+                    }
+                    scope.launch {
+                        val outcome = r.importRecoveryPhrase(phrase, allowDrop) { d, t -> progress = d to t }
+                        working = false
+                        progress = null
+                        phrase = ""
+                        outcome.onSuccess {
+                            phrase = ""
+                            result = it
+                        }.onFailure { e ->
+                            val msg = e.message.orEmpty()
+                            onToast(
+                                if (msg.contains("from_phrase") || msg.contains("mnemonic", ignoreCase = true)) {
+                                    uiString(R.string.that_phrase_isn_t_a_valid)
+                                } else {
+                                    msg.ifBlank { uiString(R.string.recover_failed, e.toString()) }
+                                },
                             )
-                            .clickable(enabled = phrase.isNotBlank() && repo != null) {
-                                if (repo == null) return@clickable
-                                if (expanded) {
-                                    revealedPlaintext?.fill(0)
-                                    revealedPlaintext = null
-                                    openItemId = null
-                                    return@clickable
-                                }
-                                scope.launch {
-                                    revealedPlaintext?.fill(0)
-                                    revealedPlaintext = null
-                                    val res = repo.decryptWithRecoveryPhrase(it.id, phrase)
-                                    res.onSuccess { pt ->
-                                        revealedPlaintext = pt
-                                        openItemId = it.id
-                                        failedItemIds = failedItemIds - it.id
-                                    }.onFailure { e ->
-                                        failedItemIds = failedItemIds + it.id
-                                        val msg = e.message.orEmpty()
-                                        val hint = when {
-                                            msg.contains("mnemonic", ignoreCase = true) ->
-                                                uiString(R.string.phrase_is_not_a_valid_24)
-                                            msg.contains("no matching key", ignoreCase = true) ||
-                                                msg.contains("decrypt", ignoreCase = true) ->
-                                                uiString(R.string.can_t_be_unlocked_by_this, it.name.orEmpty())
-                                            else -> uiString(R.string.recover_failed, e.message.orEmpty())
-                                        }
-                                        onToast(hint)
-                                    }
-                                }
-                            }
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .background(c.tile, RoundedCornerShape(8.dp)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Description,
-                                    contentDescription = null,
-                                    tint = c.accent,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                            Spacer(modifier = Modifier.size(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = it.name,
-                                    style = RageType.rowTitle.copy(fontSize = 14.5.sp),
-                                    color = c.fgEmphasis,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = it.username.ifBlank { it.site.ifBlank { "--" } },
-                                    style = RageType.caption.copy(fontSize = 11.5.sp),
-                                    color = c.fgSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        if (expanded) {
-                            Spacer(modifier = Modifier.size(10.dp))
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(1.dp)
-                                    .background(c.divider),
-                            )
-                            Spacer(modifier = Modifier.size(10.dp))
-                            Mono(
-                                text = String(revealedPlaintext!!, Charsets.UTF_8),
-                                size = 13,
-                                color = c.fgEmphasis,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Spacer(modifier = Modifier.size(8.dp))
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .background(c.success, RoundedCornerShape(50)),
-                                )
-                                Text(
-                                    text = stringResource(R.string.auto_clear_in_s, revealSecsLeft),
-                                    style = RageType.meta,
-                                    color = c.fgSecondary,
-                                )
-                                Spacer(modifier = Modifier.weight(1f))
-                                Row(
-                                    modifier = Modifier
-                                        .background(c.surface, RoundedCornerShape(6.dp))
-                                        .border(1.dp, c.border, RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            revealedPlaintext?.fill(0)
-                                            revealedPlaintext = null
-                                            openItemId = null
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.VisibilityOff,
-                                        contentDescription = null,
-                                        tint = c.fgPrimary,
-                                        modifier = Modifier.size(13.dp),
-                                    )
-                                    Text(text = stringResource(R.string.hide), style = RageType.caption, color = c.fgPrimary)
-                                }
-                            }
                         }
                     }
-                }
-            }
-
-            item("footer") {
-                Spacer(modifier = Modifier.height(18.dp))
-                RageButton(
-                    label = stringResource(R.string.done),
-                    onClick = onBack,
-                    variant = ButtonVariant.Secondary,
-                    fullWidth = true,
-                )
-                Spacer(modifier = Modifier.height(24.dp))
-            }
+                },
+                icon = Icons.Outlined.Download,
+                fullWidth = true,
+                enabled = canImport,
+            )
+            Text(
+                text = stringResource(R.string.nothing_is_saved_the_derived_identity),
+                style = RageType.caption.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
+                color = c.fgSecondary,
+            )
+            RageButton(
+                label = stringResource(R.string.cancel),
+                onClick = onBack,
+                variant = ButtonVariant.Secondary,
+                fullWidth = true,
+                enabled = !working,
+            )
         }
     }
 }

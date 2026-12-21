@@ -140,12 +140,11 @@ fn fido2_hmac_recipients_get_fresh_salts_too() {
     assert_ne!(prf_stanza(&a).args[1], prf_stanza(&b).args[1]);
 }
 
-/// The per-recipient form clients wrote before still encrypts (an entry with
-/// no credential id names the recipient by its enrolment salt) -- and is
-/// exactly the siphonable shape, which is why clients move to
-/// `prf_requests_for`.
+/// Empty `credential_id` fallback is strictly rejected (greenfield purge):
+/// every PRF wrap must explicitly name the matching credential id with a fresh
+/// per-secret salt from `prf_requests_for`.
 #[test]
-fn an_entry_without_a_credential_id_still_names_its_recipient_by_enrolment_salt() {
+fn an_entry_without_a_credential_id_is_refused() {
     let enrolment = [0x11u8; 32];
     let output = [0x99u8; 32];
     let table = [PrfEntry {
@@ -154,11 +153,7 @@ fn an_entry_without_a_credential_id_still_names_its_recipient_by_enrolment_salt(
         salt: &enrolment,
         prf_output: &output,
     }];
-    let a = encrypt_with_prf(b"a", &[passkey()], &table).unwrap();
-    let b = encrypt_with_prf(b"b", &[passkey()], &table).unwrap();
-    let one: Vec<Box<dyn Identity>> = vec![Box::new(Captured(Box::new(output)))];
-    assert_eq!(decrypt(&a, &one).unwrap().as_slice(), b"a");
-    assert_eq!(decrypt(&b, &one).unwrap().as_slice(), b"b");
+    assert!(encrypt_with_prf(b"a", &[passkey()], &table).is_err());
 }
 
 #[test]
@@ -181,7 +176,7 @@ fn an_entry_for_another_credential_is_not_used() {
 fn wrap_salt_removed_body_key_reuse() {
     let prf_salt = [0x11u8; 32];
     let prf_output = [0x99u8; 32];
-    let same_file_key = [0x77u8; 16];
+    let same_file_key = [0x77u8; 32];
 
     let a = encrypt_webauthn_prf_with_prf(&same_file_key, CRED, &prf_salt, RP, &prf_output);
     let b = encrypt_webauthn_prf_with_prf(&same_file_key, CRED, &prf_salt, RP, &prf_output);

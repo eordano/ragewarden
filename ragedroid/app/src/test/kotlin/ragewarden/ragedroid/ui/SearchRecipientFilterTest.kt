@@ -1,5 +1,6 @@
 package ragewarden.ragedroid.ui
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -9,6 +10,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ApplicationProvider
 import kotlinx.collections.immutable.ImmutableList
 import org.junit.Assert.assertEquals
 import org.junit.Before
@@ -17,6 +19,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import ragewarden.ragedroid.R
 import ragewarden.ragedroid.model.Recipient
 import ragewarden.ragedroid.ui.screens.SearchScreen
 import ragewarden.ragedroid.ui.theme.RageTheme
@@ -44,9 +47,11 @@ class SearchRecipientFilterTest {
     @get:Rule
     val composeRule = createComposeRule()
 
+    private val context: Context get() = ApplicationProvider.getApplicationContext()
+
     private val yubi = DescriptorFixture.yubiKey("Maya YubiKey", 0x07)
     private val spare = DescriptorFixture.yubiKey("Spare YubiKey", 0x21)
-    private val box = DescriptorFixture.strongBox("Pixel StrongBox", "ragewarden-keystore-fixture")
+    private val box = DescriptorFixture.devicePq("Pixel PQ", "ragewarden-device-pq-fixture")
 
     /** Wrapped to the YubiKey, plus an unnameable software recipient. */
     private val stripe =
@@ -101,7 +106,7 @@ class SearchRecipientFilterTest {
     @Test
     fun picking_a_recipient_lists_the_items_its_stanza_actually_opens() {
         render()
-        cycleTo("Recipient")
+        cycleTo(context.getString(R.string.recipient))
 
         composeRule.onNodeWithText(yubi.name).assertIsDisplayed()
         composeRule.onNodeWithText("2 results").assertIsDisplayed()
@@ -119,7 +124,7 @@ class SearchRecipientFilterTest {
     @Test
     fun a_different_recipient_selects_a_different_set() {
         render()
-        cycleTo("Recipient", yubi.name, spare.name)
+        cycleTo(context.getString(R.string.recipient), yubi.name, spare.name)
 
         composeRule.onNodeWithText(box.name).assertIsDisplayed()
         composeRule.onNodeWithText("2 results").assertIsDisplayed()
@@ -139,29 +144,22 @@ class SearchRecipientFilterTest {
     @Test
     fun a_recipient_that_opens_nothing_really_does_show_nothing() {
         render()
-        cycleTo("Recipient", yubi.name)
+        cycleTo(context.getString(R.string.recipient), yubi.name)
 
         composeRule.onNodeWithText(spare.name).assertIsDisplayed()
         composeRule.onNodeWithText("0 results").assertIsDisplayed()
-        composeRule.onNodeWithText("Nothing matches that search.").assertIsDisplayed()
+        composeRule.onNodeWithText(context.getString(R.string.nothing_matches_that_search)).assertIsDisplayed()
         composeRule.onNodeWithText(stripe.name).assertDoesNotExist()
         composeRule.onNodeWithText(github.name).assertDoesNotExist()
     }
 
-    /**
-     * A software or paper key's X25519 stanza carries nothing but the ephemeral
-     * share, so it can never be matched from a header. Offering it as a chip
-     * could only ever produce "0 results" for a key that may well open
-     * everything, so it is not offered at all -- `SearchScreen.kt:92`.
-     */
     @Test
     fun an_unnameable_recipient_is_not_offered_as_a_filter() {
         val paper = DescriptorFixture.software("Paper recovery")
         render(DescriptorFixture.live(paper))
 
-        composeRule.onNodeWithText("Recipient").assertDoesNotExist()
+        composeRule.onNodeWithText(context.getString(R.string.recipient)).assertDoesNotExist()
         composeRule.onNodeWithText(paper.name).assertDoesNotExist()
-        // The rest of the filter row is still there: a hidden chip, not a dead screen.
-        composeRule.onNodeWithText("Protected only").assertIsDisplayed()
+        composeRule.onNodeWithText(context.getString(R.string.protected_only)).assertIsDisplayed()
     }
 }

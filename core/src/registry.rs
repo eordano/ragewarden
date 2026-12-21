@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-use crate::sync::{Cipher, Session, SyncError, Vault, cipher_name, decrypt_string};
+use sha2::{Digest, Sha256};
+
+use crate::sync::{
+    Cipher, HttpClient, Server, Session, SyncError, Vault, build_meta_cipher, cipher_name,
+    create_cipher, extract_meta_payload, fetch_vault, is_conflict, overlay_preserving,
+    update_cipher_if,
+};
 use crate::{ArmoredAgeRecipient, Recipient};
 
 pub const MARKER_NAME: &str = crate::sync::RECIPIENTS_META_CIPHER_NAME;
@@ -12,6 +18,239 @@ pub struct WireDocument {
     #[serde(default = "default_schema")]
     pub schema: u32,
     pub entries: Vec<WireEntry>,
+    /// Keys removed from the account. A revoked key is never published again
+    /// (the device holding it drops it instead of re-adding it) and never
+    /// encrypted to, even if an older copy of this document still lists it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked: Vec<Revocation>,
+    /// Ephemeral HMAC-SHA512 reverse-pairing acknowledgments for 1-scan
+    /// bidirectional QR pairing (bounded to `MAX_PAIR_ACKS`, auto-pruned).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "pairAcks")]
+    pub pair_acks: Vec<crate::pairing::PairingAck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Revocation {
+    pub id: String,
+    /// [`WireEntry::fingerprint`] of the revoked key.
+    pub fingerprint: String,
+    pub kind: String,
+    #[serde(rename = "revokedAt")]
+    pub revoked_at: i64,
+    /// [`WireEntry::descriptors`] of the revoked key, so a re-wrap that drops
+    /// it is recognised as intended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub descriptors: Vec<String>,
+}
+
+impl WireDocument {
+    pub fn is_revoked(&self, entry: &WireEntry) -> bool {
+        let fp = entry.fingerprint();
+        self.revoked.iter().any(|r| r.fingerprint == fp)
+    }
+
+    /// The entries that are not revoked.
+    pub fn live_entries(&self) -> Vec<WireEntry> {
+        self.entries
+            .iter()
+            .filter(|e| !self.is_revoked(e))
+            .cloned()
+            .collect()
+    }
+
+    /// True if `entries` contains two entries with the same `id`.
+    pub fn has_duplicate_ids(&self) -> bool {
+        let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
+        for e in &self.entries {
+            if !seen.insert(e.id.as_str()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_revoked_fp(&self, fp: &str) -> bool {
+        let lower = fp.trim().to_ascii_lowercase();
+        self.revoked.iter().any(|r| r.fingerprint == lower)
+    }
+
+    /// Removes entry `id` and records its revocation, purging any `pair_acks`
+    /// referencing the revoked entry or fingerprint. False when it is not listed.
+    pub fn revoke(&mut self, id: &str, now: i64) -> bool {
+        let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
+            return false;
+        };
+        let e = self.entries.remove(pos);
+        let fingerprint = e.fingerprint();
+        self.pair_acks.retain(|a| {
+            a.target_id != id
+                && a.scanner_id != id
+                && !a.target_fp.eq_ignore_ascii_case(&fingerprint)
+                && !a.scanner_fp.eq_ignore_ascii_case(&fingerprint)
+        });
+        if !self.revoked.iter().any(|r| r.fingerprint == fingerprint) {
+            let descriptors = e.descriptors();
+            self.revoked.push(Revocation {
+                id: e.id,
+                fingerprint,
+                kind: e.kind,
+                revoked_at: now,
+                descriptors,
+            });
+        }
+        true
+    }
+
+    /// Prune expired, orphaned, revoked, duplicate, or over-cap `pair_acks`.
+    pub fn prune_pair_acks(&mut self, now_ms: u64) -> bool {
+        let before = self.pair_acks.clone();
+        let entry_fps: Vec<(&str, String)> = self
+            .entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.fingerprint()))
+            .collect();
+        let revoked_fps: Vec<String> = self.revoked.iter().map(|r| r.fingerprint.clone()).collect();
+        let revoked_ids: Vec<&str> = self.revoked.iter().map(|r| r.id.as_str()).collect();
+
+        let mut kept: Vec<crate::pairing::PairingAck> = self
+            .pair_acks
+            .iter()
+            .filter(|a| {
+                let tfp = a.target_fp.trim().to_ascii_lowercase();
+                let sfp = a.scanner_fp.trim().to_ascii_lowercase();
+                if a.target_id == a.scanner_id || tfp == sfp {
+                    return false;
+                }
+                if now_ms > a.created_at.saturating_add(crate::pairing::PAIR_ACK_ORPHAN_TTL_MS) {
+                    return false;
+                }
+                if revoked_fps.iter().any(|r| r == &tfp || r == &sfp)
+                    || revoked_ids.iter().any(|id| *id == a.target_id || *id == a.scanner_id)
+                {
+                    return false;
+                }
+                let target_live = entry_fps
+                    .iter()
+                    .any(|(id, fp)| *id == a.target_id && fp == &tfp);
+                let scanner_live = entry_fps
+                    .iter()
+                    .any(|(id, fp)| *id == a.scanner_id && fp == &sfp);
+                target_live && scanner_live
+            })
+            .cloned()
+            .collect();
+
+        // Deduplicate by (target_id, target_fp, scanner_id, scanner_fp), keeping newest.
+        kept.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let mut deduped: Vec<crate::pairing::PairingAck> = Vec::with_capacity(kept.len());
+        for ack in kept {
+            let dup = deduped.iter().any(|k| {
+                k.target_id == ack.target_id
+                    && k.target_fp.eq_ignore_ascii_case(&ack.target_fp)
+                    && k.scanner_id == ack.scanner_id
+                    && k.scanner_fp.eq_ignore_ascii_case(&ack.scanner_fp)
+            });
+            if !dup {
+                deduped.push(ack);
+            }
+        }
+        // Evict future-skewed outliers first if over cap, then truncate oldest beyond MAX_PAIR_ACKS.
+        if deduped.len() > crate::pairing::MAX_PAIR_ACKS {
+            let max_reasonable = now_ms.saturating_add(86_400_000);
+            deduped.sort_by(|a, b| {
+                let a_far = a.created_at > max_reasonable;
+                let b_far = b.created_at > max_reasonable;
+                a_far
+                    .cmp(&b_far)
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+            });
+            deduped.truncate(crate::pairing::MAX_PAIR_ACKS);
+        }
+        self.pair_acks = deduped;
+        self.pair_acks != before
+    }
+
+    /// Add a `PairingAck` if and only if `!has_duplicate_ids()` and both target
+    /// and scanner entries are live, unique, and unrevoked in this document.
+    pub fn add_pair_ack(&mut self, ack: crate::pairing::PairingAck, now_ms: u64) -> bool {
+        if self.has_duplicate_ids() {
+            return false;
+        }
+        let tfp = ack.target_fp.trim().to_ascii_lowercase();
+        let sfp = ack.scanner_fp.trim().to_ascii_lowercase();
+        if ack.target_id == ack.scanner_id || tfp == sfp {
+            return false;
+        }
+        if self.is_revoked_fp(&tfp) || self.is_revoked_fp(&sfp) {
+            return false;
+        }
+        let target_ok = self
+            .entries
+            .iter()
+            .any(|e| e.id == ack.target_id && e.fingerprint() == tfp && !self.is_revoked(e));
+        let scanner_ok = self
+            .entries
+            .iter()
+            .any(|e| e.id == ack.scanner_id && e.fingerprint() == sfp && !self.is_revoked(e));
+        if !target_ok || !scanner_ok {
+            return false;
+        }
+        self.pair_acks.push(ack);
+        self.prune_pair_acks(now_ms);
+        true
+    }
+
+    /// Remove any `pair_acks` addressed to `(target_id, target_fp)` after Device B
+    /// consumes its pairing session.
+    pub fn consume_pair_acks_for(&mut self, target_id: &str, target_fp: &str) -> bool {
+        let tfp = target_fp.trim().to_ascii_lowercase();
+        let before = self.pair_acks.len();
+        self.pair_acks
+            .retain(|a| !(a.target_id == target_id && a.target_fp.eq_ignore_ascii_case(&tfp)));
+        self.pair_acks.len() != before
+    }
+
+    /// Adds or replaces (by id) `own` entries, the publishing device's keys.
+    /// A key that was revoked is not published again; its id comes back so
+    /// the device can forget it. Returns `(changed, refused_ids)`.
+    pub fn publish(&mut self, own: &[WireEntry]) -> (bool, Vec<String>) {
+        let mut changed = false;
+        let mut refused = Vec::new();
+        for e in own {
+            if self.is_revoked(e) {
+                refused.push(e.id.clone());
+                continue;
+            }
+            match self.entries.iter_mut().find(|x| x.id == e.id) {
+                Some(slot) if slot == e => {}
+                Some(slot) => {
+                    *slot = e.clone();
+                    changed = true;
+                }
+                None => {
+                    self.entries.push(e.clone());
+                    changed = true;
+                }
+            }
+        }
+        let before = self.entries.len();
+        let revoked = self.revoked.clone();
+        self.entries
+            .retain(|e| !revoked.iter().any(|r| r.fingerprint == e.fingerprint()));
+        let acks_before = self.pair_acks.len();
+        self.pair_acks.retain(|a| {
+            !revoked.iter().any(|r| {
+                r.fingerprint.eq_ignore_ascii_case(&a.target_fp)
+                    || r.fingerprint.eq_ignore_ascii_case(&a.scanner_fp)
+                    || r.id == a.target_id
+                    || r.id == a.scanner_id
+            })
+        });
+        (
+            changed || before != self.entries.len() || acks_before != self.pair_acks.len(),
+            refused,
+        )
+    }
 }
 
 fn default_schema() -> u32 {
@@ -23,6 +262,8 @@ impl Default for WireDocument {
         Self {
             schema: SCHEMA_VERSION,
             entries: Vec::new(),
+            revoked: Vec::new(),
+            pair_acks: Vec::new(),
         }
     }
 }
@@ -53,19 +294,6 @@ pub struct WireEntry {
     pub piv_slot: Option<i32>,
 
     #[serde(
-        rename = "keystorePubkey",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub keystore_pubkey: Option<String>,
-    #[serde(
-        rename = "keystoreHandle",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub keystore_handle: Option<String>,
-
-    #[serde(
         rename = "fido2CredentialId",
         default,
         skip_serializing_if = "Option::is_none"
@@ -76,23 +304,14 @@ pub struct WireEntry {
     #[serde(rename = "fido2Salt", default, skip_serializing_if = "Option::is_none")]
     pub fido2_salt: Option<String>,
 
+    /// Armored `age1mlkem1024x255191...` public key used by [`kinds::DEVICE_PQ`],
+    /// [`kinds::RECOVERY`], and [`kinds::SOFTWARE`].
     #[serde(
         rename = "recoveryArmoredPubkey",
         default,
         skip_serializing_if = "Option::is_none"
     )]
     pub recovery_armored_pubkey: Option<String>,
-
-    /// The newest ECDH stanza version every reader of this entry understands
-    /// (absent = 1). Readers ship first; an entry is republished with 2 once
-    /// the clients that unwrap it read `piv-x25519-v2` /
-    /// `ragedroid-keystore-v2`, and only then do writers emit them.
-    #[serde(
-        rename = "stanzaVersion",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub stanza_version: Option<u8>,
 
     /// Base64 SPKI DER of a P-256 key the device holds (a PIV slot's own key)
     /// that signs native-host unwrap proofs for this recipient.
@@ -109,41 +328,98 @@ fn default_true() -> bool {
 }
 
 pub mod kinds {
-    pub const STRONG_BOX: &str = "StrongBox";
+    /// Hardware-sealed `mlkem1024x25519-sha512` device key (e.g. Android
+    /// Keystore AES-256-GCM-sealed PQ seed). Publishes a standard
+    /// `age1mlkem1024x255191...` public key in `recoveryArmoredPubkey` and
+    /// wraps via `Recipient::SoftwarePassphrase` on every client.
+    pub const DEVICE_PQ: &str = "DevicePq";
     pub const YUBIKEY: &str = "YubiKey";
     pub const FIDO2: &str = "Fido2";
     pub const RECOVERY: &str = "Recovery";
     pub const SOFTWARE: &str = "Software";
 
-    /// A WebAuthn-PRF passkey. Distinct from [`FIDO2`] because the two wrap
-    /// into *different stanza tags* (`webauthn-prf-v1` vs `fido2-hmac`) with
-    /// different HKDF info strings. Without this kind a `PasskeyPrf` recipient
-    /// published as `Fido2` comes back as `Fido2HmacSecret` and gets wrapped
-    /// into a stanza its own authenticator will not unwrap.
-    ///
-    /// Older clients see an unknown kind and skip it with a named reason
-    /// (`policy::SkipReason::UnknownKind`) rather than mis-wrapping it.
+    /// A WebAuthn-PRF passkey (`webauthn-prf-v1`).
     pub const PASSKEY_PRF: &str = "PasskeyPrf";
 }
 
 impl WireEntry {
-    pub fn strongbox_pubkey_bytes(&self) -> Option<Vec<u8>> {
-        if self.kind != kinds::STRONG_BOX {
-            return None;
+    /// Identifies the key itself: a SHA-256 digest of the kind and every piece
+    /// of material a secret is wrapped to, and nothing a device may rename or
+    /// add later (labels, flags, dates). A device trusts keys by fingerprint,
+    /// so an entry whose material is swapped under a familiar id or name is a
+    /// new, untrusted key.
+    pub fn fingerprint(&self) -> String {
+        fn norm_hex(s: &Option<String>) -> String {
+            s.as_deref().unwrap_or("").trim().to_ascii_lowercase()
         }
-        let hex = self.keystore_pubkey.as_ref()?;
-        let bytes = hex_decode(hex)?;
-        if crate::stanza_format::is_valid_p256_sec1_compressed(&bytes) {
-            Some(bytes)
-        } else {
-            None
-        }
+        let canonical = serde_json::json!({
+            "kind": self.kind,
+            "pivPubkey": norm_hex(&self.piv_pubkey),
+            "pivSerial": self.piv_serial,
+            "pivSlot": self.piv_slot,
+            "fido2CredentialId": norm_hex(&self.fido2_credential_id),
+            "fido2RpId": self.fido2_rp_id.as_deref().unwrap_or(""),
+            "fido2Salt": norm_hex(&self.fido2_salt),
+            "recoveryArmoredPubkey": self.recovery_armored_pubkey.as_deref().unwrap_or("").trim(),
+        });
+        let digest = Sha256::digest(canonical.to_string().as_bytes());
+        digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// The ECDH stanza version to write for this entry: what it advertises,
-    /// capped at the newest this crate writes.
-    pub fn ecdh_stanza_version(&self) -> u8 {
-        self.stanza_version.unwrap_or(1).clamp(1, 2)
+    /// The header descriptors (see [`crate::stanza_format::stanza_descriptor`])
+    /// an item wrapped to this key carries.
+    pub fn descriptors(&self) -> Vec<String> {
+        use crate::stanza_format as sf;
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD_NO_PAD;
+        let b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut out = Vec::new();
+        match self.kind.as_str() {
+            kinds::YUBIKEY => {
+                if let Some(pk) = self.piv_pubkey.as_deref().and_then(hex_decode) {
+                    if sf::is_valid_p256_sec1_compressed(&pk) {
+                        out.push(format!(
+                            "{}:{}",
+                            sf::TAG_PIV_P256,
+                            b64.encode(sf::piv_recipient_tag(&pk))
+                        ));
+                    } else if pk.len() == 32 {
+                        out.push(format!(
+                            "{}:{}",
+                            sf::TAG_PIV_X25519_V2,
+                            b64.encode(sf::piv_recipient_tag(&pk))
+                        ));
+                    }
+                }
+            }
+            kinds::FIDO2 => {
+                if let Some(id) = self.fido2_credential_id.as_deref().and_then(hex_decode) {
+                    out.push(format!("{}:{}", sf::TAG_FIDO2_HMAC, b64url.encode(id)));
+                }
+            }
+            kinds::PASSKEY_PRF => {
+                if let Some(pk) = self.recovery_armored_pubkey.as_deref()
+                    && let Ok(hybrid) = crate::hybrid_pq::HybridPqRecipient::from_armored(pk)
+                {
+                    out.push(hybrid.descriptor());
+                } else if let Some(id) = self.fido2_credential_id.as_deref().and_then(hex_decode) {
+                    out.push(format!(
+                        "{}:{}",
+                        sf::TAG_WEBAUTHN_PRF_V1,
+                        b64url.encode(id)
+                    ));
+                }
+            }
+            kinds::SOFTWARE | kinds::RECOVERY | kinds::DEVICE_PQ => {
+                if let Some(pk) = self.recovery_armored_pubkey.as_deref()
+                    && let Ok(hybrid) = crate::hybrid_pq::HybridPqRecipient::from_armored(pk)
+                {
+                    out.push(hybrid.descriptor());
+                }
+            }
+            _ => {}
+        }
+        out
     }
 
     pub fn to_recipient_if_active(&self) -> Option<Recipient> {
@@ -158,15 +434,6 @@ impl WireEntry {
     /// (see `crate::policy`) check the flag themselves.
     pub fn to_recipient(&self) -> Option<Recipient> {
         match self.kind.as_str() {
-            kinds::STRONG_BOX => {
-                let pubkey = self.strongbox_pubkey_bytes()?;
-                let key_handle = self.keystore_handle.clone()?;
-                Some(Recipient::AndroidKeystore {
-                    public_key: pubkey,
-                    key_handle,
-                    stanza_version: self.ecdh_stanza_version(),
-                })
-            }
             kinds::YUBIKEY => {
                 let hex = self.piv_pubkey.as_ref()?;
                 let bytes = hex_decode(hex)?;
@@ -184,7 +451,6 @@ impl WireEntry {
                     public_key,
                     serial,
                     slot,
-                    stanza_version: self.ecdh_stanza_version(),
                 })
             }
             kinds::FIDO2 => {
@@ -199,6 +465,12 @@ impl WireEntry {
                 })
             }
             kinds::PASSKEY_PRF => {
+                if let Some(armored) = self.recovery_armored_pubkey.as_ref() {
+                    crate::hybrid_pq::HybridPqRecipient::from_armored(armored).ok()?;
+                    return Some(Recipient::SoftwarePassphrase {
+                        armored_pubkey: ArmoredAgeRecipient::from_trusted(armored.clone()),
+                    });
+                }
                 let credential_id = hex_decode(self.fido2_credential_id.as_ref()?)?;
                 let salt_bytes = hex_decode(self.fido2_salt.as_ref()?)?;
                 let salt: [u8; 32] = salt_bytes.try_into().ok()?;
@@ -210,8 +482,9 @@ impl WireEntry {
                     label: self.display_name.clone(),
                 })
             }
-            kinds::RECOVERY | kinds::SOFTWARE => {
+            kinds::RECOVERY | kinds::SOFTWARE | kinds::DEVICE_PQ => {
                 let armored = self.recovery_armored_pubkey.clone()?;
+                crate::hybrid_pq::HybridPqRecipient::from_armored(&armored).ok()?;
                 Some(Recipient::SoftwarePassphrase {
                     armored_pubkey: ArmoredAgeRecipient::from_trusted(armored),
                 })
@@ -221,36 +494,117 @@ impl WireEntry {
     }
 }
 
-pub fn find_marker_cipher<'a>(session: &Session, vault: &'a Vault) -> Option<&'a Cipher> {
-    vault.ciphers.iter().find(|c| {
-        cipher_name(session, c)
-            .map(|n| n == MARKER_NAME)
-            .unwrap_or(false)
-    })
+/// The registry cipher. Two of them is an error, not a choice: each client
+/// would read whichever the server lists first, and a write to one leaves the
+/// other alive, so nothing reads or writes until the extra one is removed.
+pub fn find_marker_cipher<'a>(
+    session: &Session,
+    vault: &'a Vault,
+) -> Result<Option<&'a Cipher>, SyncError> {
+    let mut found = vault.ciphers.iter().filter(|c| {
+        c.organization_id.is_none()
+            && cipher_name(session, c)
+                .map(|n| n == MARKER_NAME)
+                .unwrap_or(false)
+    });
+    let first = found.next();
+    let extra = found.count();
+    if extra > 0 {
+        return Err(SyncError::State(format!(
+            "{} recipient registries ({MARKER_NAME}) are in this vault; delete the extra one, \
+             keeping the one that lists every device's keys",
+            extra + 1
+        )));
+    }
+    Ok(first)
+}
+
+fn document_of(session: &Session, cipher: &Cipher) -> Result<WireDocument, SyncError> {
+    let Some(plaintext) = extract_meta_payload(session, cipher)? else {
+        return Err(SyncError::Parse("registry cipher has no notes".into()));
+    };
+    serde_json::from_str(&plaintext).map_err(|e| SyncError::Parse(format!("registry payload: {e}")))
 }
 
 pub fn extract_document(
     session: &Session,
     vault: &Vault,
 ) -> Result<Option<WireDocument>, SyncError> {
-    let Some(cipher) = find_marker_cipher(session, vault) else {
-        return Ok(None);
-    };
-    let Some(notes_ct) = &cipher.notes else {
-        return Ok(None);
-    };
-    let plaintext = decrypt_string(session, notes_ct)?;
-    let doc: WireDocument = serde_json::from_str(&plaintext)
-        .map_err(|e| SyncError::Parse(format!("registry payload: {e}")))?;
-    Ok(Some(doc))
+    find_marker_cipher(session, vault)?
+        .map(|c| document_of(session, c))
+        .transpose()
 }
 
-pub fn marker_cipher_id<'a>(session: &Session, vault: &'a Vault) -> Option<&'a str> {
-    find_marker_cipher(session, vault).and_then(|c| c.id.as_deref())
+pub fn marker_cipher_id<'a>(
+    session: &Session,
+    vault: &'a Vault,
+) -> Result<Option<&'a str>, SyncError> {
+    Ok(find_marker_cipher(session, vault)?.and_then(|c| c.id.as_deref()))
+}
+
+/// Read-modify-write of the registry. `mutate` changes the document and says
+/// whether it changed; nothing is written when it did not. The write names
+/// the revision it read, and when another device wrote in between, the
+/// change is redone on a fresh copy instead of overwriting theirs.
+/// `vault` is a copy fetched just before, used for the first attempt.
+pub async fn update_document<F>(
+    client: &dyn HttpClient,
+    server: &Server,
+    session: &Session,
+    vault: Option<Vault>,
+    mut mutate: F,
+) -> Result<WireDocument, SyncError>
+where
+    F: FnMut(&mut WireDocument) -> bool,
+{
+    let mut vault = match vault {
+        Some(v) => v,
+        None => fetch_vault(client, server, session).await?,
+    };
+    let mut attempt = 0;
+    loop {
+        let marker = find_marker_cipher(session, &vault)?;
+        let mut doc = match marker {
+            Some(c) => document_of(session, c)?,
+            None => WireDocument::default(),
+        };
+        if !mutate(&mut doc) {
+            return Ok(doc);
+        }
+        let json = serde_json::to_string(&doc).map_err(|e| SyncError::Parse(e.to_string()))?;
+        let cipher_in = build_meta_cipher(session, MARKER_NAME, &json)?;
+        let res = match marker {
+            Some(c) => {
+                let id = c.id.clone().unwrap_or_default();
+                let merged = overlay_preserving(session, c, &cipher_in)?;
+                update_cipher_if(
+                    client,
+                    server,
+                    session,
+                    &id,
+                    &merged,
+                    c.revision_date.as_deref(),
+                )
+                .await
+                .map(|_| ())
+            }
+            None => create_cipher(client, server, session, &cipher_in)
+                .await
+                .map(|_| ()),
+        };
+        match res {
+            Ok(()) => return Ok(doc),
+            Err(e) if is_conflict(&e) && attempt < 3 => {
+                attempt += 1;
+                vault = fetch_vault(client, server, session).await?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -277,12 +631,13 @@ fn hex_nibble(c: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HybridPqIdentity;
 
-    const P256_GENERATOR_COMPRESSED: &str =
-        "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
-
-    const NOT_A_P256_POINT: &str =
-        "020101010101010101010101010101010101010101010101010101010101010101";
+    fn pq_pubkey(seed: u8) -> String {
+        HybridPqIdentity::from_seed([seed; 32])
+            .armored_pubkey()
+            .into_inner()
+    }
 
     fn wire(id: &str, kind: &str, display_name: &str, device_label: &str) -> WireEntry {
         WireEntry {
@@ -295,218 +650,96 @@ mod tests {
             piv_pubkey: None,
             piv_serial: None,
             piv_slot: None,
-            keystore_pubkey: None,
-            keystore_handle: None,
             fido2_credential_id: None,
             fido2_rp_id: None,
             fido2_salt: None,
             recovery_armored_pubkey: None,
-            stanza_version: None,
             attestation_public_key: None,
         }
     }
 
     #[test]
-    fn deserializes_android_kotlinx_payload() {
-        let json = r#"{
+    fn deserializes_android_device_pq_and_recovery_payload() {
+        let dev_pk = pq_pubkey(1);
+        let rec_pk = pq_pubkey(2);
+        let json = format!(
+            r#"{{
             "schema": 1,
             "entries": [
-                {
+                {{
                     "id": "abc-123",
-                    "kind": "StrongBox",
+                    "kind": "DevicePq",
                     "displayName": "This phone",
                     "deviceLabel": "Pixel 10 Pro",
                     "createdAt": 1715000000000,
                     "defaultEncrypt": true,
-                    "keystorePubkey": "020102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-                    "keystoreHandle": "ragewarden-keystore-abc"
-                },
-                {
+                    "recoveryArmoredPubkey": "{dev_pk}"
+                }},
+                {{
                     "id": "rec-1",
                     "kind": "Recovery",
                     "displayName": "Paper recovery",
                     "deviceLabel": "Pixel 10 Pro",
                     "createdAt": 1715000001000,
-                    "recoveryArmoredPubkey": "age1nukguzqzgkpd087j2ju3v54x9rdhzfq6gwms9cw35lvdwq3chpuq6xz32k"
-                }
+                    "recoveryArmoredPubkey": "{rec_pk}"
+                }}
             ]
-        }"#;
-        let doc: WireDocument = serde_json::from_str(json).expect("parse");
+        }}"#
+        );
+        let doc: WireDocument = serde_json::from_str(&json).expect("parse");
         assert_eq!(doc.schema, 1);
         assert_eq!(doc.entries.len(), 2);
-        let strongbox = &doc.entries[0];
-        assert_eq!(strongbox.kind, kinds::STRONG_BOX);
-        assert!(strongbox.default_encrypt);
-        assert_eq!(
-            strongbox.keystore_handle.as_deref(),
-            Some("ragewarden-keystore-abc")
-        );
-        assert_eq!(strongbox.strongbox_pubkey_bytes().unwrap().len(), 33);
+        let device_pq = &doc.entries[0];
+        assert_eq!(device_pq.kind, kinds::DEVICE_PQ);
+        assert!(device_pq.default_encrypt);
+        assert!(matches!(
+            device_pq.to_recipient_if_active(),
+            Some(Recipient::SoftwarePassphrase { .. })
+        ));
 
         let recovery = &doc.entries[1];
         assert_eq!(recovery.kind, kinds::RECOVERY);
         assert!(recovery.default_encrypt);
-        assert_eq!(
-            recovery.recovery_armored_pubkey.as_deref(),
-            Some("age1nukguzqzgkpd087j2ju3v54x9rdhzfq6gwms9cw35lvdwq3chpuq6xz32k"),
-        );
+        assert!(matches!(
+            recovery.to_recipient_if_active(),
+            Some(Recipient::SoftwarePassphrase { .. })
+        ));
     }
 
     #[test]
-    fn round_trip_preserves_keystore_handle() {
-        let original = WireDocument {
-            schema: SCHEMA_VERSION,
-            entries: vec![WireEntry {
-                keystore_pubkey: Some("02".to_string() + &"00".repeat(32)),
-                keystore_handle: Some("handle-xyz".into()),
-                ..wire("id-1", kinds::STRONG_BOX, "This phone", "Pixel")
-            }],
-        };
-        let json = serde_json::to_string(&original).unwrap();
-        let parsed: WireDocument = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, original);
-        assert!(json.contains("keystoreHandle"));
+    fn to_recipient_rejects_classical_x25519_and_mlkem768_pubkeys() {
+        for bad in [
+            "age1nukguzqzgkpd087j2ju3v54x9rdhzfq6gwms9cw35lvdwq3chpuq6xz32k",
+            "age1pq1qqqqqqqqqqqqqqqqqqqqqqqqq",
+            "not-a-key",
+        ] {
+            let entry = WireEntry {
+                recovery_armored_pubkey: Some(bad.into()),
+                ..wire("bad", kinds::SOFTWARE, "Bad", "host")
+            };
+            assert!(
+                entry.to_recipient_if_active().is_none(),
+                "expected `{bad}` to be rejected"
+            );
+        }
     }
 
     #[test]
-    fn to_recipient_strongbox_yields_android_keystore() {
-        let entry = WireEntry {
-            keystore_pubkey: Some(P256_GENERATOR_COMPRESSED.to_string()),
-            keystore_handle: Some("h".into()),
-            ..wire("id-1", kinds::STRONG_BOX, "This phone", "Pixel")
-        };
-        match entry.to_recipient_if_active() {
-            Some(Recipient::AndroidKeystore {
-                public_key,
-                key_handle,
-                stanza_version,
-            }) => {
-                assert_eq!(stanza_version, 1, "absent stanzaVersion means v1");
-                assert_eq!(public_key.len(), 33);
-                assert_eq!(key_handle, "h");
+    fn to_recipient_software_and_device_pq_yield_software_passphrase() {
+        let pk = pq_pubkey(3);
+        for kind in [kinds::SOFTWARE, kinds::RECOVERY, kinds::DEVICE_PQ] {
+            let entry = WireEntry {
+                created_at: 0,
+                recovery_armored_pubkey: Some(pk.clone()),
+                ..wire("id-1", kind, "Key", "host")
+            };
+            match entry.to_recipient_if_active() {
+                Some(Recipient::SoftwarePassphrase { armored_pubkey }) => {
+                    assert_eq!(armored_pubkey.as_str(), pk);
+                }
+                other => panic!("expected SoftwarePassphrase for {kind}, got {other:?}"),
             }
-            other => panic!("expected AndroidKeystore, got {other:?}"),
         }
-    }
-
-    fn strongbox_entry(pubkey_hex: &str) -> WireEntry {
-        WireEntry {
-            created_at: 0,
-            keystore_pubkey: Some(pubkey_hex.to_string()),
-            keystore_handle: Some("h".into()),
-            ..wire("hostile", kinds::STRONG_BOX, "Attacker's phone", "Pixel")
-        }
-    }
-
-    #[test]
-    fn strongbox_pubkey_of_right_length_but_off_curve_is_rejected() {
-        let entry = strongbox_entry(NOT_A_P256_POINT);
-        assert_eq!(
-            hex_decode(NOT_A_P256_POINT).unwrap().len(),
-            33,
-            "fixture must be 33 bytes so this tests point validity, not length"
-        );
-        assert!(
-            entry.strongbox_pubkey_bytes().is_none(),
-            "a 33-byte non-point passed the registry check"
-        );
-        assert!(
-            entry.to_recipient_if_active().is_none(),
-            "a 33-byte non-point became an encryption recipient"
-        );
-    }
-
-    #[test]
-    fn hostile_registry_pubkey_does_not_panic_the_encrypt_path() {
-        let entry = strongbox_entry(P256_GENERATOR_COMPRESSED);
-        let good = entry
-            .to_recipient_if_active()
-            .expect("valid point accepted");
-        assert!(crate::encrypt(b"x", &[good]).is_ok());
-
-        let bad = Recipient::AndroidKeystore {
-            public_key: hex_decode(NOT_A_P256_POINT).unwrap(),
-            key_handle: "h".into(),
-            stanza_version: 1,
-        };
-        let err = crate::encrypt(b"x", &[bad]).unwrap_err();
-        assert!(
-            matches!(err, crate::EncryptError::Recipient(_)),
-            "expected a Recipient error, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn stanza_builder_rejects_a_33_byte_non_point_instead_of_panicking() {
-        let bad = hex_decode(NOT_A_P256_POINT).unwrap();
-        let err = crate::stanza_format::encrypt_ragedroid_keystore_stanza(
-            &[7u8; 16],
-            &bad,
-            "h",
-            crate::stanza_format::EcdhStanzaVersion::V2,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, crate::stanza_format::StanzaFormatError::Shape(_)),
-            "got {err:?}"
-        );
-
-        let short = vec![0x02u8; 32];
-        assert!(
-            crate::stanza_format::encrypt_ragedroid_keystore_stanza(
-                &[7u8; 16],
-                &short,
-                "h",
-                crate::stanza_format::EcdhStanzaVersion::V2,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn to_recipient_software_with_armored_pubkey_yields_software_passphrase() {
-        let entry = WireEntry {
-            created_at: 0,
-            recovery_armored_pubkey: Some("age1examplerageterm".into()),
-            ..wire(
-                "rageterm-deadbeef",
-                kinds::SOFTWARE,
-                "Terminal",
-                "rageterm@host",
-            )
-        };
-        match entry.to_recipient_if_active() {
-            Some(Recipient::SoftwarePassphrase { armored_pubkey }) => {
-                assert_eq!(armored_pubkey.as_str(), "age1examplerageterm");
-            }
-            other => panic!("expected SoftwarePassphrase, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn to_recipient_recovery_yields_software_passphrase() {
-        let entry = WireEntry {
-            created_at: 0,
-            recovery_armored_pubkey: Some("age1example".into()),
-            ..wire("id-2", kinds::RECOVERY, "Paper recovery", "Pixel")
-        };
-        match entry.to_recipient_if_active() {
-            Some(Recipient::SoftwarePassphrase { armored_pubkey }) => {
-                assert_eq!(armored_pubkey.as_str(), "age1example");
-            }
-            other => panic!("expected SoftwarePassphrase, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn to_recipient_legacy_32b_strongbox_returns_none() {
-        let entry = WireEntry {
-            created_at: 0,
-            keystore_pubkey: Some("00".repeat(32)),
-            keystore_handle: Some("legacy-handle".into()),
-            ..wire("legacy", kinds::STRONG_BOX, "Old phone", "Pixel 9")
-        };
-        assert!(entry.to_recipient_if_active().is_none());
     }
 
     #[test]
@@ -514,7 +747,7 @@ mod tests {
         let mut entry = WireEntry {
             created_at: 0,
             default_encrypt: false,
-            recovery_armored_pubkey: Some("age1example".into()),
+            recovery_armored_pubkey: Some(pq_pubkey(4)),
             ..wire("id", kinds::RECOVERY, "Recovery", "Pixel")
         };
         assert!(entry.to_recipient_if_active().is_none());
@@ -523,13 +756,8 @@ mod tests {
     }
 
     #[test]
-    fn skips_legacy_32_byte_strongbox_entries() {
-        let entry = WireEntry {
-            created_at: 0,
-            keystore_pubkey: Some("00".repeat(32)),
-            keystore_handle: Some("legacy-handle".into()),
-            ..wire("legacy", kinds::STRONG_BOX, "Old phone", "Pixel 9")
-        };
-        assert!(entry.strongbox_pubkey_bytes().is_none());
+    fn retired_strongbox_kind_yields_none() {
+        let entry = wire("legacy", "StrongBox", "Old phone", "Pixel 9");
+        assert!(entry.to_recipient_if_active().is_none());
     }
 }
