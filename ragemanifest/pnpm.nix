@@ -13,5 +13,6 @@ else
     cargoPatches = [ ];
   }).overrideAttrs
     (old: {
+      patches = [ ];
       buildInputs = old.buildInputs ++ [ zstd ];
     })
